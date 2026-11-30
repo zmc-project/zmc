@@ -1,0 +1,106 @@
+# Усі ключі, що будь-коли були у файлах ZMC: файл [розділ] ключ.
+# Нова опція — рядок сюди; прибрана — ключ в OBSOLETE (conf.rs), рядок лишається.
+# Тримає в згоді тест кожен_колишній_ключ_відомий.
+configuration.conf [File operations] verbose
+configuration.conf [File operations] compute_totals
+configuration.conf [File operations] classic_progressbar
+configuration.conf [File operations] mkdir_autoname
+configuration.conf [File operations] preallocate_space
+configuration.conf [File operations] file_cloning
+configuration.conf [Other options] ask_new_file_name
+configuration.conf [Other options] auto_menus
+configuration.conf [Other options] drop_down_menus
+configuration.conf [Other options] shell_patterns
+configuration.conf [Other options] complete_show_all
+configuration.conf [Other options] cd_follows_links
+configuration.conf [Other options] safe_delete
+configuration.conf [Other options] safe_overwrite
+configuration.conf [Keyboard] swap_ctrl_alt
+configuration.conf [Keyboard] swap_fresh_prompt
+layout.conf [Panels] vertical_split
+layout.conf [Panels] equal_width
+layout.conf [Panels] equal_height
+layout.conf [Panels] left_panel_width
+layout.conf [Panels] top_panel_height
+layout.conf [Other options] command_prompt
+layout.conf [Other options] free_space
+panels.conf [Main] show_mini_status
+panels.conf [Main] si_size_units
+panels.conf [Main] mix_all_files
+panels.conf [Main] show_backup_files
+panels.conf [Main] show_hidden_files
+panels.conf [Main] mark_moves_down
+panels.conf [Main] reverse_files_only
+panels.conf [Main] simple_swap
+panels.conf [Navigation] lynx_like_motion
+panels.conf [Navigation] page_scrolling
+panels.conf [Navigation] center_scrolling
+panels.conf [Navigation] mouse_page_scrolling
+panels.conf [File highlight] file_types
+panels.conf [File highlight] permissions
+panels.conf [Quick search] mode
+confirmation.conf [] delete
+confirmation.conf [] overwrite
+confirmation.conf [] execute
+confirmation.conf [] exit
+confirmation.conf [] hotlist_delete
+confirmation.conf [] history_cleanup
+appearance.conf [Skin] skin
+appearance.conf [Skin] shadows
+appearance.conf [Font] font
+appearance.conf [Font] font_size
+appearance.conf [Markdown] theme
+appearance.conf [Markdown] themes
+appearance.conf [Markdown] font_size
+editor.conf [Save mode] backup_name
+editor.conf [Save mode] check_posix_newline
+editor.conf [Languages] preload_languages
+editor.conf [Display] wrap
+editor.conf [Display] syntax_highlighting
+editor.conf [Display] line_numbers
+editor.conf [Display] full_file_name
+editor.conf [Tabs] fake_half_tabs
+editor.conf [Other options] word_wrap_line_length
+editor.conf [Other options] fallback_codepage
+editor.conf [Other options] filesize_threshold
+editor.conf [Language servers] idle_minutes
+editor.conf [Other options] cursor_after_inserted_block
+shell.conf [Runner] log_exceptions
+shell.conf [Runner] log_size
+find.conf [File name] shell_patterns
+find.conf [File name] case_sensitive
+find.conf [Search] recursive
+find.conf [Search] follow_symlinks
+find.conf [Search] skip_hidden
+find.conf [Search] ignore_dirs_enabled
+find.conf [Search] ignore_dirs
+find.conf [Content] regular_expression
+find.conf [Content] case_sensitive
+find.conf [Content] whole_words
+find.conf [Content] first_hit
+listing.conf [Left] brief_columns
+listing.conf [Left] user_format
+listing.conf [Left] user_mini_status
+listing.conf [Left] status_full
+listing.conf [Left] status_brief
+listing.conf [Left] status_long
+listing.conf [Left] status_user
+listing.conf [Right] brief_columns
+listing.conf [Right] user_format
+listing.conf [Right] user_mini_status
+listing.conf [Right] status_full
+listing.conf [Right] status_brief
+listing.conf [Right] status_long
+listing.conf [Right] status_user
+configuration.conf [Esc key mode] single_press
+configuration.conf [Esc key mode] timeout
+configuration.conf [Pause after run] pause
+configuration.conf [Other options] rotating_dash
+panels.conf [Main] fast_dir_reload
+panels.conf [Main] fast_dir_reload_warned
+appearance.conf [Markdown] style
+editor.conf [Save mode] save_mode
+editor.conf [Save mode] backup_extension
+layout.conf [Other options] window_title
+panels.conf [Main] auto_save_panels
+shell.conf [Runner] terminal_programs

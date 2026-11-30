@@ -1,0 +1,52 @@
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -1142,6 +1142,9 @@
+     >,
+     last_bounds: Option<Bounds<Pixels>>,
+     last_position_map: Option<Rc<PositionMap>>,
++    /// ZMC: number of the buffer's first line in the gutter is `base + 1`;
++    /// `None` leaves the line number band empty (width unchanged).
++    pub line_number_base: Option<u32>,
+     /// The right margin (vertical scrollbar + minimap width) the editor was
+     /// last laid out with, updated on every prepaint.
+     /// Used later in the frame by `SplitBufferHeadersElement` to shrink the
+@@ -2484,6 +2487,7 @@
+             pixel_position_of_newest_cursor: None,
+             last_bounds: None,
+             last_position_map: None,
++            line_number_base: Some(0),
+             last_right_margin: Pixels::ZERO,
+             last_horizontal_scrollbar_visible: false,
+             expect_bounds_change: None,
+diff --git a/crates/editor/src/element.rs b/crates/editor/src/element.rs
+--- a/crates/editor/src/element.rs
++++ b/crates/editor/src/element.rs
+@@ -2946,6 +2946,9 @@
+         if !include_line_numbers {
+             return Arc::default();
+         }
++        let Some(line_number_base) = self.editor.read(cx).line_number_base else {
++            return Arc::default();
++        };
+ 
+         let relative = self.editor.read(cx).relative_line_numbers(cx);
+ 
+@@ -2970,11 +2973,12 @@
+             .flat_map(|(ix, row_info)| {
+                 let display_row = DisplayRow(gutter.range.start.0 + ix as u32);
+                 line_number.clear();
+-                let non_relative_number = if relative.wrapped() {
+-                    row_info.buffer_row.or(row_info.wrapped_buffer_row)? + 1
+-                } else {
+-                    row_info.buffer_row? + 1
+-                };
++                let non_relative_number = line_number_base
++                    + if relative.wrapped() {
++                        row_info.buffer_row.or(row_info.wrapped_buffer_row)? + 1
++                    } else {
++                        row_info.buffer_row? + 1
++                    };
+                 let relative_number = relative_rows.get(&display_row);
+                 if !(relative_line_numbers_enabled && relative_number.is_some())
+                     && !gutter.snapshot.number_deleted_lines

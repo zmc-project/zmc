@@ -1,0 +1,16 @@
+[package]
+name = "mc_clipboard"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/mc_clipboard.rs"
+doctest = false
+
+[dependencies]
+gpui.workspace = true

@@ -1,0 +1,64 @@
+#!/usr/bin/make -f
+# Пакет збирається з того самого target/, що й звичайна збірка: якщо release уже
+# зібраний — cargo нічого не робить, якщо ні — збирає. Залежності — з vendor/
+# (script/fetch-deps.sh), компілятор — з rustup (rust-toolchain.toml): Rust
+# Debian для Zed застарий.
+
+export PATH := $(HOME)/.cargo/bin:$(PATH)
+
+%:
+	dh $@
+
+# target/ спільний зі звичайною збіркою — не чистимо.
+override_dh_auto_clean:
+
+# dh_clean стирає *.orig, *.rej, *~ по всьому дереву — у vendor/ це частина крейтів
+# (`Cargo.toml.orig`), без них cargo не звіряє контрольні суми.
+override_dh_clean:
+	dh_clean -Xvendor/ -Xtarget/ -Xmc/
+
+# Автотулз у нас нема; ці кроки підміняли б config.sub / config.guess у сирцях
+# крейтів у vendor/, і cargo відкидав би змінені файли за контрольною сумою.
+override_dh_update_autotools_config:
+override_dh_autoreconf:
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked --offline -p zmc -p zmc_cmd -p zmc_opsbox -p zmc_ssh_mux
+	# Opsbox і zmc-cmd для хостів — статичні, під musl (SPEC pult-opsbox P-9.3).
+	script/build-opsbox.sh --release x86_64 aarch64
+
+# Тести — окреме рішення, не частина збірки пакета.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -Dm755 target/release/zmc debian/zmc/usr/bin/zmc
+	install -Dm755 target/release/zmc-cmd debian/zmc/usr/bin/zmc-cmd
+	install -Dm755 target/release/zmc-opsbox debian/zmc/usr/bin/zmc-opsbox
+	install -Dm755 target/release/zmc-ssh-mux debian/zmc/usr/bin/zmc-ssh-mux
+	for arch in x86_64 aarch64; do \
+		for bin in zmc-opsbox zmc-cmd; do \
+			install -Dm755 target/$$arch-unknown-linux-musl/release/$$bin debian/zmc/usr/lib/zmc/opsbox/$$arch/$$bin; \
+		done; \
+	done
+	install -Dm644 src/zmc_cmd/python/zmc.py debian/zmc/usr/lib/python3/dist-packages/zmc.py
+	# Скрипти — файлами пакета (DR-145): команди меню, помічники правил, claude-move.
+	install -Dm755 -t debian/zmc/usr/share/zmc/commands src/mc_cmd/assets/commands/*
+	install -Dm755 -t debian/zmc/usr/share/zmc/ext.d src/mc_ext/assets/ext.d/*
+	install -Dm755 src/mc_agent/assets/claude-move debian/zmc/usr/share/zmc/claude-move
+	install -Dm644 debian/zmc.desktop debian/zmc/usr/share/applications/zmc.desktop
+	# Що ZMC вимагає від оточення і що не так на застарілому (DR-295).
+	install -Dm644 doc/COMPATIBILITY.md debian/zmc/usr/share/doc/zmc/COMPATIBILITY.md
+	install -Dm644 src/zmc/assets/zmc.svg debian/zmc/usr/share/icons/hicolor/scalable/apps/zmc.svg
+
+# dwz на бінарнику з усім Zed — довго і без користі.
+override_dh_dwz:
+
+# Бінарники для хостів чужої архітектури strip цієї машини не розбирає, а
+# залежностей від бібліотек у статичних нема.
+override_dh_strip:
+	dh_strip -Xusr/lib/zmc/opsbox
+
+override_dh_shlibdeps:
+	dh_shlibdeps -Xusr/lib/zmc/opsbox

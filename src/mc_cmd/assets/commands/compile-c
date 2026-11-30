@@ -1,0 +1,8 @@
+#!/bin/bash
+# zmc: description = Compile and link the current .c file
+# zmc: screens = filemanager editor
+# zmc: match = *.c
+cd "$(dirname "$ZMC_FILE")" || exit 1
+name=$(basename "$ZMC_FILE" .c)
+make "$name" 2>/dev/null || cc -O -o "$name" "$ZMC_FILE"
+zmc-cmd Reread

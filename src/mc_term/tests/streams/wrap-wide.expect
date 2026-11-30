@@ -1,0 +1,36 @@
+size 80x24 cursor 7,0 Block visible=true blink=false alt=false modes=0x400 history=0
+--- screen
+ 0 0:0+|abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcab
+ 1 0:80|cabcabcabc
+ 2 1:0+|漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交
+ 3 1:40|じり漢字かな交じり漢字かな交じり
+ 4 2:0+|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+ 5 2:79|漢
+ 6 3:0|🙂 emoji
+ 7 4:0|
+ 8 5:0|
+ 9 6:0|
+10 7:0|
+11 8:0|
+12 9:0|
+13 10:0|
+14 11:0|
+15 12:0|
+16 13:0|
+17 14:0|
+18 15:0|
+19 16:0|
+20 17:0|
+21 18:0|
+22 19:0|
+23 20:0|
+--- styles
+--- events
+--- marks
+--- replies
+
+--- lines 0..4
+0: abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc
+1: 漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり漢字かな交じり
+2: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx漢
+3: 🙂 emoji

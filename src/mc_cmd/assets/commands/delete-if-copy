@@ -1,0 +1,23 @@
+#!/bin/bash
+# zmc: description = Delete the selected files if a copy exists in the other directory
+# zmc: screens = filemanager
+: "${ZMC_OTHER_DIR:?no other panel}"
+if [ "$ZMC_DIR" = "$ZMC_OTHER_DIR" ]; then
+    echo "The two directories must be different."
+    exit 1
+fi
+# Список — у масив, а не в трубу циклу: stdin команд лишається терміналом
+# (інакше `rm -i`, `ssh`, `ffmpeg` з'їли б решту списку).
+mapfile -d '' files < <(zmc-cmd -0 Get selected)
+for f in "${files[@]}"; do
+    name=$(basename "$f")
+    copy=$ZMC_OTHER_DIR/$name
+    if [ ! -f "$copy" ]; then
+        echo "$name: no copy in $ZMC_OTHER_DIR: NOT deleted."
+    elif cmp -s "$f" "$copy"; then
+        rm -- "$f" && echo "$name: DELETED."
+    else
+        echo "$name and $copy differ: NOT deleted."
+    fi
+done
+zmc-cmd Reread

@@ -1,0 +1,19 @@
+[package]
+name = "mc_text"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_text.rs"
+doctest = false
+[dependencies]
+font-kit.workspace = true
+gpui.workspace = true
+gpui_wgpu.workspace = true
+log.workspace = true
+pathfinder_geometry.workspace = true
+unicode-width.workspace = true
+mc_textfile.workspace = true

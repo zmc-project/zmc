@@ -1,0 +1,12 @@
+#!/bin/bash
+# zmc: description = Do something on the selected files
+# zmc: screens = filemanager
+# Пункт «@» mc.menu: команда до кожного вибраного файлу.
+read -r -e -p "Enter command: " CMD || exit 1
+[ -n "$CMD" ] || exit 0
+# Список — у масив, а не в трубу циклу: stdin команд лишається терміналом
+# (інакше `rm -i`, `ssh`, `ffmpeg` з'їли б решту списку).
+mapfile -d '' files < <(zmc-cmd -0 Get selected)
+for f in "${files[@]}"; do
+    $CMD "$f"
+done

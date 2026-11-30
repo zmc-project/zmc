@@ -1,0 +1,49 @@
+size 80x24 cursor 5,0 Block visible=true blink=false alt=false modes=0x400 history=0
+--- screen
+ 0 0:0|$ echo hi
+ 1 1:0|hi
+ 2 2:0|$ false
+ 3 3:0|$ exit
+ 4 4:0|exit
+ 5 5:0|
+ 6 6:0|
+ 7 7:0|
+ 8 8:0|
+ 9 9:0|
+10 10:0|
+11 11:0|
+12 12:0|
+13 13:0|
+14 14:0|
+15 15:0|
+16 16:0|
+17 17:0|
+18 18:0|
+19 19:0|
+20 20:0|
+21 21:0|
+22 22:0|
+23 23:0|
+--- styles
+--- events
+--- marks
+Mark(Mark { kind: D, exit: Some(0), row: 0, col: 0, grid_row: 0, line: Some(LineNo(0)) })
+Mark(Mark { kind: A, exit: None, row: 0, col: 0, grid_row: 0, line: Some(LineNo(0)) })
+Mark(Mark { kind: B, exit: None, row: 0, col: 2, grid_row: 0, line: Some(LineNo(0)) })
+Mark(Mark { kind: C, exit: None, row: 1, col: 0, grid_row: 1, line: Some(LineNo(1)) })
+Mark(Mark { kind: D, exit: Some(0), row: 2, col: 0, grid_row: 2, line: Some(LineNo(2)) })
+Mark(Mark { kind: A, exit: None, row: 2, col: 0, grid_row: 2, line: Some(LineNo(2)) })
+Mark(Mark { kind: B, exit: None, row: 2, col: 2, grid_row: 2, line: Some(LineNo(2)) })
+Mark(Mark { kind: C, exit: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: D, exit: Some(1), row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: A, exit: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: B, exit: None, row: 3, col: 2, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: C, exit: None, row: 4, col: 0, grid_row: 4, line: Some(LineNo(4)) })
+--- replies
+
+--- lines 0..5
+0: $ echo hi
+1: hi
+2: $ false
+3: $ exit
+4: exit

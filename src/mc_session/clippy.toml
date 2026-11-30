@@ -1,0 +1,28 @@
+# Помилка через межу Pult/Opsbox — одним кодуванням (B-122, OP-8.10): помилка з
+# видом — полем `result :Result(…)`; виняток RPC — лише збій самого зв'язку, і
+# його будує одна `mc_proto::convert::rpc_failure`.
+#
+# Запис файлів — лише через свій механізм (bigjob place-io OP-1.4): вміст файлів
+# людини — `mc_vfs::TargetFile`, службові файли — `mc_paths::{atomic, append,
+# lock, scratch}`. Дозвіл — один `#![allow]` у цих модулях і в модулях тестів.
+#
+# Цей файл — кореневий `clippy.toml` і ще одне правило: clippy бере найближчий
+# до крейта файл і не зливає його з кореневим, тож правку кореневого повторити
+# тут. Запит до Opsbox — лише через `mc_session::asked::Ask` (O-1.4, DR-349):
+# там він стає на облік очікувань, на який дивиться блок «Waiting for…».
+disallowed-methods = [
+    { path = "capnp::Error::failed", reason = "помилка з видом — result :Result(…); збій зв'язку — mc_proto::convert::rpc_failure (OP-8.10)" },
+    { path = "std::fs::File::create", reason = "вміст файла — mc_vfs::TargetFile, службовий файл — mc_paths (OP-1.4)" },
+    { path = "std::fs::File::create_new", reason = "вміст файла — mc_vfs::TargetFile, службовий файл — mc_paths (OP-1.4)" },
+    { path = "std::fs::OpenOptions::write", reason = "вміст файла — mc_vfs::TargetFile, службовий файл — mc_paths (OP-1.4)" },
+    { path = "std::fs::OpenOptions::append", reason = "вміст файла — mc_vfs::TargetFile, журнал — mc_paths::append (OP-1.4)" },
+    { path = "std::fs::write", reason = "вміст файла — mc_vfs::TargetFile, службовий файл — mc_paths (OP-1.4)" },
+    { path = "std::fs::copy", reason = "копія вмісту — mc_vfs::copy_file / TargetFile::copy_from (OP-1.4)" },
+    { path = "tokio::fs::File::create", reason = "вміст файла — mc_vfs::TargetFile (OP-1.4)" },
+    { path = "tokio::fs::OpenOptions::write", reason = "вміст файла — mc_vfs::TargetFile (OP-1.4)" },
+    { path = "tokio::fs::OpenOptions::append", reason = "вміст файла — mc_vfs::TargetFile (OP-1.4)" },
+    { path = "tokio::fs::write", reason = "вміст файла — mc_vfs::TargetFile (OP-1.4)" },
+    { path = "tokio::fs::copy", reason = "копія вмісту — mc_vfs::copy_file (OP-1.4)" },
+    { path = "capnp::capability::Request::send", reason = "запит до Opsbox — mc_session::asked::Ask (ask, long, pipe): облік очікувань (O-1.4)" },
+    { path = "capnp::capability::StreamingRequest::send", reason = "запит до Opsbox — mc_session::asked::AskStream: облік очікувань (O-1.4)" },
+]

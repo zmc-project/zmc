@@ -1,0 +1,17 @@
+[package]
+name = "mc_theme"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_theme.rs"
+doctest = false
+[dependencies]
+mc_paths.workspace = true
+gpui.workspace = true
+log.workspace = true
+theme.workspace = true
+toml.workspace = true

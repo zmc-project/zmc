@@ -1,0 +1,205 @@
+[workspace]
+resolver = "2"
+members = ["src/*"]
+# vendor/: крейти Zed підключені шляхом (.cargo/config.toml) і мають свій workspace.
+exclude = ["vendor"]
+
+[workspace.package]
+publish = false
+edition = "2024"
+
+[workspace.dependencies]
+
+# --- наші крейти -----------------------------------------------------------
+mc_agent = { path = "src/mc_agent" }
+mc_lsp = { path = "src/mc_lsp" }
+mc_clipboard = { path = "src/mc_clipboard" }
+mc_cmd = { path = "src/mc_cmd" }
+mc_config = { path = "src/mc_config" }
+mc_valise = { path = "src/mc_valise" }
+mc_diff = { path = "src/mc_diff" }
+mc_editor = { path = "src/mc_editor" }
+mc_ext = { path = "src/mc_ext" }
+mc_fileops = { path = "src/mc_fileops" }
+mc_find = { path = "src/mc_find" }
+mc_frame = { path = "src/mc_frame" }
+mc_keymap = { path = "src/mc_keymap" }
+mc_session = { path = "src/mc_session" }
+mc_opsbox = { path = "src/mc_opsbox" }
+mc_panel = { path = "src/mc_panel" }
+mc_paths = { path = "src/mc_paths" }
+mc_proto = { path = "src/mc_proto" }
+mc_shell = { path = "src/mc_shell" }
+mc_subshell = { path = "src/mc_subshell" }
+mc_term = { path = "src/mc_term" }
+mc_termview = { path = "src/mc_termview" }
+mc_text = { path = "src/mc_text" }
+mc_textfile = { path = "src/mc_textfile" }
+mc_theme = { path = "src/mc_theme" }
+mc_vfs = { path = "src/mc_vfs" }
+mc_viewer = { path = "src/mc_viewer" }
+mc_widget = { path = "src/mc_widget" }
+
+# --- движки Zed ------------------------------------------------------------
+# Беруться з оригіналу, не з форку, і прибиті до коміту. Коміт повторено в
+# кожному рядку нижче, у `[patch]` і `[source]` (.cargo/config.toml) і в
+# `ZED_REV` script/fetch-deps.sh: новий Zed — зміна всіх цих місць, далі
+# script/fetch-deps.sh (CLAUDE.md, «Пастки складання»).
+#
+# Специфікації мають збігатися з тим, що оголошує корінь Zed (`Cargo.toml`
+# того ж коміту): `gpui` і `gpui_platform` — з `default-features = false`,
+# решта — як є. Фічі `wayland`/`x11` вмикає `src/zmc`.
+assets = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+clock = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+collections = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+editor = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+project = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+zed_actions = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+# Стеження за каталогом конф-файлів (inotify через `notify`), DR-055.
+fs = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+# Растеризація гліфів через FreeType (mc_text::raster), DR-062: гачок у gpui_wgpu
+# і font-kit із тим самим комітом, що в gpui_wgpu.
+gpui_wgpu = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "94b0f28166665e8fd2f53ff6d268a14955c82269", package = "zed-font-kit", version = "0.14.1-zed" }
+pathfinder_geometry = "0.5"
+gpui = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756", default-features = false }
+# Граматики tree-sitter і запити підсвітки без LSP (фіча `load-grammars` —
+# у `mc_editor`). Крейт `languages` Zed не беремо: він тягне project/lsp/node.
+grammars = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756", default-features = false }
+language = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+lsp = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+# Рендер Markdown у переглядачі (MarkdownElement Zed), DR-054.
+markdown = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+multi_buffer = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+release_channel = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+sqlez = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+settings = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+text = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+theme = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+theme_settings = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+# `debug-embed` — єдине відхилення від специфікацій Zed, і воно обов'язкове.
+# Без нього `util::fs_embed!` у debug читає ресурси з диска: шукає вгору від
+# бінарника каталог із `.git` і бере з нього `assets/`. У форку це був сам Zed;
+# у нас — наш репозиторій, де `assets/` немає, і `settings::init` падає на
+# `settings/default.json`. З фічею ресурси вшиваються при компіляції, як у release.
+util = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756", features = ["debug-embed"] }
+zlog = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
+
+# --- зовнішні --------------------------------------------------------------
+# Специфікації взяті з кореня Zed того ж коміту, щоб фічі збігалися і Cargo не
+# зібрав другий примірник крейта.
+# Протокол агента Claude Code (doc/SPEC-zmc.md §31 A-3.1).
+agent-client-protocol-schema = { version = "=1.7.0", default-features = false, features = ["unstable"] }
+alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev = "4c129667ce56611becdc82de6e28218c80e2e88f" }
+anyhow = "1.0.86"
+# Портал XDG: кінець сесії робочого столу (bigjob screen-cache EK-4.7); як у
+# корені Zed того самого коміту.
+ashpd = { version = "0.13", default-features = false, features = [
+    "async-io",
+    "inhibit",
+    "notification",
+    "open_uri",
+    "file_chooser",
+    "settings",
+    "trash"
+] }
+# Протокол Pult ↔ Opsbox (doc/SPEC-zmc.md §30 P-5.1).
+capnp = "0.27"
+capnp-futures = "0.27"
+capnp-rpc = "0.27"
+capnpc = "0.27"
+async-compression = { version = "0.4", features = ["bzip2", "gzip", "futures-io"] }
+async-tar = { git = "https://github.com/zed-industries/async-tar", rev = "bd3ad6f89df9a9da7a8535958756d6bf465936a0" }
+chrono = { version = "0.4", features = ["serde"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+encoding_rs = "0.8"
+futures = "0.3.34"
+imara-diff = "0.2.0"
+pulldown-cmark = { version = "0.13.0", default-features = false }
+libc = "0.2"
+log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }
+regex = "1.5"
+# SFTP (B-084): клієнт SSH на чистому Rust; криптографія — aws-lc-rs, уже в графі Zed.
+russh = "=0.57.1"
+russh-sftp = "=2.1.1"
+semver = { version = "1.0", features = ["serde"] }
+rayon = "1.8"
+parking_lot = "0.12.1"
+serde = { version = "1.0.221", features = ["derive", "rc"] }
+serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
+smol = "2.0"
+tempfile = "3.20.0"
+tokio = { version = "1" }
+toml = "0.8"
+unicode-segmentation = "1.10"
+unicode-width = "0.2"
+zstd = "0.11"
+uuid = { version = "1.1.2", features = ["v4", "v5", "v7", "serde"] }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+# Текст людини ріжеться лише через `mc_textfile::usertext` (SPEC §44); байтових
+# зрізів рядків поза ним нема.
+string_slice = "deny"
+# «Одне X» (запис файлів, помилка через межу — `clippy.toml`) тримає clippy:
+# обхід — помилка, а не попередження (codeReview261011 R-15). Clippy
+# запускає `script/check` (його кличуть /changelog і `script/release-build`),
+# тож версія й пакет з обходом не з'являться.
+disallowed_methods = "deny"
+
+# `[patch]` діє лише з кореня того воркспейсу, який збирається, і НЕ
+# успадковується від Zed. Тут повторені ті патчі Zed, які досяжні з графа
+# залежностей ZMC; решта (livekit, libwebrtc, webrtc-sys, windows-capture,
+# scratch) у наш граф не входить — перевіряється `cargo tree -p zmc -i <крейт>`.
+[patch.crates-io]
+tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "43623ec9bf0eaaf7113285c46e8a09018f181b18" }
+async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
+async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+calloop = { git = "https://github.com/zed-industries/calloop" }
+notify = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
+notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
+
+# Release (B-131, DR-271): як у корені Zed — thin LTO і одна одиниця кодогенерації;
+# символи знімаються одразу, бо zmc-opsbox копіюється на кожен віддалений хост.
+# panic лишається unwind: паніка фонового потоку (`blocking`) — помилка, а не
+# падіння вікна.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+split-debuginfo = "unpacked"
+incremental = true
+
+# Як у корені Zed: гарячі шляхи рендеру й розбору в debug оптимізовані, інакше
+# debug-збірка непридатна для роботи. Граматики tree-sitter — C-код, `cc`
+# компілює його з opt-level пакета: без цього розбір файла в debug у рази
+# повільніший, і редактор відкривається із затримкою (DR-048).
+[profile.dev.package]
+tree-sitter = { opt-level = 3 }
+taffy = { opt-level = 3 }
+resvg = { opt-level = 3 }
+serde_json = { opt-level = 3 }
+tree-sitter-bash = { opt-level = 3 }
+tree-sitter-c = { opt-level = 3 }
+tree-sitter-cpp = { opt-level = 3 }
+tree-sitter-css = { opt-level = 3 }
+tree-sitter-diff = { opt-level = 3 }
+tree-sitter-gitcommit = { opt-level = 3 }
+tree-sitter-go = { opt-level = 3 }
+tree-sitter-gomod = { opt-level = 3 }
+tree-sitter-gowork = { opt-level = 3 }
+tree-sitter-jsdoc = { opt-level = 3 }
+tree-sitter-json = { opt-level = 3 }
+tree-sitter-md = { opt-level = 3 }
+tree-sitter-python = { opt-level = 3 }
+tree-sitter-regex = { opt-level = 3 }
+tree-sitter-rust = { opt-level = 3 }
+tree-sitter-typescript = { opt-level = 3 }
+tree-sitter-yaml = { opt-level = 3 }

@@ -1,0 +1,255 @@
+# Project-level cargo config: build requirements shared by every checkout. Machine-specific
+# settings (linker, target dir, jobs, proxy) belong in ~/.cargo/config.toml or the environment.
+#
+# The build is offline: every dependency resolves to vendor/, populated by script/fetch-deps.sh.
+# Revisions are pinned in Cargo.toml (zed, alacritty_terminal), Cargo.lock (other git deps) and
+# fetch-deps.sh (vte tag); the [source] entries only redirect them to vendor/. [patch] points
+# zed, alacritty_terminal and vte at full checkouts in vendor/.git-sources/ with patches/* applied.
+
+[target.'cfg(all())']
+# v0 — детальніші бектрейси навколо замикань; tokio_unstable вмикає Zed у себе,
+# і без нього частина його залежностей збирається інакше.
+rustflags = ["-C", "symbol-mangling-version=v0", "--cfg", "tokio_unstable"]
+
+[env]
+# Один компілятор C на все: статичний Opsbox під musl для x86_64 і aarch64
+# (script/build-opsbox.sh) збирає clang — він компілює під будь-яку архітектуру
+# без окремого крос-тулчейну. Не форсовано: явні CC/CXX ззовні виграють.
+CC = "clang"
+CXX = "clang++"
+
+# Залежності — лише з vendor/ (script/fetch-deps.sh): без мережі й без ~/.cargo.
+# Секції за зразком виводу `cargo vendor`; при новій git-залежності — додати.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/smol-rs/async-task.git?rev=b4486cd71e4e94fbda54ce6302444de14f4d190e"]
+git = "https://github.com/smol-rs/async-task.git"
+rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/tree-sitter/tree-sitter?rev=43623ec9bf0eaaf7113285c46e8a09018f181b18"]
+git = "https://github.com/tree-sitter/tree-sitter"
+rev = "43623ec9bf0eaaf7113285c46e8a09018f181b18"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/async-process.git?rev=0b6d6713570af61806e1e5cb40e0f757cb93fd9d"]
+git = "https://github.com/zed-industries/async-process.git"
+rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/async-tar?rev=bd3ad6f89df9a9da7a8535958756d6bf465936a0"]
+git = "https://github.com/zed-industries/async-tar"
+rev = "bd3ad6f89df9a9da7a8535958756d6bf465936a0"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/calloop"]
+git = "https://github.com/zed-industries/calloop"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/dap-types?rev=1b461b310481d01e02b2603c16d7144b926339f8"]
+git = "https://github.com/zed-industries/dap-types"
+rev = "1b461b310481d01e02b2603c16d7144b926339f8"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/font-kit?rev=94b0f28166665e8fd2f53ff6d268a14955c82269"]
+git = "https://github.com/zed-industries/font-kit"
+rev = "94b0f28166665e8fd2f53ff6d268a14955c82269"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/lsp-types?rev=f1783e63a7f4eb4397bf51d4148b4895a1f7ab16"]
+git = "https://github.com/zed-industries/lsp-types"
+rev = "f1783e63a7f4eb4397bf51d4148b4895a1f7ab16"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/notify?rev=d842f16b2716bd60f09caf3ae3a894237ab38f54"]
+git = "https://github.com/zed-industries/notify"
+rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/scap?rev=4afea48c3b002197176fb19cd0f9b180dd36eaac"]
+git = "https://github.com/zed-industries/scap"
+rev = "4afea48c3b002197176fb19cd0f9b180dd36eaac"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/trash-rs?rev=41c6c800d884a89351f3b8856d12894cccee261d"]
+git = "https://github.com/zed-industries/trash-rs"
+rev = "41c6c800d884a89351f3b8856d12894cccee261d"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/wasm_thread?rev=0cf96c7708dfb97ccf3da50347e25edcf75d6937"]
+git = "https://github.com/zed-industries/wasm_thread"
+rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/xim-rs.git?rev=16f35a2c881b815a2b6cdfd6687988e84f8447d8"]
+git = "https://github.com/zed-industries/xim-rs.git"
+rev = "16f35a2c881b815a2b6cdfd6687988e84f8447d8"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/yawc?rev=71a452f551cac178367eaac5d7418a09afa1f3a2"]
+git = "https://github.com/zed-industries/yawc"
+rev = "71a452f551cac178367eaac5d7418a09afa1f3a2"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/zed?rev=c982733897f7f8dcde4a69938bd62e35f445a756"]
+git = "https://github.com/zed-industries/zed"
+rev = "c982733897f7f8dcde4a69938bd62e35f445a756"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/camdencheek/tree-sitter-go-mod?rev=2e886870578eeba1927a2dc4bd2e2b3f598c5f9a"]
+git = "https://github.com/camdencheek/tree-sitter-go-mod"
+rev = "2e886870578eeba1927a2dc4bd2e2b3f598c5f9a"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/tree-sitter/tree-sitter-cpp?rev=5cb9b693cfd7bfacab1d9ff4acac1a4150700609"]
+git = "https://github.com/tree-sitter/tree-sitter-cpp"
+rev = "5cb9b693cfd7bfacab1d9ff4acac1a4150700609"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/tree-sitter-git-commit?rev=88309716a69dd13ab83443721ba6e0b491d37ee9"]
+git = "https://github.com/zed-industries/tree-sitter-git-commit"
+rev = "88309716a69dd13ab83443721ba6e0b491d37ee9"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/tree-sitter-go-work?rev=acb0617bf7f4fda02c6217676cc64acb89536dc7"]
+git = "https://github.com/zed-industries/tree-sitter-go-work"
+rev = "acb0617bf7f4fda02c6217676cc64acb89536dc7"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/tree-sitter-markdown?rev=b596e737286780d7bfa9fcddceaeeb754574b352"]
+git = "https://github.com/zed-industries/tree-sitter-markdown"
+rev = "b596e737286780d7bfa9fcddceaeeb754574b352"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/tree-sitter-typescript?rev=e2c53597d6a5d9cf7bbe8dccde576fe1e46c5899"]
+git = "https://github.com/zed-industries/tree-sitter-typescript"
+rev = "e2c53597d6a5d9cf7bbe8dccde576fe1e46c5899"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/zed-industries/tree-sitter-yaml?rev=baff0b51c64ef6a1fb1f8390f3ad6015b83ec13a"]
+git = "https://github.com/zed-industries/tree-sitter-yaml"
+rev = "baff0b51c64ef6a1fb1f8390f3ad6015b83ec13a"
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+# Емулятор термінала — з checkout у vendor/.git-sources з нашими латками
+# (patches/vte/, patches/alacritty/, script/fetch-deps.sh): мітки OSC 133, OSC 7
+# і лічильник рядків, що випали з прокрутки (bigjob terminal, TM-5.3).
+[patch.crates-io]
+vte = { path = "vendor/.git-sources/vte" }
+
+[patch."https://github.com/zed-industries/alacritty"]
+alacritty_terminal = { path = "vendor/.git-sources/alacritty/alacritty_terminal" }
+
+# Крейти Zed — з повного checkout vendor/.git-sources/zed (script/fetch-deps.sh):
+# вони посилаються на файли репозиторію відносними шляхами, пласко не збираються.
+[patch."https://github.com/zed-industries/zed"]
+agent_settings = { path = "vendor/.git-sources/zed/crates/agent_settings" }
+askpass = { path = "vendor/.git-sources/zed/crates/askpass" }
+assets = { path = "vendor/.git-sources/zed/crates/assets" }
+breadcrumbs = { path = "vendor/.git-sources/zed/crates/breadcrumbs" }
+buffer_diff = { path = "vendor/.git-sources/zed/crates/buffer_diff" }
+client = { path = "vendor/.git-sources/zed/crates/client" }
+clock = { path = "vendor/.git-sources/zed/crates/clock" }
+cloud_api_client = { path = "vendor/.git-sources/zed/crates/cloud_api_client" }
+cloud_api_types = { path = "vendor/.git-sources/zed/crates/cloud_api_types" }
+cloud_llm_client = { path = "vendor/.git-sources/zed/crates/cloud_llm_client" }
+collections = { path = "vendor/.git-sources/zed/crates/collections" }
+component = { path = "vendor/.git-sources/zed/crates/component" }
+context_server = { path = "vendor/.git-sources/zed/crates/context_server" }
+credentials_provider = { path = "vendor/.git-sources/zed/crates/credentials_provider" }
+dap = { path = "vendor/.git-sources/zed/crates/dap" }
+db = { path = "vendor/.git-sources/zed/crates/db" }
+derive_refineable = { path = "vendor/.git-sources/zed/crates/refineable/derive_refineable" }
+edit_prediction_types = { path = "vendor/.git-sources/zed/crates/edit_prediction_types" }
+editor = { path = "vendor/.git-sources/zed/crates/editor" }
+env_var = { path = "vendor/.git-sources/zed/crates/env_var" }
+extension = { path = "vendor/.git-sources/zed/crates/extension" }
+feature_flags = { path = "vendor/.git-sources/zed/crates/feature_flags" }
+feature_flags_macros = { path = "vendor/.git-sources/zed/crates/feature_flags_macros" }
+file_icons = { path = "vendor/.git-sources/zed/crates/file_icons" }
+fs = { path = "vendor/.git-sources/zed/crates/fs" }
+fuzzy = { path = "vendor/.git-sources/zed/crates/fuzzy" }
+fuzzy_nucleo = { path = "vendor/.git-sources/zed/crates/fuzzy_nucleo" }
+git = { path = "vendor/.git-sources/zed/crates/git" }
+git_hosting_providers = { path = "vendor/.git-sources/zed/crates/git_hosting_providers" }
+gpui = { path = "vendor/.git-sources/zed/crates/gpui" }
+gpui_apple = { path = "vendor/.git-sources/zed/crates/gpui_apple" }
+gpui_linux = { path = "vendor/.git-sources/zed/crates/gpui_linux" }
+gpui_macos = { path = "vendor/.git-sources/zed/crates/gpui_macos" }
+gpui_macros = { path = "vendor/.git-sources/zed/crates/gpui_macros" }
+gpui_platform = { path = "vendor/.git-sources/zed/crates/gpui_platform" }
+gpui_shared_string = { path = "vendor/.git-sources/zed/crates/gpui_shared_string" }
+gpui_tokio = { path = "vendor/.git-sources/zed/crates/gpui_tokio" }
+gpui_util = { path = "vendor/.git-sources/zed/crates/gpui_util" }
+gpui_web = { path = "vendor/.git-sources/zed/crates/gpui_web" }
+gpui_wgpu = { path = "vendor/.git-sources/zed/crates/gpui_wgpu" }
+gpui_windows = { path = "vendor/.git-sources/zed/crates/gpui_windows" }
+grammars = { path = "vendor/.git-sources/zed/crates/grammars" }
+http_client = { path = "vendor/.git-sources/zed/crates/http_client" }
+http_client_tls = { path = "vendor/.git-sources/zed/crates/http_client_tls" }
+icons = { path = "vendor/.git-sources/zed/crates/icons" }
+language = { path = "vendor/.git-sources/zed/crates/language" }
+language_core = { path = "vendor/.git-sources/zed/crates/language_core" }
+language_detection = { path = "vendor/.git-sources/zed/crates/language_detection" }
+language_model = { path = "vendor/.git-sources/zed/crates/language_model" }
+language_model_core = { path = "vendor/.git-sources/zed/crates/language_model_core" }
+lsp = { path = "vendor/.git-sources/zed/crates/lsp" }
+markdown = { path = "vendor/.git-sources/zed/crates/markdown" }
+menu = { path = "vendor/.git-sources/zed/crates/menu" }
+mermaid_render = { path = "vendor/.git-sources/zed/crates/mermaid_render" }
+migrator = { path = "vendor/.git-sources/zed/crates/migrator" }
+multi_buffer = { path = "vendor/.git-sources/zed/crates/multi_buffer" }
+net = { path = "vendor/.git-sources/zed/crates/net" }
+node_runtime = { path = "vendor/.git-sources/zed/crates/node_runtime" }
+oauth_callback_server = { path = "vendor/.git-sources/zed/crates/oauth_callback_server" }
+path = { path = "vendor/.git-sources/zed/crates/path" }
+paths = { path = "vendor/.git-sources/zed/crates/paths" }
+perf = { path = "vendor/.git-sources/zed/tooling/perf" }
+prettier = { path = "vendor/.git-sources/zed/crates/prettier" }
+project = { path = "vendor/.git-sources/zed/crates/project" }
+proto = { path = "vendor/.git-sources/zed/crates/proto" }
+proxy_handshake = { path = "vendor/.git-sources/zed/crates/proxy_handshake" }
+refineable = { path = "vendor/.git-sources/zed/crates/refineable" }
+release_channel = { path = "vendor/.git-sources/zed/crates/release_channel" }
+remote = { path = "vendor/.git-sources/zed/crates/remote" }
+rope = { path = "vendor/.git-sources/zed/crates/rope" }
+rpc = { path = "vendor/.git-sources/zed/crates/rpc" }
+scheduler = { path = "vendor/.git-sources/zed/crates/scheduler" }
+session = { path = "vendor/.git-sources/zed/crates/session" }
+settings = { path = "vendor/.git-sources/zed/crates/settings" }
+settings_content = { path = "vendor/.git-sources/zed/crates/settings_content" }
+settings_json = { path = "vendor/.git-sources/zed/crates/settings_json" }
+settings_macros = { path = "vendor/.git-sources/zed/crates/settings_macros" }
+snippet = { path = "vendor/.git-sources/zed/crates/snippet" }
+snippet_provider = { path = "vendor/.git-sources/zed/crates/snippet_provider" }
+sqlez = { path = "vendor/.git-sources/zed/crates/sqlez" }
+sqlez_macros = { path = "vendor/.git-sources/zed/crates/sqlez_macros" }
+sum_tree = { path = "vendor/.git-sources/zed/crates/sum_tree" }
+syntax_theme = { path = "vendor/.git-sources/zed/crates/syntax_theme" }
+task = { path = "vendor/.git-sources/zed/crates/task" }
+telemetry = { path = "vendor/.git-sources/zed/crates/telemetry" }
+telemetry_events = { path = "vendor/.git-sources/zed/crates/telemetry_events" }
+terminal = { path = "vendor/.git-sources/zed/crates/terminal" }
+text = { path = "vendor/.git-sources/zed/crates/text" }
+theme = { path = "vendor/.git-sources/zed/crates/theme" }
+theme_settings = { path = "vendor/.git-sources/zed/crates/theme_settings" }
+ui = { path = "vendor/.git-sources/zed/crates/ui" }
+ui_input = { path = "vendor/.git-sources/zed/crates/ui_input" }
+ui_macros = { path = "vendor/.git-sources/zed/crates/ui_macros" }
+util = { path = "vendor/.git-sources/zed/crates/util" }
+util_macros = { path = "vendor/.git-sources/zed/crates/util_macros" }
+vim_mode_setting = { path = "vendor/.git-sources/zed/crates/vim_mode_setting" }
+watch = { path = "vendor/.git-sources/zed/crates/watch" }
+workspace = { path = "vendor/.git-sources/zed/crates/workspace" }
+worktree = { path = "vendor/.git-sources/zed/crates/worktree" }
+zed_actions = { path = "vendor/.git-sources/zed/crates/zed_actions" }
+zed_credentials_provider = { path = "vendor/.git-sources/zed/crates/zed_credentials_provider" }
+zed_env_vars = { path = "vendor/.git-sources/zed/crates/zed_env_vars" }
+zeta_prompt = { path = "vendor/.git-sources/zed/crates/zeta_prompt" }
+zlog = { path = "vendor/.git-sources/zed/crates/zlog" }
+ztracing = { path = "vendor/.git-sources/zed/crates/ztracing" }
+ztracing_macro = { path = "vendor/.git-sources/zed/crates/ztracing_macro" }

@@ -1,0 +1,139 @@
+diff --git a/crates/editor/src/display_map.rs b/crates/editor/src/display_map.rs
+index f65dbf4..519d549 100644
+--- a/crates/editor/src/display_map.rs
++++ b/crates/editor/src/display_map.rs
+@@ -91,7 +91,7 @@ pub use fold_map::{
+ pub use inlay_map::{InlayOffset, InlayPoint};
+ use invisibles::is_standalone_grapheme;
+ pub use invisibles::{is_invisible, replacement};
+-pub use wrap_map::{WrapPoint, WrapRow, WrapSnapshot};
++pub use wrap_map::{ExternalLineWrapper, WrapPoint, WrapRow, WrapSnapshot};
+ 
+ use collections::{HashMap, HashSet, IndexSet};
+ use gpui::{
+@@ -1376,6 +1376,16 @@ impl DisplayMap {
+         self.wrap_map.read(cx).is_rewrapping()
+     }
+ 
++    /// ZMC: this editor's external line wrapper (`None` — word wrapping).
++    pub fn set_external_line_wrapper(
++        &mut self,
++        wrap: Option<ExternalLineWrapper>,
++        cx: &mut Context<Self>,
++    ) {
++        self.wrap_map
++            .update(cx, |map, cx| map.set_external_line_wrapper(wrap, cx));
++    }
++
+     pub fn invalidate_semantic_highlights(&mut self, buffer_id: BufferId) {
+         Arc::make_mut(&mut self.semantic_token_highlights).remove(&buffer_id);
+     }
+diff --git a/crates/editor/src/display_map/wrap_map.rs b/crates/editor/src/display_map/wrap_map.rs
+index 27177a0..d3f2e2d 100644
+--- a/crates/editor/src/display_map/wrap_map.rs
++++ b/crates/editor/src/display_map/wrap_map.rs
+@@ -37,6 +37,11 @@ impl_for_row_types! {
+     WrapRow => RowDelta
+ }
+ 
++/// ZMC: external line wrapper, per editor. When set, soft-wrap boundaries
++/// come from it instead of `LineWrapper::wrap_line`.
++pub type ExternalLineWrapper =
++    fn(&[gpui::LineFragment], Pixels, &mut LineWrapper) -> Vec<gpui::Boundary>;
++
+ /// Handles soft wrapping of text.
+ ///
+ /// See the [`display_map` module documentation](crate::display_map) for more information.
+@@ -48,6 +53,7 @@ pub struct WrapMap {
+     wrap_width: Option<Pixels>,
+     background_task: Option<Task<()>>,
+     font_with_size: (Font, Pixels),
++    external_line_wrapper: Option<ExternalLineWrapper>,
+ }
+ 
+ #[derive(Clone)]
+@@ -91,6 +97,7 @@ struct LineFragmentBuilder {
+     font_id: FontId,
+     font_size: Pixels,
+     cached_replacement_widths: HashMap<char, Pixels>,
++    external_line_wrapper: Option<ExternalLineWrapper>,
+ }
+ 
+ impl LineFragmentBuilder {
+@@ -101,6 +108,7 @@ impl LineFragmentBuilder {
+             font_id,
+             font_size,
+             cached_replacement_widths: HashMap::default(),
++            external_line_wrapper: None,
+         }
+     }
+ 
+@@ -194,6 +202,7 @@ impl WrapMap {
+                 edits_since_sync: Default::default(),
+                 snapshot: WrapSnapshot::new(tab_snapshot),
+                 background_task: None,
++                external_line_wrapper: None,
+             };
+             this.set_wrap_width(wrap_width, cx);
+             mem::take(&mut this.edits_since_sync);
+@@ -263,6 +272,16 @@ impl WrapMap {
+         true
+     }
+ 
++    /// ZMC: sets this editor's external line wrapper and rewraps.
++    pub fn set_external_line_wrapper(
++        &mut self,
++        wrap: Option<ExternalLineWrapper>,
++        cx: &mut Context<Self>,
++    ) {
++        self.external_line_wrapper = wrap;
++        self.rewrap(cx);
++    }
++
+     #[ztracing::instrument(skip_all)]
+     fn rewrap(&mut self, cx: &mut Context<Self>) {
+         self.background_task.take();
+@@ -276,6 +295,7 @@ impl WrapMap {
+             let (font, font_size) = self.font_with_size.clone();
+             let mut fragment_builder =
+                 LineFragmentBuilder::new(text_system.clone(), &font, font_size);
++            fragment_builder.external_line_wrapper = self.external_line_wrapper;
+             let mut line_wrapper = text_system.line_wrapper(font, font_size);
+             let tab_snapshot = new_snapshot.tab_snapshot.clone();
+             let total_rows = tab_snapshot.max_point().row() as usize + 1;
+@@ -380,6 +400,7 @@ impl WrapMap {
+             let (font, font_size) = self.font_with_size.clone();
+             let mut fragment_builder =
+                 LineFragmentBuilder::new(text_system.clone(), &font, font_size);
++            fragment_builder.external_line_wrapper = self.external_line_wrapper;
+             let mut line_wrapper = text_system.line_wrapper(font, font_size);
+ 
+             let update_passes = pending_edits.len();
+@@ -652,7 +673,11 @@ impl WrapSnapshot {
+                     }
+ 
+                     let mut prev_boundary_ix = 0;
+-                    for boundary in line_wrapper.wrap_line(&line_fragments, wrap_width) {
++                    let boundaries: Vec<gpui::Boundary> = match fragment_builder.external_line_wrapper {
++                        Some(wrap) => wrap(&line_fragments, wrap_width, line_wrapper),
++                        None => line_wrapper.wrap_line(&line_fragments, wrap_width).collect(),
++                    };
++                    for boundary in boundaries {
+                         let wrapped = &line[prev_boundary_ix..boundary.ix];
+                         push_isomorphic(&mut edit_transforms, TextSummary::from(wrapped));
+                         edit_transforms.push(Transform::wrap(boundary.next_indent));
+diff --git a/crates/gpui/src/text_system/line_wrapper.rs b/crates/gpui/src/text_system/line_wrapper.rs
+index 678e9e0..e182522 100644
+--- a/crates/gpui/src/text_system/line_wrapper.rs
++++ b/crates/gpui/src/text_system/line_wrapper.rs
+@@ -489,8 +489,9 @@ impl LineWrapper {
+         matches!(c, '\u{202F}' | '\u{00A0}' | '\u{2011}')
+     }
+ 
++    /// Width of a character in this wrapper font (ZMC: public for external wrappers).
+     #[inline(always)]
+-    fn width_for_char(&mut self, c: char) -> Pixels {
++    pub fn width_for_char(&mut self, c: char) -> Pixels {
+         if (c as u32) < 128 {
+             if let Some(cached_width) = self.cached_ascii_char_widths[c as usize] {
+                 cached_width

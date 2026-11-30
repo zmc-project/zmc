@@ -1,0 +1,15 @@
+diff --git a/crates/gpui_wgpu/src/cosmic_text_system.rs b/crates/gpui_wgpu/src/cosmic_text_system.rs
+--- a/crates/gpui_wgpu/src/cosmic_text_system.rs
++++ b/crates/gpui_wgpu/src/cosmic_text_system.rs
+@@ -441,8 +441,11 @@
+                 "Segoe Fluent Icons",
+             ];
+ 
++            // ZMC: an emoji font has no 'm' either, but dropping it from the
++            // database also drops it from cosmic-text's own emoji fallback.
+             if font.as_swash().charmap().map('m') == 0
+                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
++                && !check_is_known_emoji_font(&postscript_name)
+             {
+                 self.font_system.db_mut().remove_face(font.id());
+                 continue;

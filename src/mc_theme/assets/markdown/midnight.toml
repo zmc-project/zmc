@@ -1,0 +1,82 @@
+# ZMC — тема рендеру Markdown «midnight»: кольори редактора MC на синьому.
+# Формат — doc/MarkdownRender.md.
+
+name = "midnight"
+
+# Підсвітка коду в блоках: "editor" — кольори редактора поточного скіна;
+# інакше — таблиця [syntax] з кольорами тегів (як у light.toml).
+syntax = "editor"
+
+# Колір кожного елемента — назва кольору палітри (doc/Palettes.md):
+# «radix.шкала.крок» чи «gnome.колір», з прозорістю — «… / відсоток».
+[colors]
+# Тло — синє MC, як у панелей і редактора.
+background = "gnome.blue"
+text = "radix.amber.7 / 77"
+heading = "radix.amber.7 / 60"
+# **жирний** (strong); без ключа — колір text.
+strong = "radix.orangeDark.11 / 83"
+muted = "radix.amber.7 / 48"
+rule = "radix.blueDark.7"
+table_rule = "radix.blueDark.7"
+table_header_rule = "radix.blueDark.7"
+code_block_background = "radix.blueDark.5"
+code_block_border = "radix.blueDark.5"
+inline_code_background = "radix.blueDark.5"
+inline_code_border = "radix.blueDark.5"
+inline_code_text = "radix.amber.7 / 77"
+quote_border = "radix.blueDark.7"
+quote_text = "radix.amber.7 / 77"
+link = "radix.blueDark.11 / 86"
+selection = "radix.cyanDark.11 / 25"
+
+[fonts]
+text = "Noto Serif"
+# "grid" — шрифт сітки ZMC ([Font] font в appearance.conf).
+code = "grid"
+
+# Кеглі — відсотки від базового кегля ([Markdown] font_size).
+[sizes]
+text = 100
+code = 87.5
+h1 = 225
+h2 = 175
+h3 = 137.5
+h4 = 112.5
+h5 = 100
+h6 = 100
+
+# Інтервал — множник кегля самого елемента.
+[line_height]
+text = 1.4
+code = 1.5
+h1 = 1.15
+h2 = 1.25
+h3 = 1.35
+h4 = 1.4
+h5 = 1.5
+h6 = 1.5
+
+# Відступи — відсотки від базового кегля.
+[spacing]
+document_top = 175
+document_bottom = 400
+block = 100
+heading_before = 200
+heading_after = 50
+code_block_padding_x = 100
+code_block_padding_y = 75
+code_block_margin = 25
+code_block_radius = 50
+inline_code_outset = 18.75
+list_marker = 187.5
+list_disc = 37.5
+table_cell_padding_x = 75
+table_cell_padding_y = 50
+column_margin = 200
+
+# Колонка тексту: на широкому вікні — відсоток ширини вікна; вікно вужче за
+# narrow_below (відсоток від базового кегля) — уся ширина з полями.
+[column]
+width = 90
+narrow_below = 6250

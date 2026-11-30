@@ -1,0 +1,18 @@
+#!/bin/bash
+# zmc: description = Extract the contents of a compressed tar file
+# zmc: screens = filemanager
+# zmc: match = *.tar.gz *.tar.z *.tgz *.tpz *.tar.lz *.tar.lz4 *.tar.lzma *.tar.lzo *.tar.7z *.tar.xz *.tar.zst *.tar.Z *.tar.bz2
+case $ZMC_FILE in
+    *.tar.7z)   prg=(7za e -so) ;;
+    *.tar.bz2)  prg=(bunzip2 -c) ;;
+    *.tar.gz|*.tar.z|*.tgz|*.tpz|*.tar.Z) prg=(gzip -dc) ;;
+    *.tar.lz)   prg=(lzip -dc) ;;
+    *.tar.lz4)  prg=(lz4 -dc) ;;
+    *.tar.lzma) prg=(lzma -dc) ;;
+    *.tar.lzo)  prg=(lzop -dc) ;;
+    *.tar.xz)   prg=(xz -dc) ;;
+    *.tar.zst)  prg=(zstd -dc) ;;
+    *)          exit 1 ;;
+esac
+"${prg[@]}" "$ZMC_FILE" | tar xvf -
+zmc-cmd Reread

@@ -1,0 +1,14 @@
+#!/bin/bash
+# zmc: description = View a manual page
+# zmc: mode = background
+# Пункти «m» і «1» mc.menu: сторінка man із файлу під курсором або за
+# ім'ям, у переглядачі.
+export MANROFFOPT='-c -Tlatin1' MAN_KEEP_FORMATTING=1
+case $ZMC_FILE in
+    *.[1-8]|*.man)
+        man -P cat -l "$ZMC_FILE" | zmc-cmd ViewData - ;;
+    *)
+        name=$(zmc-cmd Input "Enter manual name") || exit 0
+        [ -n "$name" ] || exit 0
+        man -P cat "$name" | zmc-cmd ViewData - ;;
+esac

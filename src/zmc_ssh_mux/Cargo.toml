@@ -1,0 +1,22 @@
+[package]
+name = "zmc_ssh_mux"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[[bin]]
+name = "zmc-ssh-mux"
+path = "src/main.rs"
+[dependencies]
+mc_paths.workspace = true
+anyhow.workspace = true
+capnp.workspace = true
+capnp-rpc.workspace = true
+futures.workspace = true
+libc.workspace = true
+log.workspace = true
+mc_proto.workspace = true
+mc_vfs.workspace = true
+smol.workspace = true

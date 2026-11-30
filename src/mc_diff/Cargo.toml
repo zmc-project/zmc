@@ -1,0 +1,17 @@
+[package]
+name = "mc_diff"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_diff.rs"
+doctest = false
+
+[dependencies]
+imara-diff.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

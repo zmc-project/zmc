@@ -1,0 +1,20 @@
+#!/bin/bash
+# zmc: description = Extract compressed tar files to subdirectories
+# zmc: screens = filemanager
+# zmc: match = *.tar.gz *.tgz *.tpz *.tar.Z *.tar.z *.tar.bz2 *.tar.xz *.tar.zst
+# Список — у масив, а не в трубу циклу: stdin команд лишається терміналом
+# (інакше `rm -i`, `ssh`, `ffmpeg` з'їли б решту списку).
+mapfile -d '' files < <(zmc-cmd -0 Get selected)
+for f in "${files[@]}"; do
+    name=$(basename "$f")
+    case $name in
+        *.tar.Z|*.tar.z|*.tar.gz) d=${name%.tar.*}; prg=(gzip -dc) ;;
+        *.tgz|*.tpz)             d=${name%.*}; prg=(gzip -dc) ;;
+        *.tar.bz2)               d=${name%.tar.bz2}; prg=(bunzip2 -c) ;;
+        *.tar.xz)                d=${name%.tar.xz}; prg=(xz -dc) ;;
+        *.tar.zst)               d=${name%.tar.zst}; prg=(zstd -dc) ;;
+        *) echo "$name: not a compressed tar file"; continue ;;
+    esac
+    mkdir -p "$d" && (cd "$d" && "${prg[@]}" "$f" | tar xvf -)
+done
+zmc-cmd Reread

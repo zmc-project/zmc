@@ -1,0 +1,33 @@
+Source: zmc
+Section: utils
+Priority: optional
+Maintainer: ZMC Project <zmc@svami.in.ua>
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Build-Depends: debhelper-compat (= 13),
+ clang,
+ cmake,
+ pkg-config,
+ libfontconfig-dev,
+ libfreetype-dev,
+ libwayland-dev,
+ libx11-xcb-dev,
+ libxkbcommon-x11-dev,
+ libzstd-dev
+
+Package: zmc
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ mesa-vulkan-drivers | vulkan-icd
+Recommends: file, xdg-utils, libglib2.0-bin, xz-utils, zstd, python3,
+ fonts-noto-mono, fonts-noto-core, fonts-noto-color-emoji
+Suggests: lz4, lzip, lzop
+Description: two-panel file manager in the spirit of Midnight Commander
+ ZMC reproduces the ergonomics and look of GNU Midnight Commander: two
+ file panels, the same key bindings, menus and dialogs, file operations
+ with masks, progress and conflict handling, a viewer, a diff viewer and a
+ built-in terminal with subshell.
+ .
+ It is not a terminal program: it runs in its own GPU-rendered window built
+ on the engines of the Zed editor (GPUI, the text editor and the terminal),
+ with full keyboard access, truecolor themes and native desktop integration.

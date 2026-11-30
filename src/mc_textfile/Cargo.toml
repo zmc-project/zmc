@@ -1,0 +1,20 @@
+[package]
+name = "mc_textfile"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_textfile.rs"
+doctest = false
+[dependencies]
+libc.workspace = true
+regex.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+text.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

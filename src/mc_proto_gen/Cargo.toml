@@ -1,0 +1,15 @@
+[package]
+name = "mc_proto_gen"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+# Генератор коду з схеми Cap'n Proto (script/gen-capnp.sh). Збірці ZMC не
+# потрібен: згенерований код лежить у src/mc_proto.
+[lints]
+workspace = true
+[[bin]]
+name = "mc_proto_gen"
+path = "src/main.rs"
+[dependencies]
+capnpc.workspace = true

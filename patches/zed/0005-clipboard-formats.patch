@@ -1,0 +1,300 @@
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+index 2ad7d78..6d907bb 100644
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -1062,6 +1062,8 @@ pub struct Editor {
+     debounced_selection_highlight_task: Option<(Range<Anchor>, Task<()>)>,
+     debounced_selection_highlight_complete: bool,
+     last_selection_from_search: bool,
++    /// ZMC: selections are copied to the primary selection (Linux).
++    selection_to_primary: bool,
+     document_highlights_task: Option<Task<()>>,
+     linked_editing_range_task: Option<Task<Option<()>>>,
+     linked_edit_ranges: linked_editing_ranges::LinkedEditingRanges,
+@@ -2439,6 +2441,7 @@ impl Editor {
+             debounced_selection_highlight_task: None,
+             debounced_selection_highlight_complete: false,
+             last_selection_from_search: false,
++            selection_to_primary: true,
+             document_highlights_task: None,
+             linked_editing_range_task: None,
+             pending_rename: None,
+@@ -3414,6 +3417,11 @@ impl Editor {
+         self.read_only || self.buffer.read(cx).read_only()
+     }
+ 
++    /// ZMC: whether selections are copied to the primary selection.
++    pub fn set_selection_to_primary(&mut self, on: bool) {
++        self.selection_to_primary = on;
++    }
++
+     pub fn set_read_only(&mut self, read_only: bool) {
+         self.read_only = read_only;
+     }
+diff --git a/crates/editor/src/selection.rs b/crates/editor/src/selection.rs
+index 875faf9..8823d0c 100644
+--- a/crates/editor/src/selection.rs
++++ b/crates/editor/src/selection.rs
+@@ -1532,7 +1532,7 @@ impl Editor {
+ 
+         // Copy selections to primary selection buffer
+         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+-        if local {
++        if local && self.selection_to_primary {
+             let selections = self
+                 .selections
+                 .all::<MultiBufferOffset>(&self.display_snapshot(cx));
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index c03653e..5c49d5e 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -2688,6 +2688,37 @@ impl std::fmt::Display for ClipboardReadError {
+ 
+ impl std::error::Error for ClipboardReadError {}
+ 
++/// ZMC: extra representations — MIME type and bytes — offered along with
++/// the text of the next `write_to_clipboard`, on platforms that let the owner
++/// offer several formats (X11, Wayland). The next write takes them.
++static CLIPBOARD_EXTRA_FORMATS: std::sync::Mutex<Vec<(String, Vec<u8>)>> =
++    std::sync::Mutex::new(Vec::new());
++
++/// ZMC: MIME types the next `read_from_clipboard` asks for before text, in
++/// order of preference. The first one available comes back as a string entry
++/// whose metadata is that MIME type. The next read takes them.
++static CLIPBOARD_WANTED_FORMATS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
++
++/// ZMC: see [`CLIPBOARD_EXTRA_FORMATS`].
++pub fn set_clipboard_extra_formats(formats: Vec<(String, Vec<u8>)>) {
++    *CLIPBOARD_EXTRA_FORMATS.lock().unwrap_or_else(|e| e.into_inner()) = formats;
++}
++
++/// ZMC: for the platform's `write_to_clipboard`.
++pub fn take_clipboard_extra_formats() -> Vec<(String, Vec<u8>)> {
++    std::mem::take(&mut *CLIPBOARD_EXTRA_FORMATS.lock().unwrap_or_else(|e| e.into_inner()))
++}
++
++/// ZMC: see [`CLIPBOARD_WANTED_FORMATS`].
++pub fn set_clipboard_wanted_formats(formats: Vec<String>) {
++    *CLIPBOARD_WANTED_FORMATS.lock().unwrap_or_else(|e| e.into_inner()) = formats;
++}
++
++/// ZMC: for the platform's `read_from_clipboard`.
++pub fn take_clipboard_wanted_formats() -> Vec<String> {
++    std::mem::take(&mut *CLIPBOARD_WANTED_FORMATS.lock().unwrap_or_else(|e| e.into_inner()))
++}
++
+ /// Either a ClipboardString or a ClipboardImage
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub enum ClipboardEntry {
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index 469eb44..62fe1e2 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -1323,6 +1323,7 @@ impl LinuxClient for WaylandClient {
+     }
+ 
+     fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
++        let extra = gpui::take_clipboard_extra_formats();
+         let mut state = self.0.borrow_mut();
+         let (Some(data_device_manager), Some(data_device)) = (
+             state.globals.data_device_manager.clone(),
+@@ -1343,6 +1344,10 @@ impl LinuxClient for WaylandClient {
+             for mime_type in TEXT_MIME_TYPES {
+                 data_source.offer(mime_type.to_string());
+             }
++            for (mime_type, _) in &extra {
++                data_source.offer(mime_type.clone());
++            }
++            state.clipboard.set_extra(extra);
+             data_source.offer(state.clipboard.self_mime());
+             data_device.set_selection(Some(&data_source), serial.as_raw());
+         }
+@@ -1353,7 +1358,15 @@ impl LinuxClient for WaylandClient {
+     }
+ 
+     fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+-        self.0.borrow_mut().clipboard.read()
++        // ZMC: formats asked for before text.
++        let wanted = gpui::take_clipboard_wanted_formats();
++        let mut state = self.0.borrow_mut();
++        if !wanted.is_empty()
++            && let Some(item) = state.clipboard.read_formats(&wanted)
++        {
++            return Some(item);
++        }
++        state.clipboard.read()
+     }
+ 
+     fn active_window(&self) -> Option<AnyWindowHandle> {
+diff --git a/crates/gpui_linux/src/linux/wayland/clipboard.rs b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+index 57ecd93..d28ce79 100644
+--- a/crates/gpui_linux/src/linux/wayland/clipboard.rs
++++ b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+@@ -31,6 +31,8 @@ pub(crate) struct Clipboard {
+ 
+     // Internal clipboard
+     contents: Option<ClipboardItem>,
++    /// ZMC: extra representations offered with `contents`.
++    extra: Vec<(String, Vec<u8>)>,
+     primary_contents: Option<ClipboardItem>,
+ 
+     // External clipboard
+@@ -149,6 +151,7 @@ impl Clipboard {
+             self_mime: format!("pid/{}", std::process::id()),
+ 
+             contents: None,
++            extra: Vec::new(),
+             primary_contents: None,
+ 
+             cached_read: None,
+@@ -162,6 +165,12 @@ impl Clipboard {
+         self.contents = Some(item);
+     }
+ 
++    /// ZMC: extra representations of the contents
++    /// (`gpui::set_clipboard_extra_formats`).
++    pub fn set_extra(&mut self, extra: Vec<(String, Vec<u8>)>) {
++        self.extra = extra;
++    }
++
+     pub fn set_primary(&mut self, item: ClipboardItem) {
+         self.primary_contents = Some(item);
+     }
+@@ -180,7 +189,11 @@ impl Clipboard {
+         self.self_mime.clone()
+     }
+ 
+-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
++    pub fn send(&self, mime_type: String, fd: OwnedFd) {
++        if let Some((_, bytes)) = self.extra.iter().find(|(mime, _)| *mime == mime_type) {
++            self.send_bytes(fd, bytes.clone());
++            return;
++        }
+         if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+             self.send_bytes(fd, text.as_bytes().to_owned());
+         }
+@@ -214,6 +227,25 @@ impl Clipboard {
+         Some(item)
+     }
+ 
++    /// ZMC: the first of `wanted` the offer has
++    /// (`gpui::set_clipboard_wanted_formats`), as a string whose metadata is
++    /// its MIME type.
++    pub fn read_formats(&mut self, wanted: &[String]) -> Option<ClipboardItem> {
++        let offer = self.current_offer.as_ref()?;
++        let own = offer.has_mime_type(&self.self_mime);
++        wanted.iter().find_map(|mime| {
++            let bytes = if own {
++                self.extra.iter().find(|(m, _)| m == mime)?.1.clone()
++            } else if offer.has_mime_type(mime) {
++                offer.read_bytes(&self.connection, mime)?
++            } else {
++                return None;
++            };
++            let text = String::from_utf8_lossy(&bytes).into_owned();
++            Some(ClipboardItem::new_string_with_metadata(text, mime.clone()))
++        })
++    }
++
+     pub fn read_primary(&mut self) -> Option<ClipboardItem> {
+         let offer = self.current_primary_offer.as_ref()?;
+         if let Some(cached) = self.cached_primary_read.clone() {
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index 3ab9a6e..1a68085 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -1775,8 +1775,9 @@ impl LinuxClient for X11Client {
+         let mut state = self.0.borrow_mut();
+         state
+             .clipboard
+-            .set_text(
++            .set_text_and_formats(
+                 std::borrow::Cow::Owned(item.text().unwrap_or_default()),
++                gpui::take_clipboard_extra_formats(),
+                 clipboard::ClipboardKind::Clipboard,
+                 clipboard::WaitConfig::None,
+             )
+@@ -1796,6 +1797,15 @@ impl LinuxClient for X11Client {
+ 
+     fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+         let state = self.0.borrow_mut();
++        // ZMC: formats asked for before text.
++        let wanted = gpui::take_clipboard_wanted_formats();
++        if !wanted.is_empty()
++            && let Ok(item) = state
++                .clipboard
++                .get_formats(&wanted, clipboard::ClipboardKind::Clipboard)
++        {
++            return Some(item);
++        }
+         // if the last copy was from this app, return our cached item
+         // which has metadata attached.
+         if state
+diff --git a/crates/gpui_linux/src/linux/x11/clipboard.rs b/crates/gpui_linux/src/linux/x11/clipboard.rs
+index 706e7b0..60fa992 100644
+--- a/crates/gpui_linux/src/linux/x11/clipboard.rs
++++ b/crates/gpui_linux/src/linux/x11/clipboard.rs
+@@ -363,6 +363,18 @@ impl Inner {
+         Err(Error::ContentNotAvailable)
+     }
+ 
++    /// ZMC: atom of a MIME type.
++    fn intern(&self, name: &str) -> Result<Atom> {
++        Ok(self
++            .server
++            .conn
++            .intern_atom(false, name.as_bytes())
++            .map_err(into_unknown)?
++            .reply()
++            .map_err(into_unknown)?
++            .atom)
++    }
++
+     fn parse_formats(bytes: &[u8]) -> Vec<Atom> {
+         bytes
+             .chunks_exact(4)
+@@ -990,6 +1002,44 @@ impl Clipboard {
+         self.inner.write(data, selection, wait)
+     }
+ 
++    /// ZMC: text plus extra representations
++    /// (`gpui::set_clipboard_extra_formats`).
++    pub(crate) fn set_text_and_formats(
++        &self,
++        message: Cow<'_, str>,
++        extra: Vec<(String, Vec<u8>)>,
++        selection: ClipboardKind,
++        wait: WaitConfig,
++    ) -> Result<()> {
++        let mut data = vec![ClipboardData {
++            bytes: message.into_owned().into_bytes(),
++            format: self.inner.atoms.UTF8_STRING,
++        }];
++        for (mime, bytes) in extra {
++            let format = self.inner.intern(&mime)?;
++            data.push(ClipboardData { bytes, format });
++        }
++        self.inner.write(data, selection, wait)
++    }
++
++    /// ZMC: the first of `mimes` the owner offers
++    /// (`gpui::set_clipboard_wanted_formats`), as a string whose metadata is
++    /// its MIME type.
++    pub(crate) fn get_formats(&self, mimes: &[String], selection: ClipboardKind) -> Result<ClipboardItem> {
++        let atoms = mimes
++            .iter()
++            .map(|mime| self.inner.intern(mime))
++            .collect::<Result<Vec<_>>>()?;
++        let data = self.inner.read(&atoms, selection)?;
++        let mime = atoms
++            .iter()
++            .position(|atom| *atom == data.format)
++            .map(|index| mimes[index].clone())
++            .ok_or(Error::ConversionFailure)?;
++        let text = String::from_utf8_lossy(&data.bytes).into_owned();
++        Ok(ClipboardItem::new_string_with_metadata(text, mime))
++    }
++
+     fn image_format_atom(&self, format: ImageFormat) -> Atom {
+         match format {
+             ImageFormat::Png => self.inner.atoms.PNG__MIME,

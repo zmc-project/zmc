@@ -1,0 +1,54 @@
+[package]
+name = "mc_shell"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_shell.rs"
+doctest = false
+[dependencies]
+mc_textfile.workspace = true
+mc_clipboard.workspace = true
+mc_paths.workspace = true
+mc_valise.workspace = true
+anyhow.workspace = true
+ashpd.workspace = true
+clock.workspace = true
+text.workspace = true
+gpui.workspace = true
+futures.workspace = true
+smol.workspace = true
+fs.workspace = true
+mc_cmd.workspace = true
+mc_config.workspace = true
+mc_fileops.workspace = true
+mc_diff.workspace = true
+mc_editor.workspace = true
+mc_lsp.workspace = true
+mc_ext.workspace = true
+mc_find.workspace = true
+mc_panel.workspace = true
+mc_widget.workspace = true
+mc_termview.workspace = true
+mc_text.workspace = true
+mc_vfs.workspace = true
+mc_viewer.workspace = true
+mc_theme.workspace = true
+markdown.workspace = true
+pulldown-cmark.workspace = true
+language.workspace = true
+editor.workspace = true
+project.workspace = true
+collections.workspace = true
+log.workspace = true
+uuid.workspace = true
+theme.workspace = true
+regex.workspace = true
+libc.workspace = true
+mc_session.workspace = true
+
+[dev-dependencies]
+mc_keymap.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "mc_find"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_find.rs"
+doctest = false
+[dependencies]
+mc_vfs.workspace = true
+futures.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

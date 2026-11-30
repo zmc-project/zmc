@@ -1,0 +1,232 @@
+diff --git a/alacritty_terminal/src/grid/mod.rs b/alacritty_terminal/src/grid/mod.rs
+index 4e394d9..1924ec3 100644
+--- a/alacritty_terminal/src/grid/mod.rs
++++ b/alacritty_terminal/src/grid/mod.rs
+@@ -135,6 +135,18 @@ pub struct Grid<T> {
+ 
+     /// Maximum number of lines in history.
+     max_scroll_limit: usize,
++
++    /// Rows dropped out of the scrollback history so far.
++    #[cfg_attr(feature = "serde", serde(default))]
++    dropped_rows: u64,
++
++    /// Logical lines among the dropped rows: a row without `WRAPLINE` ends one.
++    #[cfg_attr(feature = "serde", serde(default))]
++    dropped_lines: u64,
++
++    /// The last dropped row continued into the next one.
++    #[cfg_attr(feature = "serde", serde(default))]
++    dropped_wrapped: bool,
+ }
+ 
+ impl<T: GridCell + Default + PartialEq> Grid<T> {
+@@ -147,6 +159,9 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
+             cursor: Cursor::default(),
+             lines,
+             columns,
++            dropped_rows: 0,
++            dropped_lines: 0,
++            dropped_wrapped: false,
+         }
+     }
+ 
+@@ -154,6 +169,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
+     pub fn update_history(&mut self, history_size: usize) {
+         let current_history_size = self.history_size();
+         if current_history_size > history_size {
++            self.note_dropped_top(current_history_size - history_size);
+             self.raw.shrink_lines(current_history_size - history_size);
+         }
+         self.display_offset = min(self.display_offset, history_size);
+@@ -270,6 +286,10 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
+ 
+         // Only rotate the entire history if the active region starts at the top.
+         if region.start == 0 {
++            // Count the oldest rows this rotation drops out of the history.
++            let room = self.max_scroll_limit.saturating_sub(self.history_size());
++            self.note_dropped_top(positions.saturating_sub(room));
++
+             // Create scrollback for the new lines.
+             self.increase_scroll_limit(positions);
+ 
+@@ -380,8 +400,12 @@ impl<T> Grid<T> {
+     }
+ 
+     #[inline]
+-    pub fn clear_history(&mut self) {
++    pub fn clear_history(&mut self)
++    where
++        T: GridCell,
++    {
+         // Explicitly purge all lines from history.
++        self.note_dropped_top(self.history_size());
+         self.raw.shrink_lines(self.history_size());
+ 
+         // Reset display offset.
+@@ -428,6 +452,49 @@ impl<T> Grid<T> {
+         GridIterator { grid: self, point: start, end }
+     }
+ 
++    /// Rows dropped out of the scrollback history so far.
++    #[inline]
++    pub fn dropped_rows(&self) -> u64 {
++        self.dropped_rows
++    }
++
++    /// Logical lines among the dropped rows: a row without `WRAPLINE` ends one.
++    #[inline]
++    pub fn dropped_lines(&self) -> u64 {
++        self.dropped_lines
++    }
++
++    /// The last dropped row continued into the next one: the logical line at the top of the
++    /// history has lost its beginning.
++    #[inline]
++    pub fn dropped_wrapped(&self) -> bool {
++        self.dropped_wrapped
++    }
++
++    /// Count `count` rows from the top of the history down as dropped; rows below the screen are
++    /// blank.
++    pub(crate) fn note_dropped_top(&mut self, count: usize)
++    where
++        T: GridCell,
++    {
++        let top = -(self.history_size() as i32);
++        let bottom = self.lines as i32;
++        for line in (top..top + count as i32).map(Line::from) {
++            let wrapped = line.0 < bottom
++                && self.raw[line].last().is_some_and(|cell| cell.flags().contains(Flags::WRAPLINE));
++            self.note_dropped(wrapped);
++        }
++    }
++
++    /// Count one dropped row.
++    pub(crate) fn note_dropped(&mut self, wrapped: bool) {
++        self.dropped_rows += 1;
++        if !wrapped {
++            self.dropped_lines += 1;
++        }
++        self.dropped_wrapped = wrapped;
++    }
++
+     #[inline]
+     pub fn display_offset(&self) -> usize {
+         self.display_offset
+diff --git a/alacritty_terminal/src/grid/resize.rs b/alacritty_terminal/src/grid/resize.rs
+index 37f9369..8c54ee2 100644
+--- a/alacritty_terminal/src/grid/resize.rs
++++ b/alacritty_terminal/src/grid/resize.rs
+@@ -365,7 +365,14 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
+ 
+         // Reverse iterator and use it as the new grid storage.
+         let mut reversed: Vec<Row<T>> = new_raw.drain(..).rev().collect();
+-        reversed.truncate(self.max_scroll_limit + self.lines);
++        let kept = self.max_scroll_limit + self.lines;
++        if reversed.len() > kept {
++            for row in reversed[kept..].iter().rev() {
++                let wrapped = row.last().is_some_and(|cell| cell.flags().contains(Flags::WRAPLINE));
++                self.note_dropped(wrapped);
++            }
++        }
++        reversed.truncate(kept);
+         self.raw.replace_inner(reversed);
+ 
+         // Clamp display offset in case some lines went off.
+diff --git a/alacritty_terminal/src/term/mod.rs b/alacritty_terminal/src/term/mod.rs
+index 8eb6797..c17fa7d 100644
+--- a/alacritty_terminal/src/term/mod.rs
++++ b/alacritty_terminal/src/term/mod.rs
+@@ -265,6 +265,22 @@ impl TermDamageState {
+     }
+ }
+ 
++/// Semantic prompt mark (OSC 133) seen by the terminal.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct SemanticPrompt {
++    /// Mark kind: `A`, `B`, `C`, `D`, ...
++    pub kind: char,
++    /// Parameters after the kind, e.g. the exit code of `D`.
++    pub params: Vec<String>,
++    /// Cursor position at the mark.
++    pub point: Point,
++    /// Row of the cursor counted from the first row the grid ever had: rows dropped out of the
++    /// history plus the history plus the cursor line.
++    pub row: u64,
++    /// The mark was set on the alternate screen: `row` counts that grid, not the primary one.
++    pub alt: bool,
++}
++
+ pub struct Term<T> {
+     /// Terminal focus controlling the cursor shape.
+     pub is_focused: bool,
+@@ -327,6 +343,12 @@ pub struct Term<T> {
+ 
+     /// Config directly for the terminal.
+     config: Config,
++
++    /// Semantic prompt marks since the last `take_semantic_prompts`.
++    semantic_prompts: Vec<SemanticPrompt>,
++
++    /// Working directory (OSC 7) since the last `take_working_directory`.
++    working_directory: Option<String>,
+ }
+ 
+ /// Configuration options for the [`Term`].
+@@ -441,9 +463,26 @@ impl<T> Term<T> {
+             selection: Default::default(),
+             title: Default::default(),
+             mode: Default::default(),
++            semantic_prompts: Default::default(),
++            working_directory: Default::default(),
+         }
+     }
+ 
++    /// Semantic prompt marks (OSC 133) since the last call.
++    pub fn take_semantic_prompts(&mut self) -> Vec<SemanticPrompt> {
++        mem::take(&mut self.semantic_prompts)
++    }
++
++    /// Working directory (OSC 7) reported since the last call.
++    pub fn take_working_directory(&mut self) -> Option<String> {
++        self.working_directory.take()
++    }
++
++    /// The primary screen buffer, whichever grid is active.
++    pub fn primary_grid(&self) -> &Grid<Cell> {
++        if self.mode.contains(TermMode::ALT_SCREEN) { &self.inactive_grid } else { &self.grid }
++    }
++
+     /// Collect the information about the changes in the lines, which
+     /// could be used to minimize the amount of drawing operations.
+     ///
+@@ -2217,6 +2256,28 @@ impl<T: EventListener> Handler for Term<T> {
+         style.shape = shape;
+     }
+ 
++    #[inline]
++    fn semantic_prompt(&mut self, kind: char, params: &[&[u8]]) {
++        trace!("Semantic prompt: {kind}");
++        let point = self.grid.cursor.point;
++        let row = self.grid.dropped_rows()
++            + self.grid.history_size() as u64
++            + point.line.0.max(0) as u64;
++        let params = params.iter().map(|param| String::from_utf8_lossy(param).into_owned()).collect();
++        // Nobody takes them: keep the queue bounded.
++        if self.semantic_prompts.len() >= 1024 {
++            self.semantic_prompts.remove(0);
++        }
++        let alt = self.mode.contains(TermMode::ALT_SCREEN);
++        self.semantic_prompts.push(SemanticPrompt { kind, params, point, row, alt });
++    }
++
++    #[inline]
++    fn working_directory(&mut self, url: &str) {
++        trace!("Working directory: {url}");
++        self.working_directory = Some(url.to_owned());
++    }
++
+     #[inline]
+     fn set_title(&mut self, title: Option<String>) {
+         trace!("Setting title to '{title:?}'");

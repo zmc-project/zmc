@@ -1,0 +1,43 @@
+[package]
+name = "mc_opsbox"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_opsbox.rs"
+doctest = false
+[dependencies]
+mc_subshell.workspace = true
+mc_valise.workspace = true
+mc_paths.workspace = true
+anyhow.workspace = true
+mc_agent.workspace = true
+mc_diff.workspace = true
+serde_json.workspace = true
+capnp.workspace = true
+capnp-rpc.workspace = true
+clock.workspace = true
+futures.workspace = true
+libc.workspace = true
+log.workspace = true
+mc_cmd.workspace = true
+mc_fileops.workspace = true
+mc_frame.workspace = true
+mc_session.workspace = true
+mc_find.workspace = true
+mc_ext.workspace = true
+mc_proto.workspace = true
+mc_vfs.workspace = true
+mc_viewer.workspace = true
+mc_term.workspace = true
+mc_textfile.workspace = true
+smol.workspace = true
+sqlez.workspace = true
+text.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

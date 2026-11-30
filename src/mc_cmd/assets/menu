@@ -1,0 +1,13 @@
+# Вшите меню користувача: пункти дефолтного mc.menu, перенесені в команди.
+# Літери — як у MC, де пункти не зіткнулися.
+@  do-something
+3  compress-dir
+x  extract
+z  extract-to-dir
+y  gzip-toggle
+b  bzip2-toggle
+C  convert-gz-bz2
+a  append-to-other
+d  delete-if-copy
+m  man-page
+c  compile-c

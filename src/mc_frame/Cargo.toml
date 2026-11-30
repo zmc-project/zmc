@@ -1,0 +1,15 @@
+[package]
+name = "mc_frame"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_frame.rs"
+doctest = false
+
+# Кадр полотна Run screen (SPEC §37 SH-10.2): типи без Cap'n Proto і без GPUI,
+# спільні для `mc_session` (приймає кадр) і `mc_termview` (малює) — B-127.
+[dependencies]

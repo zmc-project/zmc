@@ -1,0 +1,24 @@
+diff --git a/crates/lsp/src/lsp.rs b/crates/lsp/src/lsp.rs
+index 2b602d2..a1cccac 100644
+--- a/crates/lsp/src/lsp.rs
++++ b/crates/lsp/src/lsp.rs
+@@ -1683,6 +1683,19 @@ impl LanguageServer {
+         Self::notify_internal::<T>(&outbound, params)
+     }
+ 
++    /// ZMC: a notification that goes into the outbound channel directly,
++    /// in order with requests sent after it (`notify` serializes on a
++    /// background task, so a request sent right after it may overtake it).
++    pub fn notify_ordered<T: notification::Notification>(&self, params: T::Params) -> Result<()> {
++        let message = serde_json::to_string(&Notification {
++            jsonrpc: JSON_RPC_VERSION,
++            method: T::METHOD,
++            params,
++        })?;
++        self.outbound_tx.try_send(message)?;
++        Ok(())
++    }
++
+     fn notify_internal<T: notification::Notification>(
+         outbound_tx: &async_channel::Sender<NotificationSerializer>,
+         params: T::Params,

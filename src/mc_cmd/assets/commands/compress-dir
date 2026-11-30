@@ -1,0 +1,26 @@
+#!/bin/bash
+# zmc: description = Compress the current directory
+# zmc: screens = filemanager
+# Пункти «3»–«8» mc.menu: один скрипт, формат — питанням.
+dir=$(basename "$ZMC_DIR")
+read -r -e -p "Name of the compressed file (without extension) [$dir]: " name
+name=${name:-$dir}
+read -r -e -p "Format: gz, bz2, xz, zst, 7z, lzo [gz]: " fmt
+fmt=${fmt:-gz}
+case $fmt in
+    gz)  pack() { gzip -f9; } ;;
+    bz2) pack() { bzip2 -f; } ;;
+    xz)  pack() { xz -f; } ;;
+    zst) pack() { zstd -f; } ;;
+    lzo) pack() { lzop -f; } ;;
+    7z)  pack() { 7za a -si "$1"; } ;;
+    *)   echo "Unknown format: $fmt"; exit 1 ;;
+esac
+cd "$ZMC_DIR/.." || exit 1
+out="$name.tar.$fmt"
+if [ "$fmt" = 7z ]; then
+    tar cf - "$dir" | pack "$out"
+else
+    tar cf - "$dir" | pack > "$out"
+fi && echo "../$out created."
+zmc-cmd Reread

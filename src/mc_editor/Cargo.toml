@@ -1,0 +1,35 @@
+[package]
+name = "mc_editor"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_editor.rs"
+doctest = false
+[dependencies]
+mc_clipboard.workspace = true
+anyhow.workspace = true
+clock.workspace = true
+text.workspace = true
+editor.workspace = true
+futures.workspace = true
+gpui.workspace = true
+grammars = { workspace = true, features = ["load-grammars"] }
+language.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+multi_buffer.workspace = true
+mc_text.workspace = true
+mc_textfile.workspace = true
+mc_theme.workspace = true
+regex.workspace = true
+theme.workspace = true
+zed_actions.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

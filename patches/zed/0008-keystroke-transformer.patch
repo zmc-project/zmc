@@ -1,0 +1,65 @@
+--- a/crates/gpui/src/window.rs	2026-10-24 11:55:15.463789679 +0300
++++ b/crates/gpui/src/window.rs	2026-10-24 11:59:44.191784349 +0300
+@@ -1243,6 +1243,9 @@
+     #[cfg(feature = "profiler")]
+     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
+     pub(crate) a11y: A11y,
++    /// ZMC: per-window keystroke transformer — modifies Keystroke before
++    /// the keymap dispatcher and PTY see it (swap_ctrl_alt, I-6.13).
++    keystroke_transformer: Option<Box<dyn Fn(&mut Keystroke)>>,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -2101,6 +2104,7 @@
+                 accessibility_force_disabled,
+                 initial_window_title,
+             ),
++            keystroke_transformer: None,
+         })
+     }
+ 
+@@ -2145,6 +2149,15 @@
+ }
+ 
+ impl Window {
++    /// ZMC: set a function that transforms every keystroke before the
++    /// keymap dispatcher and PTY see it.  Pass `None` to remove.
++    pub fn set_keystroke_transformer(
++        &mut self,
++        transformer: Option<Box<dyn Fn(&mut Keystroke)>>,
++    ) {
++        self.keystroke_transformer = transformer;
++    }
++
+     fn mark_view_dirty(&mut self, view_id: EntityId) {
+         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
+         // should already be dirty.
+@@ -5860,11 +5873,27 @@
+             }
+         }
+ 
+-        let Some(keystroke) = keystroke else {
++        let Some(mut keystroke) = keystroke else {
+             self.finish_dispatch_key_event(event, dispatch_path, self.context_stack(), cx);
+             return;
+         };
+ 
++        let transformed_event;
++        let event: &dyn Any = if let Some(transformer) = &self.keystroke_transformer {
++            transformer(&mut keystroke);
++            if let Some(kde) = event.downcast_ref::<KeyDownEvent>() {
++                transformed_event = KeyDownEvent {
++                    keystroke: keystroke.clone(),
++                    is_held: kde.is_held,
++                    prefer_character_input: kde.prefer_character_input,
++                };
++                &transformed_event
++            } else {
++                event
++            }
++        } else {
++            event
++        };
+         cx.propagate_event = true;
+         self.dispatch_keystroke_interceptors(event, self.context_stack(), cx);
+         if !cx.propagate_event {

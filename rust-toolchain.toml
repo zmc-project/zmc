@@ -1,0 +1,7 @@
+# Той самий тулчейн, що й у Zed коміту, на який прибиті залежності.
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]
+# Статичні Opsbox і zmc-cmd для хостів (script/build-opsbox.sh).
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]

@@ -1,0 +1,19 @@
+[package]
+name = "mc_valise"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_valise.rs"
+doctest = false
+
+# Валіза на диску (doc/SPEC-zmc.md §30 розділ 10): лише стандартна
+# бібліотека — файли й формати, без GPUI і без з'єднань.
+[dependencies]
+mc_paths.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

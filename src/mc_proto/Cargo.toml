@@ -1,0 +1,22 @@
+[package]
+name = "mc_proto"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_proto.rs"
+doctest = false
+[dependencies]
+capnp.workspace = true
+capnp-rpc.workspace = true
+capnp-futures.workspace = true
+clock.workspace = true
+text.workspace = true
+mc_vfs.workspace = true
+mc_fileops.workspace = true
+mc_find.workspace = true
+mc_textfile.workspace = true
+futures.workspace = true

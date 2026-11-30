@@ -1,0 +1,26 @@
+[package]
+name = "mc_session"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_session.rs"
+doctest = false
+[dependencies]
+mc_paths.workspace = true
+capnp.workspace = true
+capnp-rpc.workspace = true
+futures.workspace = true
+log.workspace = true
+mc_proto.workspace = true
+mc_frame.workspace = true
+mc_vfs.workspace = true
+mc_find.workspace = true
+mc_textfile.workspace = true
+clock.workspace = true
+text.workspace = true
+mc_fileops.workspace = true
+smol.workspace = true

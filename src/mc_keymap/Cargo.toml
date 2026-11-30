@@ -1,0 +1,13 @@
+[package]
+name = "mc_keymap"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_keymap.rs"
+doctest = false
+[dependencies]
+log.workspace = true

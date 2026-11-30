@@ -1,0 +1,33 @@
+size 80x24 cursor 1,0 Block visible=true blink=false alt=false modes=0x400 history=0
+--- screen
+ 0 0:0|done
+ 1 1:0|
+ 2 2:0|
+ 3 3:0|
+ 4 4:0|
+ 5 5:0|
+ 6 6:0|
+ 7 7:0|
+ 8 8:0|
+ 9 9:0|
+10 10:0|
+11 11:0|
+12 12:0|
+13 13:0|
+14 14:0|
+15 15:0|
+16 16:0|
+17 17:0|
+18 18:0|
+19 19:0|
+20 20:0|
+21 21:0|
+22 22:0|
+23 23:0|
+--- styles
+--- events
+--- marks
+--- replies
+\x1b]4;1;rgb:cdcd/0000/0000\x07\x1b]10;rgb:e5e5/e5e5/e5e5\x07\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?6c\x1b[0n\x1b[1;1R\x1b[8;24;80t\x1b[4;24;80t
+--- lines 0..1
+0: done

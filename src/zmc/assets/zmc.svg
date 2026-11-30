@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Іконка ZMC: дві панелі MC (зовнішня й внутрішня рамки, лінія mini-status),
+       жовта Z поверх, трохи виходить за панелі. Кольори прапора України:
+       синій #0057B7, жовтий #FFD700. -->
+  <g fill="#0057B7" stroke="#0B2A55" stroke-width="6">
+    <rect x="6" y="38" width="118" height="180"/><rect x="132" y="38" width="118" height="180"/>
+  </g>
+  <g fill="none" stroke="#E8F0FA" stroke-width="5">
+    <rect x="18" y="50" width="94" height="156"/><rect x="144" y="50" width="94" height="156"/>
+    <line x1="18" y1="176" x2="112" y2="176"/><line x1="144" y1="176" x2="238" y2="176"/>
+  </g>
+  <path d="M78 8 H182 V40 L112 214 H182 V248 H74 V214 L144 42 H78 Z" fill="#FFD700" stroke="#1B1B1B" stroke-width="7" stroke-linejoin="round"/>
+</svg>

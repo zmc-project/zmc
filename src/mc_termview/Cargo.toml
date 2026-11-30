@@ -1,0 +1,20 @@
+[package]
+name = "mc_termview"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_termview.rs"
+doctest = false
+[dependencies]
+anyhow.workspace = true
+collections.workspace = true
+futures.workspace = true
+gpui.workspace = true
+mc_frame.workspace = true
+mc_text.workspace = true
+mc_theme.workspace = true
+util.workspace = true

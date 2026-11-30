@@ -1,0 +1,230 @@
+zmc (0.19.0) stable; urgency=medium
+
+  * new feature: Runs (Shift+F12) replaces Main log: each command runs
+    in its own terminal, its record stays in Runs with the full output.
+  * new feature: Shell layer: commands typed under the panels run in a
+    real bash Shell that keeps its state, history and directory; F12
+    opens another Shell.
+  * removed: The 300 ms moment before command output is shown is gone;
+    the output decides.
+  * new feature: Shell layer strip: a command run from the panels shows
+    its output in a strip under them, and the panels get shorter instead
+    of being painted over.
+  * new feature: Files open at once whatever their size: F3 views a
+    window of the file around the position, with selection, copying,
+    search and language servers, and never reads it whole.
+  * removed: The Language servers dialog, server installation, idle
+    stop, rename (Alt+Shift+R), diagnostics and inline hints are gone;
+    the old idle_minutes setting is ignored.
+  * new feature: lscode is the one language server for every language:
+    go to definition, usages, type info, implementations (Alt+Shift+I)
+    and project symbol search (Alt+Shift+F) answer from the project's
+    index.
+  * removed: Voice input through pysar is no longer built in: the
+    Dictate and CancelDictation commands, Ctrl+Shift+Space and the side
+    mouse buttons are gone, and the build needs no package beyond the
+    distribution.
+  * changed: ZedMC is now ZMC: the binary, the package, the zmc-cmd
+    client and the Python module are named zmc, and the config, state,
+    data and socket directories moved from zedmc to zmc without
+    migration.
+  * changed: The Debian package maintainer is ZMC Project
+    <zmc@svami.in.ua>.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Mon, 30 Nov 2026 01:40:37 +0200
+
+zmc (0.14.2) stable; urgency=medium
+
+  * Packaging only: script/release-build vX.Y.Z builds the package from
+    a release tag.
+  * The source tree builds right after a release while debian/changelog
+    has an open entry.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Tue, 20 Oct 2026 11:05:37 +0300
+
+zmc (0.14.1) stable; urgency=medium
+
+  * Close all ZMC windows of this machine before the update.
+  * Retry after a failed append no longer duplicates data; a diff merge keeps unsaved edits.
+  * Esc on "Waiting for ..." stops the work itself; Opsbox restart ends hanging operations.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Mon, 19 Oct 2026 08:22:55 +0300
+
+zmc (0.14.0) UNRELEASED; urgency=medium
+
+  * A late answer lands only on the panel, screen or session it was asked for.
+  * F7 puts the cursor on the new directory; Chmod and Chown keep the marks after Abort.
+  * Quitting stops when the list of unsaved files cannot be read; Goto line works as in MC.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 18 Oct 2026 07:36:22 +0300
+
+zmc (0.13.0) UNRELEASED; urgency=medium
+
+  * Close all ZMC windows of this machine before the update.
+  * Open files of a session with their unsaved edits survive an Opsbox restart and a reboot.
+  * Every start lists the free sessions of the camp; each edit goes to the draft at once.
+  * A window has a current project; Esc closes every dialog.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sat, 17 Oct 2026 12:58:34 +0300
+
+zmc (0.12.13) UNRELEASED; urgency=medium
+
+  * Starting with a valise no longer hangs on "Opening valise".
+  * A Claude Code chat that finishes while you are elsewhere rings again, and a chat shows its
+    state and title in Screens and the window title.
+  * Clicking in the command line places the cursor; Replace in the editor is on Ctrl+F7.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Thu, 15 Oct 2026 10:07:11 +0300
+
+zmc (0.12.12) UNRELEASED; urgency=medium
+
+  * Close all ZMC windows of this machine before the update.
+  * File operation questions, dialogs and edits survive a lost connection or a session change.
+  * A detached command keeps running after its session closes, for up to a day.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Tue, 13 Oct 2026 22:26:56 +0300
+
+zmc (0.12.11) UNRELEASED; urgency=medium
+
+  * Scrolling a running command or a chat with the mouse wheel no longer crashes the window.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Mon, 12 Oct 2026 22:20:08 +0300
+
+zmc (0.12.10) UNRELEASED; urgency=medium
+
+  * Dialogs, panels and screen closing as objects of the window.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Mon, 12 Oct 2026 15:39:41 +0300
+
+zmc (0.12.9) UNRELEASED; urgency=medium
+
+  * Copies for programs and filtered views owned by the session.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Mon, 12 Oct 2026 12:49:39 +0300
+
+zmc (0.12.8) UNRELEASED; urgency=medium
+
+  * Session of the window that outlives a lost connection.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Mon, 12 Oct 2026 12:22:37 +0300
+
+zmc (0.12.7) UNRELEASED; urgency=medium
+
+  * Camp of the window and file identity by machine.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 22:35:29 +0300
+
+zmc (0.12.6) UNRELEASED; urgency=medium
+
+  * Archives, temporary copies and file transfer: one object each, one transfer loop.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 22:09:36 +0300
+
+zmc (0.12.5) UNRELEASED; urgency=medium
+
+  * Fixes from the code review: clipboard paste in Main log, Pult settings copies, quitting,
+    document state on reconnect, archives on servers, the wrapped viewer.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 12:01:01 +0300
+
+zmc (0.12.4) UNRELEASED; urgency=medium
+
+  * Documentation: requirements for host process builds, release profile planned.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 10:15:49 +0300
+
+zmc (0.12.3) UNRELEASED; urgency=medium
+
+  * Opsbox: waiting for windows, idle exit, last Run screen and errors follow one path.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 09:27:23 +0300
+
+zmc (0.12.2) UNRELEASED; urgency=medium
+
+  * Exit and file actions on servers: screens, editor waiters and copies follow one path.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 02:22:10 +0300
+
+zmc (0.12.1) UNRELEASED; urgency=medium
+
+  * Writing to ops:// streams into place on the host; read errors are reported, not shown as the end of the file.
+  * Compare directories, Thorough, runs on the host with progress, Skip and Abort.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 11 Oct 2026 01:04:37 +0300
+
+zmc (0.12.0) UNRELEASED; urgency=medium
+
+  * Saving, copying and merging write a file in place with one guarantee: a failed write leaves the target untouched or asks whether to keep the incomplete file.
+  * Backup file copies a file next to itself under a name from the backup_name template.
+  * A file from a server or an archive always opens at its real place.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sat, 10 Oct 2026 13:39:00 +0300
+
+zmc (0.11.0) UNRELEASED; urgency=medium
+
+  * Every command gets the environment of the valise's Parent shell: PATH and variables are the same in the Prompt, in dialogs and in runs.
+  * Transfers name the failed target; paused uploads leave the rest of the work with the server running.
+  * Many fixes from code review: archives, SFTP host keys, language servers, editor search, panel details as in MC.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Fri, 09 Oct 2026 16:58:16 +0300
+
+zmc (0.10.0) UNRELEASED; urgency=medium
+
+  * A Markdown document opens in the panel as a directory of its sections: view, edit, export and cut a section like a file.
+  * Copying, moving and deleting on servers, in archives and between hosts work like local ones.
+  * Every command typed under the panels runs on its own; the result shows above the panels, the Main log keeps every command.
+  * Dialogs and background answers reach only the dialog or file that asked for them.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Thu, 08 Oct 2026 15:03:50 +0300
+
+zmc (0.7.0) UNRELEASED; urgency=medium
+
+  * Claude Code runs as is in a terminal chat screen; chats are those Claude Code keeps on the host.
+  * Markdown links file#L42 open the editor at the line; Ctrl+X Ctrl+A mentions tagged files in the chat.
+  * Valise pointers open as a local copy saved back with Upload valise; bash history merges on close.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 04 Oct 2026 22:37:16 +0300
+
+zmc (0.6.2) UNRELEASED; urgency=medium
+
+  * Ctrl+D in the base shell quits ZMC, as in MC; the window title shows the shell on screen.
+  * Active VFS list (Ctrl+X A); subpixel antialiasing from the desktop settings.
+  * Bold text color in Markdown themes; full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sat, 03 Oct 2026 09:13:50 +0300
+
+zmc (0.6.1) UNRELEASED; urgency=medium
+
+  * Valises and camps: two processes (window and host process), remote hosts over SSH.
+  * Claude Code agent chats, session pickup, language servers, voice input via pysar.
+  * Fixes since 0.6.0; full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sat, 03 Oct 2026 03:32:02 +0300
+
+zmc (0.1.0) UNRELEASED; urgency=medium
+
+  * Initial package: two-panel file manager in the spirit of Midnight Commander.
+
+ -- ZMC Project <zmc@svami.in.ua>  Wed, 23 Sep 2026 17:09:48 +0300

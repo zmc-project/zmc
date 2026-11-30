@@ -1,0 +1,38 @@
+diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
+index 51585b5..e678043 100644
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -350,3 +350,19 @@ pub struct GpuSpecs {
+     /// Further information about the driver, as reported by Vulkan.
+     pub driver_info: String,
+ }
++
++/// ZMC: upper limit for background executor threads; 0 means one per CPU.
++static BACKGROUND_THREAD_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// ZMC: limit background executor threads; call before the platform starts.
++pub fn set_background_thread_limit(limit: usize) {
++    BACKGROUND_THREAD_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// ZMC: see [`set_background_thread_limit`].
++pub fn background_thread_limit() -> Option<usize> {
++    match BACKGROUND_THREAD_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
++        0 => None,
++        limit => Some(limit),
++    }
++}
+diff --git a/crates/gpui_linux/src/linux/dispatcher.rs b/crates/gpui_linux/src/linux/dispatcher.rs
+index fd9caf8..d130749 100644
+--- a/crates/gpui_linux/src/linux/dispatcher.rs
++++ b/crates/gpui_linux/src/linux/dispatcher.rs
+@@ -32,6 +32,9 @@ impl LinuxDispatcher {
+         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
+         let thread_count =
+             std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
++        // ZMC: the application may ask for fewer threads.
++        let thread_count = gpui::background_thread_limit()
++            .map_or(thread_count, |limit| thread_count.min(limit.max(MIN_THREADS)));
+ 
+         let mut background_threads = (0..thread_count)
+             .map(|i| {

@@ -1,0 +1,13 @@
+#!/bin/bash
+# zmc: description = Bzip2 or bunzip2 the selected files
+# zmc: screens = filemanager
+# Список — у масив, а не в трубу циклу: stdin команд лишається терміналом
+# (інакше `rm -i`, `ssh`, `ffmpeg` з'їли б решту списку).
+mapfile -d '' files < <(zmc-cmd -0 Get selected)
+for f in "${files[@]}"; do
+    case $f in
+        *.bz2) bzip2 -d -v "$f" ;;
+        *)     bzip2 -v "$f" ;;
+    esac
+done
+zmc-cmd Reread

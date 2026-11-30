@@ -1,0 +1,21 @@
+[package]
+name = "mc_agent"
+version = "0.19.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_agent.rs"
+doctest = false
+
+# Claude Code на хості табору (doc/SPEC-zmc.md §31): chats, назви, живі
+# сесії, перенос, логін.
+[dependencies]
+mc_paths.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

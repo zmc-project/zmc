@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ZMC
+GenericName=File Manager
+Comment=Two-panel file manager in the spirit of Midnight Commander
+Exec=zmc
+Icon=zmc
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=mc;midnight;commander;files;

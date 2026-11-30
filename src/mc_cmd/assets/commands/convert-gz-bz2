@@ -1,0 +1,21 @@
+#!/bin/bash
+# zmc: description = Convert gz<->bz2, tar.gz<->tar.bz2 & tgz->tar.bz2
+# zmc: screens = filemanager
+# zmc: match = *.gz *.tgz *.tpz *.Z *.z *.bz2
+# Список — у масив, а не в трубу циклу: stdin команд лишається терміналом
+# (інакше `rm -i`, `ssh`, `ffmpeg` з'їли б решту списку).
+mapfile -d '' files < <(zmc-cmd -0 Get selected)
+for f in "${files[@]}"; do
+    case $f in
+        *.bz2)       d=${f%.bz2} ;;
+        *.gz|*.Z|*.z) d=${f%.*} ;;
+        *.tgz|*.tpz) d=${f%.*}.tar ;;
+        *) echo "$f: not compressed"; continue ;;
+    esac
+    if [ "${f##*.}" = bz2 ]; then
+        bunzip2 -v "$f" && gzip -f9 -v "$d"
+    else
+        gunzip -v "$f" && bzip2 -v "$d"
+    fi
+done
+zmc-cmd Reread

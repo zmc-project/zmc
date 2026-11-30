@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# claude-move OLD NEW — chats Claude Code директорії OLD переходять до NEW
+# (doc/SPEC-zmc.md §31 CS-7.1, DR-146).
+#
+# Chat — транскрипт <конфіг>/projects/<код директорії>/<сесія>.jsonl і каталог
+# сесії поруч. Береться кожен chat, чий cwd — OLD чи його підкаталог; OLD у
+# транскрипті й файлах сесії заміняється на NEW лише цілим шляхом; chat
+# переходить у каталог chats нової директорії. Живий chat (claude з цією
+# сесією працює) і chat, який там уже є, пропускаються.
+#
+# Вивід — рядок на chat: «moved <сесія>» чи «skipped <сесія>: <чому>».
+# Код: 0 — усе перенесено, 1 — щось пропущено, 2 — помилка аргументів.
+set -uo pipefail
+export LC_ALL=C
+
+if [[ $# -ne 2 || -z $1 || -z $2 || $1 != /* || $2 != /* ]]; then
+    echo "usage: claude-move OLD NEW  (absolute directories)" >&2
+    exit 2
+fi
+config=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+projects=$config/projects
+# Claude Code пише справжній шлях: OLD — як є, якщо його вже нема.
+old=$1
+[[ -d $old ]] && old=$(realpath -- "$old")
+old=${old%/}
+new=$(realpath -m -- "$2")
+[[ $old == "$new" ]] && exit 0
+[[ -d $projects ]] || exit 0
+
+# Код директорії: усе, крім латинських літер і цифр, — «-», по одному на
+# одиницю UTF-16, як рахує Claude Code: байти-продовження UTF-8 геть, перший
+# байт знака за межами BMP — два дефіси, решта — один.
+encode() { printf '%s' "$1" | sed 's/[\x80-\xbf]//g; s/[\xf0-\xf7]/--/g; s/[^A-Za-z0-9]/-/g'; }
+# Шлях як регулярний вираз ERE і як заміна sed.
+regex() { printf '%s' "$1" | sed 's/[][\.*^$(){}+?|]/\\&/g'; }
+replacement() { printf '%s' "$1" | sed 's/[\&]/\\&/g'; }
+d=$'\001'
+# Лише цілий шлях (A-3.10): перед ним — не знак шляху й не «/», після — не
+# знак імені; байти не-ASCII — теж знаки імені (`projект`). Цикл — бо
+# сусідні входження ділять межовий знак.
+script=":a;s${d}(^|[^A-Za-z0-9._/\x80-\xff-])$(regex "$old")([^A-Za-z0-9._\x80-\xff-]|\$)${d}\\1$(replacement "$new")\\2${d};ta"
+
+# Чи жива сесія: процес із реєстру є і стартував тоді, коли записано.
+live() {
+    local file pid started
+    for file in "$config"/sessions/*.json; do
+        [[ -f $file ]] || continue
+        grep -q "\"sessionId\":\"$1\"" "$file" || continue
+        pid=$(grep -o '"pid":[0-9]*' "$file" | head -1 | cut -d: -f2)
+        started=$(grep -o '"procStart":"[^"]*"' "$file" | head -1 | cut -d'"' -f4)
+        [[ -n $pid && -r /proc/$pid/stat ]] || continue
+        [[ $(sed 's/.*) //' "/proc/$pid/stat" | cut -d' ' -f20) == "$started" ]] && return 0
+    done
+    return 1
+}
+
+skipped=0
+for transcript in "$projects"/*/*.jsonl; do
+    [[ -f $transcript ]] || continue
+    cwd=$(grep -m1 -o '"cwd":"[^"]*"' "$transcript" | cut -d'"' -f4)
+    [[ $cwd == "$old" || $cwd == "$old"/* ]] || continue
+    session=$(basename "$transcript" .jsonl)
+    folder=$(dirname "$transcript")
+    target=$projects/$(encode "$new${cwd#"$old"}")
+    if live "$session"; then
+        echo "skipped $session: it is open"
+        skipped=1
+        continue
+    fi
+    if [[ $folder == "$target" ]]; then
+        continue
+    fi
+    if [[ -e $target/$session.jsonl || -e $target/$session ]]; then
+        echo "skipped $session: it is already there"
+        skipped=1
+        continue
+    fi
+    mkdir -p "$target" || exit 1
+    tmp=$target/.$session.zmc
+    rm -rf "$tmp" "$tmp.jsonl"
+    # Права — від оригіналу: транскрипт 0600, umask дав би 0644.
+    if ! sed -E "$script" "$transcript" > "$tmp.jsonl" || ! chmod --reference="$transcript" "$tmp.jsonl"; then
+        rm -f "$tmp.jsonl"
+        echo "skipped $session: cannot write $target"
+        skipped=1
+        continue
+    fi
+    if [[ -d $folder/$session ]]; then
+        if ! cp -a "$folder/$session" "$tmp" || ! find "$tmp" -type f -exec sed -E -i "$script" {} +; then
+            rm -rf "$tmp" "$tmp.jsonl"
+            echo "skipped $session: cannot copy its directory"
+            skipped=1
+            continue
+        fi
+        mv "$tmp" "$target/$session"
+        rm -rf "${folder:?}/$session"
+    fi
+    touch -r "$transcript" "$tmp.jsonl"
+    mv "$tmp.jsonl" "$target/$session.jsonl"
+    rm -f "$transcript"
+    # Останній chat пішов — решта каталогу (пам'ять проєкту `memory/`) теж,
+    # якщо в новому каталозі такого ще нема (CS-7.1).
+    if ! compgen -G "$folder/*.jsonl" > /dev/null; then
+        for rest in "$folder"/* "$folder"/.[!.]*; do
+            [[ -e $rest ]] || continue
+            name=$(basename "$rest")
+            [[ -e $target/$name ]] && continue
+            mv "$rest" "$target/$name" && find "$target/$name" -type f -exec sed -E -i "$script" {} +
+        done
+    fi
+    rmdir --ignore-fail-on-non-empty "$folder" 2>/dev/null
+    echo "moved $session"
+done
+exit $skipped

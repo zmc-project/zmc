@@ -1,0 +1,79 @@
+diff --git a/crates/gpui_wgpu/src/cosmic_text_system.rs b/crates/gpui_wgpu/src/cosmic_text_system.rs
+index 0d04438..df6a55e 100644
+--- a/crates/gpui_wgpu/src/cosmic_text_system.rs
++++ b/crates/gpui_wgpu/src/cosmic_text_system.rs
+@@ -21,6 +21,32 @@ use swash::{
+ };
+ use unicode_segmentation::UnicodeSegmentation;
+ 
++/// ZMC: a glyph bitmap from an external rasterizer. `left` / `top` place
++/// the bitmap relative to the glyph origin (y up), as swash `Placement` does;
++/// `data` is 8-bit coverage, `width * height`, or with `subpixel` RGBA
++/// per-subpixel coverage, `width * height * 4`.
++pub struct ExternalGlyph {
++    pub left: i32,
++    pub top: i32,
++    pub width: u32,
++    pub height: u32,
++    pub data: Vec<u8>,
++    pub subpixel: bool,
++}
++
++/// ZMC: external glyph rasterizer — font file bytes, face index, glyph id,
++/// pixel size, horizontal subpixel offset in device pixels, whether subpixel
++/// rendering is requested. `None` — swash.
++pub type ExternalGlyphRasterizer = fn(&[u8], u32, u32, f32, f32, bool) -> Option<ExternalGlyph>;
++
++static EXTERNAL_GLYPH_RASTERIZER: std::sync::OnceLock<ExternalGlyphRasterizer> =
++    std::sync::OnceLock::new();
++
++/// ZMC: installs the external rasterizer for monochrome glyphs (once per process).
++pub fn set_external_glyph_rasterizer(rasterizer: ExternalGlyphRasterizer) {
++    let _ = EXTERNAL_GLYPH_RASTERIZER.set(rasterizer);
++}
++
+ pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+@@ -511,6 +537,41 @@ impl CosmicTextSystemState {
+         let font_ref = loaded_font.font.as_swash();
+         let pixel_size = f32::from(params.font_size);
+ 
++        if !params.is_emoji
++            && let Some(rasterize) = EXTERNAL_GLYPH_RASTERIZER.get()
++        {
++            let face_index = self
++                .font_system
++                .db()
++                .face(loaded_font.font.id())
++                .map_or(0, |face| face.index);
++            let offset_x = params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32;
++            if let Some(glyph) = rasterize(
++                loaded_font.font.data(),
++                face_index,
++                params.glyph_id.0,
++                pixel_size * params.scale_factor,
++                offset_x,
++                params.subpixel_rendering,
++            ) {
++                return Ok(swash::scale::image::Image {
++                    source: Source::Outline,
++                    content: if glyph.subpixel {
++                        swash::scale::image::Content::SubpixelMask
++                    } else {
++                        swash::scale::image::Content::Mask
++                    },
++                    placement: swash::zeno::Placement {
++                        left: glyph.left,
++                        top: glyph.top,
++                        width: glyph.width,
++                        height: glyph.height,
++                    },
++                    data: glyph.data,
++                });
++            }
++        }
++
+         let subpixel_offset = Vector::new(
+             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
+             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,

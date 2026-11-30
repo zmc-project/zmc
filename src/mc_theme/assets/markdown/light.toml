@@ -1,0 +1,100 @@
+# ZMC — тема рендеру Markdown «light»: біле тло, як Claude Web.
+# Формат — doc/MarkdownRender.md.
+
+name = "light"
+
+# Кольори — кроки світлих шкал Radix Colors (doc/Palettes.md): radix.slate, radix.blue.
+[colors]
+background = "radix.slate.1"
+text = "radix.slate.12"
+heading = "radix.slate.12"
+muted = "radix.slate.11"
+rule = "radix.slate.6"
+table_rule = "radix.slate.6"
+table_header_rule = "radix.slate.8"
+code_block_background = "radix.slate.2"
+code_block_border = "radix.slate.6"
+inline_code_background = "radix.slate.3"
+inline_code_border = "radix.slate.6"
+inline_code_text = "radix.slate.12"
+quote_border = "radix.slate.6"
+quote_text = "radix.slate.11"
+link = "radix.blue.11"
+selection = "radix.blue.11 / 25"
+
+# Підсвітка коду — кроки 11 світлих шкал Radix у ролях One Light; тег без
+# свого кольору бере default.
+[syntax]
+default = "radix.slate.12"
+keyword = "radix.plum.11"
+preproc = "radix.plum.11"
+"keyword.preproc" = "radix.plum.11"
+"keyword.directive" = "radix.plum.11"
+type = "radix.amber.11"
+constructor = "radix.amber.11"
+enum = "radix.amber.11"
+variant = "radix.orange.11"
+constant = "radix.orange.11"
+boolean = "radix.orange.11"
+number = "radix.orange.11"
+attribute = "radix.orange.11"
+string = "radix.grass.11"
+"string.regex" = "radix.grass.11"
+"text.literal" = "radix.grass.11"
+"diff.plus" = "radix.grass.11"
+"string.escape" = "radix.cyan.11"
+"string.special" = "radix.cyan.11"
+label = "radix.cyan.11"
+lifetime = "radix.cyan.11"
+comment = "radix.slate.9"
+"function.special" = "radix.blue.11"
+link_uri = "radix.blue.11"
+"variable.special" = "radix.tomato.11"
+tag = "radix.tomato.11"
+title = "radix.tomato.11"
+"diff.minus" = "radix.tomato.11"
+
+[fonts]
+text = "Noto Serif"
+code = "grid"
+
+[sizes]
+text = 100
+code = 87.5
+h1 = 225
+h2 = 175
+h3 = 137.5
+h4 = 112.5
+h5 = 100
+h6 = 100
+
+[line_height]
+text = 1.6
+code = 1.5
+h1 = 1.15
+h2 = 1.25
+h3 = 1.35
+h4 = 1.4
+h5 = 1.5
+h6 = 1.5
+
+[spacing]
+document_top = 175
+document_bottom = 400
+block = 100
+heading_before = 200
+heading_after = 50
+code_block_padding_x = 100
+code_block_padding_y = 75
+code_block_margin = 25
+code_block_radius = 50
+inline_code_outset = 18.75
+list_marker = 187.5
+list_disc = 37.5
+table_cell_padding_x = 75
+table_cell_padding_y = 50
+column_margin = 200
+
+[column]
+width = 90
+narrow_below = 6250
