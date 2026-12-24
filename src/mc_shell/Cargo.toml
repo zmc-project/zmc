@@ -1,6 +1,6 @@
 [package]
 name = "mc_shell"
-version = "0.19.0"
+version = "0.21.0"
 edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
@@ -37,8 +37,7 @@ mc_text.workspace = true
 mc_vfs.workspace = true
 mc_viewer.workspace = true
 mc_theme.workspace = true
-markdown.workspace = true
-pulldown-cmark.workspace = true
+mc_markdown.workspace = true
 language.workspace = true
 editor.workspace = true
 project.workspace = true
@@ -49,6 +48,5 @@ theme.workspace = true
 regex.workspace = true
 libc.workspace = true
 mc_session.workspace = true
-
-[dev-dependencies]
+mc_scroll.workspace = true
 mc_keymap.workspace = true

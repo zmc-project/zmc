@@ -27,13 +27,7 @@ const BUILTIN: &str = include_str!("../assets/mc.ext.ini");
 /// із бінарником, у `../share/zmc/ext.d` (`/usr/bin` → `/usr/share/zmc`);
 /// без пакета (запуск із `target/`) — у сирцях, звідки зібрано.
 pub fn helpers_dir() -> PathBuf {
-    let packaged = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/zmc/ext.d")));
-    match packaged {
-        Some(dir) if dir.is_dir() => dir,
-        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/ext.d")),
-    }
+    mc_paths::install::data("ext.d", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/ext.d"))
 }
 
 /// Дія, яку просять (`regex_command_for (…, action)`).
@@ -93,9 +87,25 @@ pub struct ExtIni {
     /// Вивід `file` за шляхом, розміром і часом зміни: Enter і F3 на тому
     /// самому файлі не запускають `file` щоразу.
     types: std::cell::RefCell<Vec<(FileKey, String)>>,
+    /// Тип, щойно визначений для запиту, що чекає повтору (opening OP-3.1,
+    /// R-129): повтор бере його, хоч би файл, що росте, мав уже інші розмір
+    /// і час; знімається першим же пошуком для цього шляху.
+    fresh: std::cell::RefCell<Option<(std::path::PathBuf, String)>>,
 }
 
-type FileKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+type FileKey = (std::path::PathBuf, u64, i64);
+
+/// Що відомо про файл від Opsbox хоста (I-17.0, R-71): правила застосовує
+/// Pult, а ім'я належить хосту, тож `ExtIni` сам до файлової системи не
+/// звертається — на віддаленому таборі той самий шлях на машині Pult означав
+/// би інший файл.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileFacts {
+    pub is_dir: bool,
+    pub size: u64,
+    /// Час зміни, секунди.
+    pub mtime: i64,
+}
 
 /// Скільки виводів `file` пам'ятати.
 const TYPES_CACHE: usize = 64;
@@ -134,17 +144,8 @@ impl ExtIni {
         Self {
             groups,
             types: Default::default(),
+            fresh: Default::default(),
         }
-    }
-
-    /// `file` для `path`, з кешу, якщо файл не мінявся.
-    fn file_type(&self, path: &Path) -> String {
-        if let Some(text) = self.cached_type(path) {
-            return text;
-        }
-        let text = describe_file(path);
-        self.remember_type(path, text.clone());
-        text
     }
 
     fn group(&self, name: &str) -> Option<&Group> {
@@ -174,8 +175,8 @@ impl ExtIni {
 
     /// `regex_command_for` без виконання: значення дії для файлу `path`.
     /// `None` — дії нема (порожня теж не дія).
-    pub fn command(&self, path: &Path, action: Action) -> Option<String> {
-        match self.lookup_with(path, action, |path| Some(self.file_type(path))) {
+    pub fn command(&self, path: &Path, facts: FileFacts, action: Action) -> Option<String> {
+        match self.lookup_with(path, facts, action, |path| Some(describe_file(path))) {
             Lookup::Found(value) => value,
             Lookup::NeedsType => None,
         }
@@ -184,13 +185,15 @@ impl ExtIni {
     /// Те саме без запуску `file`: тип — лише з кешу. Правило, якому
     /// потрібен тип, якого ще нема, — `NeedsType`: `file` треба запустити
     /// у фоні (`describe_file`, `remember_type`) і спитати знову.
-    pub fn lookup(&self, path: &Path, action: Action) -> Lookup {
-        self.lookup_with(path, action, |path| self.cached_type(path))
+    pub fn lookup(&self, path: &Path, facts: FileFacts, action: Action) -> Lookup {
+        let fresh = self.fresh.borrow_mut().take_if(|(fresh, _)| fresh == path).map(|(_, text)| text);
+        self.lookup_with(path, facts, action, |path| self.cached_type(path, facts).or_else(|| fresh.clone()))
     }
 
     /// Вивід `file` для `path` — у кеш (отриманий у фоні `describe_file`).
-    pub fn remember_type(&self, path: &Path, text: String) {
-        let key = type_key(path);
+    pub fn remember_type(&self, path: &Path, facts: FileFacts, text: String) {
+        *self.fresh.borrow_mut() = Some((path.to_path_buf(), text.clone()));
+        let key = type_key(path, facts);
         let mut types = self.types.borrow_mut();
         if types.iter().any(|(k, _)| *k == key) {
             return;
@@ -201,13 +204,13 @@ impl ExtIni {
         types.push((key, text));
     }
 
-    fn cached_type(&self, path: &Path) -> Option<String> {
-        let key = type_key(path);
+    fn cached_type(&self, path: &Path, facts: FileFacts) -> Option<String> {
+        let key = type_key(path, facts);
         self.types.borrow().iter().find(|(k, _)| *k == key).map(|(_, text)| text.clone())
     }
 
-    fn lookup_with(&self, path: &Path, action: Action, mut type_of: impl FnMut(&Path) -> Option<String>) -> Lookup {
-        let is_dir = path.is_dir();
+    fn lookup_with(&self, path: &Path, facts: FileFacts, action: Action, mut type_of: impl FnMut(&Path) -> Option<String>) -> Lookup {
+        let is_dir = facts.is_dir;
         let full = path.to_string_lossy();
         let filename = path
             .file_name()
@@ -330,14 +333,10 @@ fn unescape(value: &str) -> String {
 }
 
 
-/// Ключ кешу типів: той самий файл того самого розміру й часу.
-fn type_key(path: &Path) -> (std::path::PathBuf, u64, Option<std::time::SystemTime>) {
-    let meta = std::fs::metadata(path).ok();
-    (
-        path.to_path_buf(),
-        meta.as_ref().map_or(0, |m| m.len()),
-        meta.as_ref().and_then(|m| m.modified().ok()),
-    )
+/// Ключ кешу типів: той самий файл того самого розміру й часу — за даними
+/// Opsbox, а не файлової системи Pult (R-71).
+fn type_key(path: &Path, facts: FileFacts) -> FileKey {
+    (path.to_path_buf(), facts.size, facts.mtime)
 }
 
 /// Дія за правилами або «спершу потрібен тип файла».
@@ -530,7 +529,7 @@ mod tests {
     fn екранування_ini() {
         assert_eq!(super::unescape(r"\\.t(ar\\.gz)$ a\sb"), r"\.t(ar\.gz)$ a b");
         let ini = super::ExtIni::parse(&super::ExtIni::builtin_text());
-        let view = ini.command(std::path::Path::new("/nonexistent/a.tar.gz"), super::Action::View);
+        let view = ini.command(std::path::Path::new("/nonexistent/a.tar.gz"), Default::default(), super::Action::View);
         assert!(view.as_ref().is_some_and(|v| v.contains("archive.sh view tar.gz")), "{view:?}");
     }
 
@@ -538,6 +537,19 @@ mod tests {
     use crate::macros::PanelInfo;
 
     const INI: &str = "[mc.ext.ini]\nVersion=4.0\n\n[tar.gzip]\nRegex=\\.t([gp]?z|ar\\.g?[zZ])$\nInclude=tar.gz\n\n[tar]\nShell=.tar\nShellIgnoreCase=true\nOpen=%cd %p/utar://\nView=%view{ascii} archive.sh view tar\n\n[Include/tar.gz]\nOpen=%cd %p/utgz://\nView=%view{ascii} archive.sh view tar.gz\n\n[Default]\nOpen=\nView=\nEdit=vi %f\n";
+
+    /// R-129: файл, що росте, дає повтору інші розмір і час — повтор бере
+    /// тип, щойно визначений для цього запиту, і не просить `file` знову.
+    #[test]
+    fn повтор_бере_щойно_визначений_тип() {
+        let ini = ExtIni::parse("[mc.ext.ini]\nVersion=4.0\n\n[log]\nType=text\nView=less %f\n\n[Default]\nView=\n");
+        let p = Path::new("/nonexistent/build.log");
+        let first = FileFacts { is_dir: false, size: 10, mtime: 1 };
+        assert!(matches!(ini.lookup(p, first, Action::View), Lookup::NeedsType));
+        ini.remember_type(p, first, "ASCII text".into());
+        let grown = FileFacts { is_dir: false, size: 20, mtime: 2 };
+        assert!(matches!(ini.lookup(p, grown, Action::View), Lookup::Found(Some(_))));
+    }
 
     #[test]
     fn вшиті_правила_без_змінних_збірки() {
@@ -548,7 +560,7 @@ mod tests {
         assert!(ini.groups.len() > 100);
         // Помічники — з нашого каталогу, не з `/usr/lib/mc`.
         assert!(!text.contains("/usr/lib/mc"));
-        let tar = ini.command(Path::new("/nonexistent/a.tar"), Action::View).unwrap();
+        let tar = ini.command(Path::new("/nonexistent/a.tar"), Default::default(), Action::View).unwrap();
         assert!(tar.contains(&*helpers_dir().to_string_lossy()));
     }
 
@@ -556,13 +568,13 @@ mod tests {
     fn пошук_секції_і_include() {
         let ini = ExtIni::parse(INI);
         let p = Path::new("/nonexistent/a.tar.gz");
-        assert_eq!(ini.command(p, Action::Open).as_deref(), Some("%cd %p/utgz://"));
+        assert_eq!(ini.command(p, Default::default(), Action::Open).as_deref(), Some("%cd %p/utgz://"));
         let p = Path::new("/nonexistent/A.TAR");
-        assert_eq!(ini.command(p, Action::View).as_deref(), Some("%view{ascii} archive.sh view tar"));
+        assert_eq!(ini.command(p, Default::default(), Action::View).as_deref(), Some("%view{ascii} archive.sh view tar"));
         // Порожня дія секції не бере запасну з Default.
-        assert_eq!(ini.command(Path::new("/nonexistent/x.txt"), Action::Open), None);
+        assert_eq!(ini.command(Path::new("/nonexistent/x.txt"), Default::default(), Action::Open), None);
         // Дії нема в секції — з Default.
-        assert_eq!(ini.command(p, Action::Edit).as_deref(), Some("vi %f"));
+        assert_eq!(ini.command(p, Default::default(), Action::Edit).as_deref(), Some("vi %f"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Кожна сесія — у своєму потоці зі своїм виконавцем і своїми з'єднаннями
 //! Pult: сесії одна з одною не перетинаються, і завислість однієї не
 //! зупиняє інших. Головний потік лише приймає з'єднання й за першим рядком
-//! від `attach` віддає їх потоку нової чи наявної сесії. Спільне — у
+//! вікна віддає їх потоку нової чи наявної сесії. Спільне — у
 //! `hub.rs`, буфери файлів — у потоці документів (`docs.rs`).
 
 use std::cell::{Cell, RefCell};
@@ -96,7 +96,7 @@ where
 }
 
 /// Цикл `serve`: приймає з'єднання, поки Opsbox потрібен.
-pub(crate) fn run(listener: std::os::unix::net::UnixListener, socket: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn run(listener: std::os::unix::net::UnixListener, socket: mc_paths::instance::OwnedSocket) -> anyhow::Result<()> {
     // Сесії з диска (bigjob screen-cache EK-5.4): незайняті, кожна у своєму
     // потоці; чернетки без пункту — сесією своєї валізи (EK-5.5).
     let mut saved = crate::persist::load_all();
@@ -129,7 +129,7 @@ pub(crate) fn run(listener: std::os::unix::net::UnixListener, socket: &std::path
     result
 }
 
-fn serve_until_done(listener: std::os::unix::net::UnixListener, socket: &std::path::Path) -> anyhow::Result<()> {
+fn serve_until_done(listener: std::os::unix::net::UnixListener, mut socket: mc_paths::instance::OwnedSocket) -> anyhow::Result<()> {
     run_thread(async {
         let mut listener = Rc::new(smol::Async::new(listener)?);
         loop {
@@ -154,7 +154,7 @@ fn serve_until_done(listener: std::os::unix::net::UnixListener, socket: &std::pa
                     // WGF #71). За шляхом лежить лише наш: наступник займає
                     // місце, лише коли вбив нас (P-4.6). Ті, що встигли стати в
                     // чергу ядра, — ще обслужити, і тоді сокет повертається.
-                    let _ = std::fs::remove_file(socket);
+                    socket.withdraw();
                     let mut queued = false;
                     while let Ok((stream, _)) = listener.get_ref().accept() {
                         if let Ok(stream) = smol::Async::new(stream) {
@@ -165,11 +165,7 @@ fn serve_until_done(listener: std::os::unix::net::UnixListener, socket: &std::pa
                     if !queued {
                         break;
                     }
-                    let rebound = std::os::unix::net::UnixListener::bind(socket)?;
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-                    }
+                    let rebound = socket.rebind()?;
                     listener = Rc::new(smol::Async::new(rebound)?);
                 }
             }
@@ -188,9 +184,9 @@ fn accept_connection(stream: smol::Async<std::os::unix::net::UnixStream>) {
     spawn_local(route(stream));
 }
 
-/// Перший рядок від `attach`: нова сесія (`Some(None)`) чи повторне
-/// підключення до наявної (P-5.8). Рядка `attach` нема — `None`: так
-/// закривається з'єднання `attach`, що побачив Opsbox іншої збірки (P-5.5).
+/// Перший рядок вікна: нова сесія (`Some(None)`) чи повторне підключення до
+/// наявної (P-5.8). Рядка нема — `None`: так закривається з'єднання того,
+/// хто лише спитав збірку (P-5.5).
 async fn preamble(stream: &smol::Async<std::os::unix::net::UnixStream>) -> Option<Option<u64>> {
     let read = async {
         let mut line = Vec::new();
@@ -211,14 +207,14 @@ async fn preamble(stream: &smol::Async<std::os::unix::net::UnixStream>) -> Optio
         _ = futures::FutureExt::fuse(timeout) => Vec::new(),
     };
     let text = String::from_utf8_lossy(&line);
-    if let Some(id) = text.strip_prefix(mc_paths::ATTACH_RESUME) {
+    if let Some(id) = text.strip_prefix(mc_paths::SESSION_RESUME) {
         return id.trim().parse().ok().map(Some);
     }
-    (text == mc_paths::ATTACH_NEW).then_some(None)
+    (text == mc_paths::SESSION_NEW).then_some(None)
 }
 
 /// З'єднання — потоку сесії: наявної (повторне підключення) чи новому.
-/// Спершу — своя збірка: `attach` іншої збірки на ній і закінчить (P-5.5).
+/// Спершу — своя збірка: по ній вікно вирішує, чи входити (P-5.5).
 async fn route(stream: smol::Async<std::os::unix::net::UnixStream>) {
     let greeting = format!("{}{}\n", mc_paths::OPSBOX_GREETING, mc_proto::BUILD);
     let greeted = futures::AsyncWriteExt::write_all(&mut &stream, greeting.as_bytes()).await.is_ok();
@@ -227,6 +223,10 @@ async fn route(stream: smol::Async<std::os::unix::net::UnixStream>) {
         hub().thread_ended();
         return;
     };
+    match resume {
+        Some(id) => log::info!("connection: resume session {id}"),
+        None => log::info!("connection: new session"),
+    }
     let stream = match resume {
         Some(id) => match hub().route(id, stream) {
             // Потік сесії взяв з'єднання: окремого потоку не треба.
@@ -548,7 +548,7 @@ impl OpsboxImpl {
             }
             take::Pickup(pickup) => {
                 let pickup = pickup?;
-                // З'єднання прийшло в потік сесії (`attach` з її номером, S-5.1).
+                // З'єднання прийшло в потік сесії (рядок вікна з її номером, S-5.1).
                 let Some(session) = self.local.session().filter(|session| session.id == pickup.get_id()) else {
                     return Ok(Err(no_session(pickup.get_id())));
                 };
@@ -1032,4 +1032,48 @@ fn user_name(uid: u32) -> Option<String> {
     // SAFETY: `pw_name` вказує в `buf`, рядок закінчується нулем.
     let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
     Some(name.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Poll;
+
+    use super::*;
+
+    /// Процесорний час цього потоку.
+    fn thread_cpu() -> Duration {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime пише в нашу структуру.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    /// Задача, що чекає на порожній канал, стоїть, хоч її й розбудило щось
+    /// інше (B-220): читання впізнає її будильник (`will_wake`) і не будить її
+    /// саму. Інакше кожне опитування замовляє наступне — ціле ядро без кінця.
+    #[test]
+    fn зайве_пробудження_не_крутить_задачу() {
+        let (spent, knows_itself) = run_thread(async {
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut ours = smol::Async::new(ours).unwrap();
+            let (done, answer) = futures::channel::oneshot::channel();
+            spawn_local(async move {
+                let knows_itself = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone().will_wake(cx.waker()))).await;
+                let _ = done.send(knows_itself);
+                let mut byte = [0u8; 1];
+                let read = async { drop(futures::AsyncReadExt::read(&mut ours, &mut byte).await) };
+                let other = async {
+                    smol::Timer::after(Duration::from_millis(50)).await;
+                };
+                futures::join!(read, other);
+            });
+            let knows_itself = answer.await.unwrap();
+            smol::Timer::after(Duration::from_millis(200)).await;
+            let start = thread_cpu();
+            smol::Timer::after(Duration::from_millis(500)).await;
+            (thread_cpu() - start, knows_itself)
+        });
+        assert!(spent < Duration::from_millis(100), "за пів секунди чекання набігло {spent:?} процесорного часу");
+        assert!(knows_itself, "копія будильника задачі не впізнає його самого");
+    }
 }

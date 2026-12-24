@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 use futures::future::LocalBoxFuture;
 use mc_paths::PultPath;
-use mc_vfs::{Server, VfsPath};
+use mc_vfs::ssh::{Questions, Ssh};
+use mc_vfs::{Server, VfsError, VfsPath, VfsResult};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Camp {
@@ -28,15 +29,15 @@ pub(crate) enum Camp {
 thread_local! {
     /// З'єднання з Opsbox цієї машини, почате найпершою дією процесу
     /// (`preconnect`): поки Pult вантажить шрифти, налаштування й тему,
-    /// `attach` уже піднімає Opsbox. Бере його перше з'єднання з табором
+    /// Opsbox уже піднімається. Бере його перше з'єднання з табором
     /// Pult без своєї сесії; інший табір його закриває.
-    static EARLY: std::cell::RefCell<Option<std::io::Result<(mc_session::Connection, mc_session::Driver)>>> = const { std::cell::RefCell::new(None) };
+    static EARLY: std::cell::RefCell<Option<smol::Task<std::io::Result<mc_session::socket::Stream>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Найперша дія процесу Pult: з'єднання з Opsbox цієї машини, паралельно
 /// з рештою старту (на екран — лише готове: перший стан раніше).
 pub fn preconnect() {
-    EARLY.with(|early| *early.borrow_mut() = Some(mc_session::connect_local(None)));
+    EARLY.with(|early| *early.borrow_mut() = Some(smol::spawn(mc_session::socket::local(None))));
 }
 
 /// Тип подання буфера обміну з точними місцями ZMC (EN-6.4).
@@ -54,28 +55,38 @@ impl Camp {
             (None, true) => Camp::Pult,
             (Some(machine), true) => Camp::Direct(parse(machine)?),
             (None, false) => Camp::Direct(parse(host)?),
-            (Some(machine), false) if machine == host => Camp::Direct(parse(host)?),
-            (Some(machine), false) => Camp::Via { machine: parse(machine)?, host: parse(host)? },
+            // H = M — той самий обліковий запис на машині (PF-6.1, R-122):
+            // адреса, якою Pult уже ходить до M, з тим, що H додає.
+            (Some(machine), false) => match (parse(machine)?, parse(host)?) {
+                (machine, host) if machine.same_account(&host) => Camp::Direct(Server { user: machine.user.or(host.user), host: machine.host, port: machine.port.or(host.port) }),
+                (machine, host) => Camp::Via { machine, host },
+            },
         })
     }
 
-    /// З'єднання з Opsbox табору (`attach`, своя сесія `resume`). Помилка —
-    /// текст для людини.
-    pub(crate) fn connect(&self, resume: Option<u64>, asker: std::rc::Rc<dyn mc_session::Asker>) -> LocalBoxFuture<'static, Result<(mc_session::Connection, mc_session::Driver), String>> {
-        let camp = self.clone();
+    /// З'єднання з Opsbox табору (своя сесія — `resume`). Помилка — `Connect`
+    /// з текстом для людини чи `Cancelled`, коли вона відмовилась відповідати
+    /// `ssh`; `step` — хід установки Opsbox на хост (P-9.3).
+    pub(crate) fn connect(&self, resume: Option<u64>, questions: Questions, step: impl Fn(mc_session::remote::Step) + 'static) -> LocalBoxFuture<'static, VfsResult<(mc_session::Connection, mc_session::Driver)>> {
+        let (ssh, label) = (self.ssh(), self.label());
         let early = EARLY.with(|early| early.borrow_mut().take());
         Box::pin(async move {
-            match &camp {
-                Camp::Pult => match early.filter(|_| resume.is_none()) {
-                    Some(early) => early,
-                    None => mc_session::connect_local(resume),
-                }
-                .map_err(|err| format!("Cannot start the host process\n{err}")),
-                Camp::Direct(host) => mc_session::remote::connect_remote(host, None, resume, asker).await.map_err(|err| format!("Cannot connect to {}\n{err}", host.label())),
-                Camp::Via { machine, host } => {
-                    mc_session::remote::connect_remote(machine, Some(host), resume, asker).await.map_err(|err| format!("Cannot connect to {}\n{err}", host.label()))
-                }
-            }
+            let Some(ssh) = ssh else {
+                let stream = match early.filter(|_| resume.is_none()) {
+                    Some(early) => early.await,
+                    None => mc_session::socket::local(resume).await,
+                };
+                let stream = stream.map_err(|err| VfsError::Connect(format!("Cannot start the host process\n{err}")))?;
+                return Ok(mc_session::socket::connection(stream));
+            };
+            let connected = async {
+                ssh.open(&questions).await?;
+                mc_session::remote::connect(&ssh, resume, &step).await.map_err(VfsError::Connect)
+            };
+            connected.await.map_err(|err| match err {
+                VfsError::Cancelled => err,
+                err => VfsError::Connect(format!("Cannot connect to {label}\n{err}")),
+            })
         })
     }
 
@@ -87,6 +98,12 @@ impl Camp {
         }
     }
 
+    /// Підпис очікування, поки на хост ставиться Opsbox: з'єднання вже є, а
+    /// довго — через передачу.
+    pub(crate) fn installing(&self, percent: usize) -> String {
+        format!("Installing the host process on {}, {percent}%", self.label())
+    }
+
     /// Підпис табору людині: адреса хоста (без імені користувача, поки
     /// фактів нема).
     pub(crate) fn label(&self) -> String {
@@ -96,8 +113,9 @@ impl Camp {
         }
     }
 
-    /// Машина chat Claude Code (CS-4.5).
-    pub(crate) fn chat_machine(&self) -> String {
+    /// Ім'я машини табору: chat Claude Code (CS-4.5), хост, куди ставити
+    /// lscode (LC-2.6).
+    pub(crate) fn machine_name(&self) -> String {
         match self {
             Camp::Pult => crate::pickup::machine_name(),
             Camp::Direct(host) | Camp::Via { host, .. } => host.label(),
@@ -116,6 +134,23 @@ impl Camp {
         match self {
             Camp::Pult => current,
             _ => [VfsPath::Local(home.to_path_buf()), VfsPath::Local(home.to_path_buf())],
+        }
+    }
+
+    /// Каталог панелі, з яким вікно переїздить сюди (Move camp, P-13.3).
+    /// Локальний лишається; адреса самого цього хоста — його локальний
+    /// каталог; інший хост — `None`: ключі, `known_hosts` і мережа тут чужі, і
+    /// підключатися до нього людина не просила. Архів і документ — за місцем
+    /// свого файла.
+    pub(crate) fn carried(&self, dir: &VfsPath) -> Option<VfsPath> {
+        match dir {
+            VfsPath::Local(_) => Some(dir.clone()),
+            VfsPath::Archive { file, inner } => self.carried(file).map(|file| VfsPath::Archive { file: Box::new(file), inner: inner.clone() }),
+            VfsPath::Markdown { file, inner } => self.carried(file).map(|file| VfsPath::Markdown { file: Box::new(file), inner: inner.clone() }),
+            VfsPath::Sftp { server, path } | VfsPath::Ops { server, path } => match self {
+                Camp::Direct(host) | Camp::Via { host, .. } if server.same_account(host) => Some(VfsPath::Local(mc_vfs::name::to_path(path))),
+                _ => None,
+            },
         }
     }
 
@@ -147,14 +182,6 @@ impl Camp {
         }
     }
 
-    /// `~` на початку запису — домівка хоста табору; фактів ще нема — як є.
-    pub(crate) fn expand_home(&self, text: &str, facts: &mc_panel::Host) -> String {
-        match (text.strip_prefix('~'), facts.home()) {
-            (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home.display()),
-            _ => text.to_string(),
-        }
-    }
-
     /// Своя сесія вікна у списку сесій табору цієї машини.
     pub(crate) fn own_local_session(&self, id: Option<u64>) -> Option<u64> {
         id.filter(|_| matches!(self, Camp::Pult))
@@ -166,30 +193,13 @@ impl Camp {
         Camp::of(None, camp).is_ok_and(|other| other == *self)
     }
 
-    /// Машина, до якої Pult ходить сам (мультиплексор), і як команда
-    /// доходить до хоста табору.
-    pub(crate) fn machine(&self) -> Option<&Server> {
+    /// Дорога `ssh` до хоста табору (P-9.2); на машині вікна її нема. Нею ж
+    /// ходить lscode (LC-2.3a).
+    pub(crate) fn ssh(&self) -> Option<Ssh> {
         match self {
             Camp::Pult => None,
-            Camp::Direct(host) => Some(host),
-            Camp::Via { machine, .. } => Some(machine),
-        }
-    }
-
-    /// Команда на хості табору: на машині, до якої ходимо, — як є; через
-    /// машину валізи — вкладеним `ssh`.
-    pub(crate) fn command(&self, line: &str) -> String {
-        match self {
-            Camp::Via { host, .. } => mc_session::remote::command_via(host, line),
-            _ => line.to_string(),
-        }
-    }
-
-    /// Де працює lscode (LC-2.3a).
-    pub(crate) fn lsp_place(&self) -> mc_lsp::client::Place {
-        match self.machine() {
-            None => mc_lsp::client::Place::Local,
-            Some(machine) => mc_lsp::client::Place::Remote { machine: machine.label() },
+            Camp::Direct(host) => Some(Ssh::to(host)),
+            Camp::Via { machine, host } => Some(Ssh::through(machine, host)),
         }
     }
 
@@ -203,7 +213,7 @@ impl Camp {
         }
     }
 
-    /// Ctrl+C у панелі: подання для програм машини Pult — пари «текст —
+    /// Ctl-c у панелі: подання для програм машини Pult — пари «текст —
     /// URI», або лише текст, коли програми Pult хоста не бачать (`Via`), — і
     /// подання з точними місцями для вставки в ZMC (EN-6.4).
     pub(crate) fn to_clipboard(&self, places: &[VfsPath]) -> Clip {
@@ -261,8 +271,9 @@ impl Camp {
             }
             let place = mc_clipboard::sftp_uri_text(uri).and_then(|text| VfsPath::parse(&text));
             let place = match (place, self) {
-                // Адреса самого хоста табору — його локальний шлях.
-                (Some(VfsPath::Sftp { server, path }), Camp::Direct(host)) if server == *host => VfsPath::Local(PathBuf::from(path)),
+                // Адреса самого хоста табору — його локальний шлях; «сама» — та
+                // сама рівність, що й для табору (PF-6.1, R-123).
+                (Some(VfsPath::Sftp { server, path }), Camp::Direct(host)) if server.same_account(host) => VfsPath::Local(PathBuf::from(path)),
                 (Some(place @ VfsPath::Sftp { .. }), _) => place,
                 _ => return Err(format!("Only local files and files on SFTP servers can be pasted:\n{uri}")),
             };
@@ -310,6 +321,30 @@ mod tests {
         Server::parse(text).unwrap()
     }
 
+    /// P-13.3: Move camp нікуди, крім нового табору, не підключається.
+    #[test]
+    fn каталоги_панелей_на_новому_таборі() {
+        let path = |text: &str| VfsPath::parse(text).unwrap();
+        let carried = |camp: &str, dir: &str| Camp::of(None, camp).unwrap().carried(&path(dir)).map(|dir| dir.display());
+        assert_eq!(carried("forge", "/var/log").as_deref(), Some("/var/log"));
+        assert_eq!(carried("forge", "/tmp/a.tar/utar://x").as_deref(), Some("/tmp/a.tar/utar://x"));
+        // Сам новий табір — локальний каталог, хоч би яким способом панель туди ходила.
+        assert_eq!(carried("forge", "sftp://forge/root").as_deref(), Some("/root"));
+        assert_eq!(carried("root@forge", "ops://forge:22/root/x").as_deref(), Some("/root/x"));
+        assert_eq!(carried("forge", "sftp://forge/root/a.tar/utar://x").as_deref(), Some("/root/a.tar/utar://x"));
+        // Інший хост, інший порт чи інший користувач — не їде.
+        assert_eq!(carried("forge", "sftp://files/srv"), None);
+        assert_eq!(carried("forge", "ops://forge:2222/root"), None);
+        assert_eq!(carried("root@forge", "sftp://bob@forge/home/bob"), None);
+        assert_eq!(carried("forge", "sftp://files/srv/a.tar/utar://x"), None);
+        // Назад на свою машину.
+        assert_eq!(carried("localhost", "ops://forge/root"), None);
+        // Через машину валізи.
+        let via = Camp::of(Some("pc"), "forge").unwrap();
+        assert_eq!(via.carried(&path("ops://forge/root")), Some(path("/root")));
+        assert_eq!(via.carried(&path("sftp://pc/srv")), None);
+    }
+
     /// EN-6.2: таблиця табору; «Move camp to localhost» поінтерної валізи —
     /// хост напряму, а не через машину сам на себе.
     #[test]
@@ -320,6 +355,12 @@ mod tests {
         assert_eq!(Camp::of(None, "user@h:2222"), Ok(Camp::Direct(server("user@h:2222"))));
         assert_eq!(Camp::of(Some("h"), "h"), Ok(Camp::Direct(server("h"))));
         assert_eq!(Camp::of(Some("pc"), "h:2200"), Ok(Camp::Via { machine: server("pc"), host: server("h:2200") }));
+        // R-122: та сама машина, названа інакше, — не Via сам на себе.
+        assert_eq!(Camp::of(Some("alice@h"), "h"), Ok(Camp::Direct(server("alice@h"))));
+        assert_eq!(Camp::of(Some("h"), "h:22"), Ok(Camp::Direct(server("h:22"))));
+        assert_eq!(Camp::of(Some("h"), "bob@h"), Ok(Camp::Direct(server("bob@h"))));
+        assert_eq!(Camp::of(Some("alice@h"), "bob@h"), Ok(Camp::Via { machine: server("alice@h"), host: server("bob@h") }));
+        assert_eq!(Camp::of(Some("h"), "h:2222"), Ok(Camp::Via { machine: server("h"), host: server("h:2222") }));
         assert!(Camp::of(None, "h:порт").unwrap_err().contains("h:порт"), "адреса, що не розбирається, — помилка з текстом");
     }
 
@@ -349,11 +390,6 @@ mod tests {
         let direct = Camp::Direct(server("h"));
         assert_eq!(direct.pult_as_camp(&config), None);
         assert_eq!(direct.camp_as_pult(&VfsPath::Local("/home/u/.config/zmc/panels.conf".into())), None, "файл хоста за шляхом конфігу Pult — не конфіг");
-        let unknown = mc_panel::Host::default();
-        assert_eq!(direct.expand_home("~/x", &unknown), "~/x");
-        let facts = mc_panel::Host::new(mc_panel::HostFacts { homes: vec!["/home/h".into()], ..Default::default() });
-        assert_eq!(direct.expand_home("~/x", &facts), "/home/h/x");
-        assert_eq!(direct.expand_home("~x", &facts), "~x");
     }
 
     /// EN-6.4: чужий запис — адреса самого хоста стає його шляхом, файли
@@ -363,6 +399,11 @@ mod tests {
         let camp = Camp::Direct(server("h"));
         assert_eq!(camp.places_of_uris(&["sftp://h/a/b".into()]), Ok(vec![VfsPath::Local("/a/b".into())]));
         assert_eq!(camp.places_of_uris(&["sftp://other/a".into()]), Ok(vec![VfsPath::Sftp { server: server("other"), path: "/a".into() }]));
+        // R-123: користувач чи порт, записані інакше, — та сама адреса.
+        assert_eq!(camp.places_of_uris(&["sftp://alice@h/a".into()]), Ok(vec![VfsPath::Local("/a".into())]));
+        assert_eq!(camp.places_of_uris(&["sftp://h:22/a".into()]), Ok(vec![VfsPath::Local("/a".into())]));
+        let alice = Camp::Direct(server("alice@h"));
+        assert!(matches!(alice.places_of_uris(&["sftp://bob@h/a".into()]).as_deref(), Ok([VfsPath::Sftp { .. }])));
         assert!(camp.places_of_uris(&["file:///etc/hosts".into()]).is_err());
         assert_eq!(Camp::Pult.places_of_uris(&["file:///etc/hosts".into()]), Ok(vec![VfsPath::Local("/etc/hosts".into())]));
     }

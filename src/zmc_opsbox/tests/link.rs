@@ -1,4 +1,4 @@
-//! Весь шлях з'єднання: справжній `zmc-opsbox attach` піднімає `serve`,
+//! Весь шлях з'єднання: справжній `zmc-opsbox ensure` піднімає `serve`,
 //! рукостискання, сесія, закриття — і Opsbox без сесій завершується.
 
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
@@ -7,7 +7,6 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 /// Корінь сокетів тесту (`ZMC_TMPDIR`).
 fn runtime_dir(root: &Path) -> PathBuf {
@@ -33,56 +32,44 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-/// `zmc-opsbox attach` прогону в `root`.
-fn attach(root: &Path) -> std::process::Child {
+/// Вікно входить в Opsbox прогону в `root`.
+fn enter(root: &Path) -> common::Wire {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
     let spool = spool_dir(root);
     std::fs::create_dir_all(&spool).unwrap();
     command.env("TMPDIR", &spool);
-    // Живий сервер SFTP (`ZMC_TEST_SFTP`): ключі й known_hosts — з
-    // окремої домівки, не з домівки людини.
-    if let Ok(home) = std::env::var("ZMC_TEST_HOME") {
-        command.env("HOME", home);
-    }
     command
-        .arg("attach")
+        .arg("ensure")
         // Свій Opsbox, не той, що в людини (один на обліковий запис), і
         // чернетки — у тимчасовий каталог, не в справжній стан.
         .env("ZMC_TMPDIR", runtime_dir(root))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap()
+        .env("XDG_STATE_HOME", root.join("state"));
+    common::enter(&mut command, None)
 }
 
-/// Друге вікно того самого Opsbox: свій `attach`, своя сесія (bigjob
+/// Друге вікно того самого Opsbox: своє з'єднання, своя сесія (bigjob
 /// screen-cache: буфер спільний для сесій, пункт — у кожної свій).
-async fn second_window(root: &Path, executor: &smol::LocalExecutor<'_>) -> (mc_session::CampLink, mc_session::Host, u64, std::process::Child) {
-    let mut child = attach(root);
-    let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-    let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-    let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+async fn second_window(root: &Path, executor: &smol::LocalExecutor<'_>) -> (mc_session::CampLink, mc_session::Host, u64, common::Wire) {
+    let mut child = enter(root);
+    let (connection, driver) = child.connection();
     executor.spawn(driver).detach();
     let camp = mc_session::CampLink::hello(connection, "").await.unwrap();
-    let taken = camp.take(mc_session::Take::New, 2, Rc::new(mc_session::NoAsker)).await.unwrap();
+    let taken = camp.take(mc_session::Take::New, 2).await.unwrap();
     (camp, taken.host, taken.id, child)
 }
 
 fn run_session(root: &Path) -> (String, u64) {
     let spool = spool_dir(root);
     let camp_tmp = runtime_dir(root);
-    let child = attach(root);
+    let child = enter(root);
     let executor = smol::LocalExecutor::new();
     smol::block_on(executor.run(async {
         let mut child = child;
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+        let (connection, driver) = child.connection();
         executor.spawn(driver).detach();
         let camp = mc_session::CampLink::hello(connection, "").await.unwrap();
         let host_user = camp.info().user.clone();
-        let taken = camp.take(mc_session::Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = camp.take(mc_session::Take::New, 1).await.unwrap();
         let id = taken.id;
         let host = taken.host;
         let listing = host.panel().read_dir(&mc_vfs::VfsPath::Local(env!("CARGO_MANIFEST_DIR").into()), true).await.unwrap();
@@ -182,7 +169,7 @@ fn run_session(root: &Path) -> (String, u64) {
 }
 
 #[test]
-fn attach_піднімає_opsbox_і_той_завершується_без_сесій() {
+fn ensure_піднімає_opsbox_і_той_завершується_без_сесій() {
     let root = common::Scratch::new("link");
     let (user, session) = run_session(root.path());
     assert!(!user.is_empty());
@@ -330,7 +317,7 @@ async fn compare_place(host: &mc_session::Host, dir: &std::path::Path) {
 /// той, хто питає.
 async fn sftp_compare(host: &mc_session::Host, target: &str) {
     let Some((mc_vfs::VfsPath::Sftp { server, .. }, _)) = mc_vfs::VfsPath::parse_sftp_with_password(target) else { panic!("ZMC_TEST_SFTP") };
-    host.vfs().connect(&server, true, None, true).await.unwrap();
+    host.vfs().connect(&server, true, mc_vfs::ssh::nobody()).await.unwrap();
     let root = std::env::temp_dir().join(format!("zmc-sftp-cmp-{}", std::process::id()));
     let (a, b) = compare_dirs(&root);
     let sftp = |path: &std::path::Path| mc_vfs::VfsPath::Sftp { server: server.clone(), path: path.to_string_lossy().into_owned() };
@@ -343,7 +330,7 @@ async fn sftp_compare(host: &mc_session::Host, target: &str) {
 /// хоста; і `ops://` проти диска табору.
 async fn ops_compare(host: &mc_session::Host, target: &str) {
     let Some((mc_vfs::VfsPath::Sftp { server, .. }, _)) = mc_vfs::VfsPath::parse_sftp_with_password(target) else { panic!("ZMC_TEST_OPS") };
-    host.vfs().connect(&server, true, None, true).await.unwrap();
+    host.vfs().connect(&server, true, mc_vfs::ssh::nobody()).await.unwrap();
     let root = std::env::temp_dir().join(format!("zmc-ops-cmp-{}", std::process::id()));
     let (a, b) = compare_dirs(&root);
     let ops = |path: &std::path::Path| mc_vfs::VfsPath::Ops { server: server.clone(), path: path.to_string_lossy().into_owned() };
@@ -360,7 +347,7 @@ async fn ops_compare(host: &mc_session::Host, target: &str) {
 async fn ops_write_place(host: &mc_session::Host, target: &str) {
     use mc_vfs::{VfsError, VfsPath, WriteMode};
     let Some((VfsPath::Sftp { server, .. }, _)) = VfsPath::parse_sftp_with_password(target) else { panic!("ZMC_TEST_OPS") };
-    host.vfs().connect(&server, true, None, true).await.unwrap();
+    host.vfs().connect(&server, true, mc_vfs::ssh::nobody()).await.unwrap();
     let dir = std::env::temp_dir().join(format!("zmc-ops-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let local = dir.join("w.bin");
@@ -443,7 +430,7 @@ async fn run_op(op: impl std::future::Future<Output = ()>, mut events: futures::
 async fn ops_entities(host: &mc_session::Host, target: &str, camp_tmp: &std::path::Path) {
     use mc_vfs::VfsPath;
     let Some((VfsPath::Sftp { server, .. }, _)) = VfsPath::parse_sftp_with_password(target) else { panic!("ZMC_TEST_OPS") };
-    host.vfs().connect(&server, true, None, true).await.unwrap();
+    host.vfs().connect(&server, true, mc_vfs::ssh::nobody()).await.unwrap();
     let dir = std::env::temp_dir().join(format!("zmc-ops-entities-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let ops = |path: &std::path::Path| VfsPath::Ops { server: server.clone(), path: path.to_string_lossy().into_owned() };
@@ -511,8 +498,8 @@ async fn same_machine(host: &mc_session::Host, target: &str) {
     use futures::StreamExt as _;
     use mc_vfs::VfsPath;
     let Some((VfsPath::Sftp { server, .. }, _)) = VfsPath::parse_sftp_with_password(target) else { panic!("ZMC_TEST_OPS") };
-    host.vfs().connect(&server, true, None, true).await.unwrap();
-    host.vfs().connect(&server, false, None, true).await.unwrap();
+    host.vfs().connect(&server, true, mc_vfs::ssh::nobody()).await.unwrap();
+    host.vfs().connect(&server, false, mc_vfs::ssh::nobody()).await.unwrap();
     let dir = std::env::temp_dir().join(format!("zmc-same-machine-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("a/sub")).unwrap();
     std::fs::write(dir.join("a/f"), "дані").unwrap();
@@ -866,8 +853,9 @@ async fn runs(host: &mc_session::Host, dir: &std::path::Path) {
     // Код виходу, рядки виводу — stdout і stderr разом на pty.
     let (run, _, _, events) = runner.run(&spec("echo hi; echo err >&2; pwd; exit 3")).await.unwrap();
     let (done, _) = finished(events).await;
-    assert_eq!((done.exit, done.lines), (3, 3));
-    let (lines, total) = run.lines(0, 10).await.unwrap();
+    assert_eq!((done.exit.code(), done.lines), (Some(3), 3));
+    let found = run.lines(0, 10).await.unwrap();
+    let (lines, total) = (found.lines, found.end);
     let text: Vec<String> = lines.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect();
     assert_eq!(total, 3, "{text:?}");
     assert!(text.contains(&"hi".to_string()) && text.contains(&"err".to_string()), "{text:?}");
@@ -895,8 +883,8 @@ async fn runs(host: &mc_session::Host, dir: &std::path::Path) {
     }
     run.input(b"bob\r").await;
     let (done, _) = finished(events).await;
-    assert_eq!(done.exit, 0);
-    let (lines, _) = run.lines(0, 10).await.unwrap();
+    assert_eq!(done.exit.code(), Some(0));
+    let lines = run.lines(0, 10).await.unwrap().lines;
     assert!(lines.iter().any(|l| mc_text_strip(l) == b"got bob"), "{:?}", lines.iter().map(|l| String::from_utf8_lossy(l)).collect::<Vec<_>>());
     // Секрет (`read -s`): відлуння вимкнене — ознака Terminal (SL-11.4).
     let (run, _, _, mut events) = runner.run(&spec("read -s -p 'Password: ' x; echo \"len ${#x}\"")).await.unwrap();
@@ -913,12 +901,12 @@ async fn runs(host: &mc_session::Host, dir: &std::path::Path) {
     }
     run.input(b"abc\r").await;
     let (done, _) = finished(events).await;
-    assert_eq!(done.exit, 0);
+    assert_eq!(done.exit.code(), Some(0));
     // Кінцевий вигляд екрана — `\r` переписує рядок.
     let (run, _, _, events) = runner.run(&spec("printf 'aaa\\rb\\n'; tty >/dev/null && echo tty")).await.unwrap();
     let (done, _) = finished(events).await;
-    assert_eq!(done.exit, 0);
-    let (lines, _) = run.lines(0, 10).await.unwrap();
+    assert_eq!(done.exit.code(), Some(0));
+    let lines = run.lines(0, 10).await.unwrap().lines;
     let text: Vec<String> = lines.iter().map(|l| String::from_utf8_lossy(&mc_text_strip(l)).into_owned()).collect();
     assert_eq!(text, vec!["baa", "tty"]);
     // Вкладений bash живе, поки не вийдуть.
@@ -926,7 +914,7 @@ async fn runs(host: &mc_session::Host, dir: &std::path::Path) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while let Some(event) = next(&mut events, until).await {
         if let RunEvent::Finished(done) = event {
-            let (lines, _) = run.lines(0, 50).await.unwrap();
+            let lines = run.lines(0, 50).await.unwrap().lines;
             panic!("вкладений bash вийшов одразу: {done:?} {:?}", lines.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect::<Vec<_>>());
         }
     }
@@ -942,7 +930,9 @@ async fn runs(host: &mc_session::Host, dir: &std::path::Path) {
     // Повнота рядка (SL-5.6): неповні — незакриті лапки, `\` у кінці,
     // here-document; синтаксична помилка — повний рядок.
     for (line, complete) in [("echo 'a", false), ("echo a \\", false), ("cat <<EOF", false), ("if true; then", false), ("echo a\\\\", true), ("echo 'a\\'", true), ("ls !(x)", true), ("fi", true), ("echo ok", true)] {
-        assert_eq!(runner.parse(line).await.unwrap(), complete, "{line:?}");
+        let parsed = runner.parse(line).await.unwrap();
+        let expected = if complete { mc_session::run::Parsed::Complete(line.into()) } else { mc_session::run::Parsed::Incomplete(line.into()) };
+        assert_eq!(parsed, expected, "{line:?}");
     }
     let completion = runner.complete("ech", 3, dir).await.expect("доповнення");
     assert!(completion.candidates.iter().any(|c| c == "echo"), "{completion:?}");

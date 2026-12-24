@@ -1,6 +1,7 @@
 //! «External panelize» (`panelize.c`): вивід команди — список панелі.
 
 use super::*;
+use std::os::unix::ffi::OsStrExt as _;
 use crate::dialog::DialogKey;
 use crate::dialog_base::{Widget, WidgetId};
 
@@ -56,7 +57,7 @@ pub(crate) fn dialog_cols(columns: usize) -> usize {
 }
 
 impl McShell {
-    /// Ctrl+X ! (`external_panelize_cmd`).
+    /// Ctl-x ! (`external_panelize_cmd`).
     pub(crate) fn external_panelize(&mut self, _: &ExternalPanelize, _w: &mut Window, cx: &mut Context<Self>) {
         // `panelize.c:440`: на архіві й на сервері команда виконалась би
         // тут, у каталозі, з якого підключались.
@@ -112,10 +113,11 @@ impl McShell {
         // Команда й `lstat` кожного рядка її виводу — на хості (P-8.3).
         // Вивід команди — панелі, поки вона в тому самому каталозі; збій
         // запуску — червоним «Error» (DR-260).
-        let target = self.content_target(side);
+        let target = self.nav_target(side);
         let dir = cwd.clone();
         self.call(target.clone(), crate::call::Call::action().context("External panelize"), move |host| host.launch().capture(&command, &dir), move |this, (stdout, stderr, _), cx| {
-            let names = String::from_utf8_lossy(&stdout).lines().map(str::to_string).collect::<Vec<_>>();
+            // Рядок виводу — ім'я байтами (PF-4.2, R-10).
+            let names = stdout.split(|b| *b == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line)).filter(|line| !line.is_empty()).map(|line| std::ffi::OsStr::from_bytes(line).to_os_string()).collect::<Vec<_>>();
             let err = String::from_utf8_lossy(&stderr).trim_end().to_string();
             if let Some(side) = this.target_side(&target) {
                 this.panelize_in_background(side, mc_vfs::VfsPath::Local(cwd), names, cx);
@@ -151,19 +153,15 @@ impl crate::dialog::Dialog for PanelizeDialog {
         (id == P_COMMAND).then_some(&mut self.input)
     }
 
-    /// Клавіші списку.
-    fn key(&mut self, keystroke: &gpui::Keystroke, _: &mut crate::dialog::DialogCx) -> DialogKey {
-        let last = self.entries.len().saturating_sub(1);
-        match keystroke.key.as_str() {
-            "up" => self.select(self.selected.saturating_sub(1)),
-            "down" => self.select((self.selected + 1).min(last)),
-            "pageup" => self.select(self.selected.saturating_sub(LIST_ROWS - 1)),
-            "pagedown" => self.select(self.selected + LIST_ROWS - 1),
-            "home" => self.select(0),
-            "end" => self.select(last),
-            _ => return DialogKey::Pass,
+    /// Клавіші списку — лише з фокусом на ньому (база, `list_key`).
+    fn list_key(&mut self, _: WidgetId, keystroke: &gpui::Keystroke, _: &mut crate::dialog::DialogCx) -> DialogKey {
+        match crate::dialog_base::list_motion(&keystroke.key, self.selected, self.entries.len(), LIST_ROWS - 1, false) {
+            Some(row) => {
+                self.select(row);
+                DialogKey::Taken
+            }
+            None => DialogKey::Pass,
         }
-        DialogKey::Taken
     }
 
     fn pressed(&mut self, id: WidgetId, cx: &mut crate::dialog::DialogCx) -> DialogKey {

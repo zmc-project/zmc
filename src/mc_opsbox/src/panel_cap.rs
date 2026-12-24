@@ -51,7 +51,7 @@ impl panel::Server for PanelImpl {
     ) -> Result<(), capnp::Error> {
         let params = params.get()?;
         let root = path_arg!(params, get_root);
-        let names = params.get_names()?.iter().map(|n| convert::text(n?)).collect::<capnp::Result<Vec<_>>>()?;
+        let names = params.get_names()?.iter().map(|n| Ok(os_path(n?).into_os_string())).collect::<capnp::Result<Vec<_>>>()?;
         let panelized = smol::unblock(move || crate::panelize::panelize(&root, names)).await;
         put(results.get().init_result(), panelized, |mut out, (root, items)| {
             convert::write_path(out.reborrow().init_root(), &root);

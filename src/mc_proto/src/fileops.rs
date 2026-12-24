@@ -42,10 +42,11 @@ pub fn write_progress(mut out: schema::progress::Builder, event: &Progress) {
             failed.set_path(raw(path));
             failed.set_error(error);
         }
-        Progress::Finished { errors, aborted } => {
+        Progress::Finished { errors, aborted, skipped } => {
             let mut finished = out.init_finished();
             finished.set_errors(*errors as u64);
             finished.set_aborted(*aborted);
+            finished.set_skipped(*skipped);
         }
     }
 }
@@ -143,6 +144,7 @@ pub fn read_progress(input: schema::progress::Reader) -> capnp::Result<Progress>
         Which::Finished(finished) => Progress::Finished {
             errors: finished.get_errors() as usize,
             aborted: finished.get_aborted(),
+            skipped: finished.get_skipped(),
         },
     })
 }
@@ -204,4 +206,19 @@ pub fn write_names(mut out: capnp::data_list::Builder, names: &[OsString]) {
 
 pub fn read_names(input: capnp::data_list::Reader) -> capnp::Result<Vec<OsString>> {
     input.iter().map(|name| Ok(OsString::from_vec(name?.to_vec()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Кінець операції несе свідомий пропуск через дріт (TA-5.3): без нього
+    /// вікно зняло б позначки з пропущеного.
+    #[test]
+    fn кінець_операції_несе_пропуск() {
+        let mut message = capnp::message::Builder::new_default();
+        write_progress(message.init_root::<schema::progress::Builder>(), &Progress::Finished { errors: 2, aborted: false, skipped: true });
+        let reader = message.get_root_as_reader::<schema::progress::Reader>().unwrap();
+        assert!(matches!(read_progress(reader).unwrap(), Progress::Finished { errors: 2, aborted: false, skipped: true }));
+    }
 }

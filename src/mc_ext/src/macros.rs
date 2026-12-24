@@ -23,22 +23,10 @@ pub struct MacroContext<'a> {
     pub other: Option<&'a PanelInfo>,
 }
 
-/// `name_quote`: екранування для shell.
+/// `name_quote`: екранування для shell — правило `mc_paths::shell::name_quote`
+/// для тексту.
 pub fn name_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    if s.starts_with('-') {
-        out.push_str("./");
-    }
-    for c in s.chars() {
-        match c {
-            '\'' | '\\' | '\r' | '\n' | '\t' | '"' | ';' | ' ' | '?' | '|' | '[' | ']' | '{'
-            | '}' | '<' | '>' | '`' | '!' | '$' | '&' | '*' | '(' | ')' => out.push('\\'),
-            '~' | '#' if out.is_empty() => out.push('\\'),
-            _ => {}
-        }
-        out.push(c);
-    }
-    out
+    mc_paths::shell::name_quote(s.as_bytes())
 }
 
 /// Частина команди: текст або запит параметра `%{…}`.
@@ -146,6 +134,16 @@ mod tests {
         assert_eq!(expand_format('f', false, &ctx).as_deref(), Some("a b.txt"));
         assert_eq!(expand_format('x', true, &ctx).as_deref(), Some("txt"));
         assert_eq!(expand_format('D', true, &ctx), None);
+    }
+
+    #[test]
+    fn перевід_рядка_в_імені_лишається_у_shell() {
+        // R-07: ім'я з переводом рядка після підстановки в bash і sh — те саме ім'я.
+        for shell in ["sh", "bash"] {
+            let name = "a\nb c";
+            let out = std::process::Command::new(shell).arg("-c").arg(format!("printf %s {}", name_quote(name))).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), name, "{shell}");
+        }
     }
 
     #[test]

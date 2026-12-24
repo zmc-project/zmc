@@ -74,7 +74,7 @@ impl McShell {
     pub(crate) fn edit_menu_file(&mut self, _: &EditUserMenu, window: &mut Window, cx: &mut Context<Self>) {
         // Меню валізи (P-10.2) зливається з вшитим: нове — лише пояснення
         // формату, а не копія вшитого меню. Без валізи меню нема куди писати.
-        let Some(store) = self.valise.as_ref().map(|valise| valise.store.clone()) else {
+        let Some(store) = self.binding.valise().map(|valise| valise.store.clone()) else {
             self.modals.message("Menu", "There is no valise in this window: the user menu lives in a valise");
             cx.notify();
             return;
@@ -109,7 +109,7 @@ impl McShell {
         self.call_in(self.link_target(), crate::call::Call::action().context("Cannot create a copy to edit"),
             move |session| session.temp_copy(&name, text.as_bytes(), false),
             // Копія — копія вікна в полі свого екрана (OP-5.6, EN-4.4):
-            // збереження ловить `file_saved` (`pult_copy_saved`), і текст іде
+            // збереження ловить `file_saved` (`pult_copy_write`), і текст іде
             // на місце тієї ж миті; закриття екрана відпускає копію.
             move |this, copy, window, cx| {
                 let place = mc_vfs::VfsPath::Local(copy.path().to_path_buf());
@@ -125,32 +125,42 @@ impl McShell {
         );
     }
 
-    /// Екран `screen` записано: якщо це копія файла Pult — її текст на
-    /// місце.
-    pub(crate) fn pult_copy_saved(&mut self, screen: u64, cx: &mut Context<Self>) {
-        let Some(file) = self.file_by_id(screen) else { return };
-        let Some(target) = file.pult_target().cloned() else { return };
-        if let Some(bytes) = file.editor().map(|editor| editor.file_bytes(cx)) {
-            self.pult_file_saved(&target, bytes, cx);
-        }
-    }
-
-    /// Збережена копія файла Pult — на місце.
-    fn pult_file_saved(&mut self, target: &PultFile, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        match target {
+    /// Екран `screen` записано на хості: якщо це копія файла Pult — її текст
+    /// на місце. Запис на місце — частина запису екрана (PS-3.4, quit-debts
+    /// QD-1.5, R-24): майбутнє з його результатом, `None` — екран не копія
+    /// файла Pult.
+    pub(crate) fn pult_copy_write(&mut self, screen: u64, cx: &mut Context<Self>) -> Option<futures::future::LocalBoxFuture<'static, Result<(), String>>> {
+        let file = self.file_by_id(screen)?;
+        let target = file.pult_target().cloned()?;
+        let bytes = file.editor().map(|editor| editor.file_bytes(cx))?;
+        Some(match target {
             PultFile::ValiseMenu => {
-                if let Some(valise) = self.valise.as_mut() {
-                    valise.menu = Some(String::from_utf8_lossy(&bytes).into_owned());
-                }
-                self.save_valise_file(mc_valise::files::MENU, bytes, cx);
+                let menu = String::from_utf8_lossy(&bytes).into_owned();
+                let Some(write) = self.valise_file_write(mc_valise::files::MENU, bytes, cx) else {
+                    return Some(Box::pin(async { Err("There is no valise in this window".to_string()) }));
+                };
+                // Меню вікна — те, що записано: лише після запису.
+                let this = cx.weak_entity();
+                let mut cx = cx.to_async();
+                Box::pin(async move {
+                    write.await?;
+                    this.update(&mut cx, |this, _| {
+                        if let Some(valise) = this.binding.valise_mut() {
+                            valise.menu = Some(menu);
+                        }
+                    })
+                    .ok();
+                    Ok(())
+                })
             }
             PultFile::Config(path) => {
-                if let Err(err) = mc_valise::write_atomic(path.fs_path(), &bytes) {
-                    self.notice(format!("{}: {err}", path.display()), cx);
+                let written = mc_valise::write_atomic(path.fs_path(), &bytes).map_err(|err| format!("{}: {err}", path.display()));
+                if written.is_ok() {
+                    self.reload_rules();
                 }
-                self.reload_rules();
+                Box::pin(async move { written })
             }
-        }
+        })
     }
 
     /// `edit_fhl_cmd`: свій `filehighlight.ini`.

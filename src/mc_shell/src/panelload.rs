@@ -46,11 +46,6 @@ impl Drop for TypeaheadGuard {
 struct NavReply(Option<crate::cmd_server::CommandReply>);
 
 impl NavReply {
-    /// Відповідь іде далі — іншому переходу.
-    fn pass(mut self) -> Option<crate::cmd_server::CommandReply> {
-        self.0.take()
-    }
-
     /// Перехід дійшов до кінця: `Err` — текст того, що побачила людина.
     fn send(mut self, outcome: Result<(), String>) {
         match (self.0.take(), outcome) {
@@ -80,6 +75,9 @@ pub(crate) enum Nav {
     /// У каталог, а не вийшло — це повідомлення (`cd`, Quick cd, hotlist:
     /// «Cannot change directory to» MC, `cd_error_message`, а не загальне про читання каталогу).
     Cd(VfsPath, String),
+    /// `cd` із запасними місцями `CDPATH` (`handle_cdpath` MC, R-146): перше
+    /// не вдалося — наступне, мовчки; не вдалось жодне — повідомлення.
+    CdSearch(Vec<VfsPath>, String),
     /// Назад / вперед по історії каталогів.
     HistoryBack,
     HistoryForward,
@@ -88,7 +86,8 @@ pub(crate) enum Nav {
 /// Що зробити, коли каталог прочитано.
 enum Step {
     Load(VfsPath),
-    Cd(VfsPath, String),
+    /// Ціль, повідомлення невдачі і запасні цілі.
+    Cd(VfsPath, String, Vec<VfsPath>),
     Up { from: VfsPath },
     History { from: usize, to: usize },
 }
@@ -123,8 +122,15 @@ impl McShell {
     /// Перехід панелі. Почала його дія команди протоколу (`CdParent`,
     /// `CdChild`, Enter на каталозі) — він кінчає свою частину її відповіді.
     pub(crate) fn navigate(&mut self, side: Side, nav: Nav, cx: &mut Context<Self>) {
-        let reply = self.command_part();
-        self.navigate_replying(side, nav, reply, cx);
+        let reply = NavReply(self.command_part());
+        self.go(side, nav, None, reply, cx);
+    }
+
+    /// `navigate`, а курсор — на `select`: ім'я їде в самому переході і
+    /// зникає разом із ним (DC-1.8, AO-1.3).
+    pub(crate) fn navigate_selecting(&mut self, side: Side, nav: Nav, select: Option<std::ffi::OsString>, cx: &mut Context<Self>) {
+        let reply = NavReply(self.command_part());
+        self.go(side, nav, select, reply, cx);
     }
 
     /// `navigate` з відповіддю `zmc-cmd` (CI-1.2, CI-2.7): той самий перехід,
@@ -132,13 +138,18 @@ impl McShell {
     /// чи йти нікуди (`..` з кореня); статус 1 — текст показаної помилки чи
     /// «panel went elsewhere».
     pub(crate) fn navigate_replying(&mut self, side: Side, nav: Nav, reply: Option<crate::cmd_server::CommandReply>, cx: &mut Context<Self>) {
-        let reply = NavReply(reply);
+        self.go(side, nav, None, NavReply(reply), cx);
+    }
+
+    /// Перехід із частиною відповіді й іменем для курсора — обоє належать
+    /// йому й зникають разом із ним.
+    fn go(&mut self, side: Side, nav: Nav, select: Option<std::ffi::OsString>, reply: NavReply, cx: &mut Context<Self>) {
         let list = self.list(side);
         // `..` з кореня сервера SFTP — туди, звідки підключались.
         let leaving = matches!(nav, Nav::Up)
             || matches!(&nav, Nav::Enter if list.selected().is_some_and(|e| e.is_parent));
         if leaving && let Some(back) = self.sftp_leave(&list.cwd) {
-            self.navigate_replying(side, Nav::Load(back), reply.pass(), cx);
+            self.go(side, Nav::Load(back), select, reply, cx);
             return;
         }
         let step = match nav {
@@ -149,7 +160,11 @@ impl McShell {
             },
             Nav::Up => Self::up_step(list),
             Nav::Load(path) => Some(Step::Load(path)),
-            Nav::Cd(path, failure) => Some(Step::Cd(path, failure)),
+            Nav::Cd(path, failure) => Some(Step::Cd(path, failure, Vec::new())),
+            Nav::CdSearch(mut paths, failure) => (!paths.is_empty()).then(|| {
+                let first = paths.remove(0);
+                Step::Cd(first, failure, paths)
+            }),
             Nav::HistoryBack => {
                 let at = list.history_position();
                 (at > 0).then(|| Step::History { from: at, to: at - 1 })
@@ -164,7 +179,7 @@ impl McShell {
             return;
         };
         let target = match &step {
-            Step::Load(path) | Step::Cd(path, _) => path.clone(),
+            Step::Load(path) | Step::Cd(path, ..) => path.clone(),
             Step::Up { from } => from.parent().unwrap_or_else(|| from.clone()),
             Step::History { to, .. } => list.history()[*to].clone(),
         };
@@ -176,11 +191,16 @@ impl McShell {
         if side == self.active
             && let Some(opened) = &opened
         {
-            self.hide_shell_into(&opened.dir, &target, cx);
+            let (hiding, cancel) = futures::channel::oneshot::channel();
+            self.content_mut(side).hiding = Some(hiding);
+            self.hide_shell_into(&opened.dir, &target, Some(cancel), cx);
         }
         // Клавіші чекають лише на перехід активної панелі: сусідня
         // перечитується, не забираючи клавіатури.
-        if side == self.active {
+        // Клавіші — лише коли панелі на виду: перехід, початий скриптом, поки
+        // людина в редакторі, її набору не забирає й Esc не ковтає (PT-6.21,
+        // R-165).
+        if side == self.active && self.input_layer().screen() == Some(crate::input::InputLayer::Panels) {
             *self.typeahead.borrow_mut() = Typeahead::Pending(addressee.clone(), Vec::new());
         }
         let typeahead = self.typeahead.clone();
@@ -210,11 +230,13 @@ impl McShell {
                 .update(cx, |this, cx| {
                     // Панель тим часом пішла деінде або перехід скасовано —
                     // прочитане вже не потрібне. Вміст — хоч би на якому боці
-                    // він тепер стояв (Ctrl+U).
+                    // він тепер стояв (Ctl-u).
                     let side = this.target_side(&addressee);
+                    if let Some(side) = side {
+                        this.content_mut(side).navigating = false;
+                    }
                     if let (Some(side), Some(_)) = (side, &keys) {
-                        let outcome = this.apply_step(side, step, listing, opened, cx);
-                        reply.send(outcome);
+                        this.apply_step(side, step, listing, opened, select, reply, cx);
                         cx.notify();
                     }
                     side.is_some()
@@ -229,7 +251,9 @@ impl McShell {
                 .ok();
             }
         });
-        self.content_mut(side).loading = Some(task);
+        let content = self.content_mut(side);
+        content.loading = Some(task);
+        content.navigating = true;
     }
 
     /// Перехоплення клавіш, поки каталог читається (`Typeahead`).
@@ -243,6 +267,10 @@ impl McShell {
             let Typeahead::Pending(waited, keys) = &mut *state else {
                 return;
             };
+            // Панелі вже не на виду (людина відкрила інший екран) — клавіші її.
+            if shell.upgrade().is_some_and(|shell| shell.read(cx).input_layer().screen() != Some(crate::input::InputLayer::Panels)) {
+                return;
+            }
             if event.keystroke.key == "escape" && event.keystroke.modifiers == gpui::Modifiers::none() {
                 let addressee = waited.clone();
                 *state = Typeahead::Cancelled(addressee.clone());
@@ -258,9 +286,12 @@ impl McShell {
         self.typeahead_subscription = Some(subscription);
     }
 
-    /// Прочитане — у панель. `Err` — текст того, що побачила людина
-    /// (повідомлення, питання сервера): відповідь `zmc-cmd` (CI-2.7).
-    fn apply_step(&mut self, side: Side, step: Step, listing: Result<mc_panel::Listing, VfsError>, opened: Option<Opened>, cx: &mut Context<Self>) -> Result<(), String> {
+    /// Прочитане — у панель, курсор — на `select`. Частину відповіді
+    /// `zmc-cmd` крок кінчає сам (CI-2.7, AO-3.7): невдача — текстом того,
+    /// що побачила людина (повідомлення, питання сервера); пропуск кроку
+    /// передає її разом з іменем наступному переходу.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_step(&mut self, side: Side, step: Step, listing: Result<mc_panel::Listing, VfsError>, opened: Option<Opened>, select: Option<std::ffi::OsString>, reply: NavReply, cx: &mut Context<Self>) {
         // Перший перелік — частина першого стану вікна (`startup`).
         self.startup_panel(side, cx);
         // Не прочитався — панель лишається, як була, і каже чому; сервер,
@@ -268,9 +299,9 @@ impl McShell {
         // Перечитувати на головному потоці не можна: на сервері це мережа.
         let listing = match listing {
             Ok(listing) => listing,
-            Err(VfsError::Connect(err)) => {
+            Err(err @ (VfsError::Connect(_) | VfsError::ConnectAsks)) => {
                 let target = match &step {
-                    Step::Load(path) | Step::Cd(path, _) => Some(path.clone()),
+                    Step::Load(path) | Step::Cd(path, ..) => Some(path.clone()),
                     Step::Up { from } => from.parent(),
                     Step::History { to, .. } => self.list(side).history().get(*to).cloned(),
                 };
@@ -279,31 +310,52 @@ impl McShell {
                     Some(target) => format!("cannot connect to {}: {err}", target.display()),
                     None => format!("cannot connect: {err}"),
                 };
+                reply.send(Err(text));
                 if let Some(target) = target {
-                    self.sftp_connect_failed(side, target, err, crate::sftp::Connected::Enter, cx);
+                    self.sftp_connect_failed(side, target, err, crate::sftp::Connected::Enter(select), cx);
                 }
-                return Err(text);
+                return;
             }
             // Каталогу з історії вже нема — крок далі в той самий бік, мовчки,
             // як MC: «skip directories that present in history but absent in
             // file system» (`panel.c:3436`; codeReview261009 #22).
             Err(_) if matches!(step, Step::History { from, .. } if self.list(side).history_position() == from) => {
-                let Step::History { from, to } = step else { return Ok(()) };
+                let Step::History { from, to } = step else { return };
                 self.list_mut(side).skip_history(to);
-                self.navigate(side, if to < from { Nav::HistoryBack } else { Nav::HistoryForward }, cx);
-                return Ok(());
+                self.go(side, if to < from { Nav::HistoryBack } else { Nav::HistoryForward }, select, reply, cx);
+                return;
+            }
+            // Запасне місце `CDPATH` — наступне, мовчки (`cd.c:280`).
+            Err(_) if matches!(&step, Step::Cd(_, _, rest) if !rest.is_empty()) => {
+                let Step::Cd(_, failure, rest) = step else { return };
+                self.go(side, Nav::CdSearch(rest, failure), select, reply, cx);
+                return;
             }
             Err(err) => {
                 let text = match &step {
                     // `file_error_message` (`util.c:85`): за текстом — причина.
-                    Step::Cd(_, failure) => format!("{failure}\n{err}"),
-                    _ => format!("Cannot read directory contents\n{err}"),
+                    Step::Cd(_, failure, _) => format!("{failure}\n{err}"),
+                    // Вхід у каталог (Enter, Directory history) не вдався —
+                    // `cd_error_message` MC з іменем каталогу; вгору (`..`,
+                    // Ctl-PgUp) каталог пройдено, а не прочиталось (R-150).
+                    Step::Load(path) => format!("Cannot change directory to\n{}\n{err}", path.display()),
+                    Step::History { to, .. } => match self.list(side).history().get(*to) {
+                        Some(path) => format!("Cannot change directory to\n{}\n{err}", path.display()),
+                        None => format!("Cannot read directory contents\n{err}"),
+                    },
+                    Step::Up { .. } => format!("Cannot read directory contents\n{err}"),
                 };
-                self.modals.error(text.clone());
-                return Err(text);
+                // Крок історії, позиція якої тим часом змінилась (валіза
+                // принесла іншу історію), — уже не той, куди людина йде:
+                // помилка лише скрипту (AO-1.4, R-361).
+                let stale = matches!(step, Step::History { from, .. } if self.list(side).history_position() != from);
+                if !stale {
+                    self.modals.error(text.clone());
+                }
+                reply.send(Err(text));
+                return;
             }
         };
-        let select = self.take_select(side);
         let list = self.list_mut(side);
         // Перехід — подією моделі з прочитаним каталогом (B-124).
         let applied = match step {
@@ -324,6 +376,12 @@ impl McShell {
         if let Some(name) = select {
             list.select_by_name(&name);
         }
+        // Що сказати про прочитаний каталог (обрізаний індекс архіву,
+        // I-21.19) — людині, а не лише в поле моделі (R-65).
+        let notice = applied.then(|| list.notice.clone()).flatten();
+        if let Some(notice) = notice {
+            self.notice(notice, cx);
+        }
         if applied && let Some(opened) = opened {
             self.attach_dir(side, opened, cx);
         }
@@ -335,7 +393,7 @@ impl McShell {
         if side == self.active {
             self.sync_shell_dir(cx);
         }
-        Ok(())
+        reply.send(Ok(()));
     }
 
     /// Каталог переходу лягає у вміст `side` (P-6.1, PT-6.21): панель
@@ -346,7 +404,7 @@ impl McShell {
         let cwd = self.list(side).cwd.clone();
         let (dir, watch, mut changes) = opened.watched();
         let watched = cwd.clone();
-        // Стеження належить вмісту: після Ctrl+U воно їде з ним.
+        // Стеження належить вмісту: після Ctl-u воно їде з ним.
         let content = self.content(side).id;
         let task = cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
@@ -398,7 +456,7 @@ impl McShell {
             return;
         };
         let target = list.cwd.clone();
-        let addressee = self.content_target(side);
+        let addressee = self.nav_target(side);
         let panel = self.content_mut(side);
         panel.reload += 1;
         let reload = panel.reload;
@@ -420,11 +478,13 @@ impl McShell {
                         this.list_mut(side).refresh(crate::link::panel_listing(listing));
                         cx.notify();
                     }
-                    // Під тим самим шляхом — інший каталог: перечитати
-                    // звичайним відкриттям, з новим `Dir` і стеженням.
-                    Err(VfsError::Changed(_)) => this.reload_panel(side, cx),
-                    // Каталог зник — найближчий наявний батько, як у MC.
-                    Err(_) if target.is_local() => this.load_existing_parent(side, target, NavReply(None), cx),
+                    // Під тим самим шляхом — інший каталог чи його вже нема:
+                    // звичайне відкриття того самого шляху, з новим `Dir` і
+                    // стеженням (PT-6.20); каталогу нема — воно саме піде до
+                    // наявного батька (R-37). Ця задача — вже не перечитування
+                    // панелі: кидається після свого кроку.
+                    Err(VfsError::Changed(_)) => this.reopen_after_reload(side, cx),
+                    Err(_) if target.is_local() => this.reopen_after_reload(side, cx),
                     Err(_) => {}
                 }
             })
@@ -433,16 +493,24 @@ impl McShell {
         self.content_mut(side).reloading = Some(task);
     }
 
+    /// Перечитування тим самим `Dir` не вдалось: звичайне відкриття того
+    /// самого шляху (PT-6.20). Задача перечитування, з якої це кличеться,
+    /// кидається після свого кроку, а не посеред нього.
+    fn reopen_after_reload(&mut self, side: Side, cx: &mut Context<Self>) {
+        let own = self.content_mut(side).reloading.take();
+        cx.defer(move |_| drop(own));
+        self.reload_panel(side, cx);
+    }
+
     /// Панель — у каталог `dir`, курсор на `select`. Читання — як у
     /// будь-якого переходу (DR-078): швидке — одразу, довге — у фоні, і
     /// курсор ставиться, коли прочитано.
     pub(crate) fn load_and_select(&mut self, side: Side, dir: VfsPath, select: Option<std::ffi::OsString>, cx: &mut Context<Self>) {
-        self.select_after_load(side, select);
-        self.navigate(side, Nav::Load(dir), cx);
+        self.navigate_selecting(side, Nav::Load(dir), select, cx);
     }
 
-    fn apply_reload(&mut self, side: Side, target: VfsPath, listing: Result<mc_panel::Listing, VfsError>, opened: Option<Opened>, reply: NavReply, cx: &mut Context<Self>) {
-        let select = self.take_select(side);
+    #[allow(clippy::too_many_arguments)]
+    fn apply_reload(&mut self, side: Side, target: VfsPath, listing: Result<mc_panel::Listing, VfsError>, opened: Option<Opened>, select: Option<std::ffi::OsString>, reply: NavReply, cx: &mut Context<Self>) {
         let list = self.list_mut(side);
         match listing {
             Ok(listing) => {
@@ -459,6 +527,13 @@ impl McShell {
             // (`panel_recursive_cd_to_parent`, `panel.c:4641`), а не список
             // зниклого.
             Err(_) if target.is_local() => self.load_existing_parent(side, target, reply, cx),
+            // Підключення впирається в пароль чи ключ — те саме питання, що й
+            // на кроці (`apply_step`), а після підключення — перечитати
+            // (R-114); скрипт отримує причину.
+            Err(err @ (VfsError::Connect(_) | VfsError::ConnectAsks)) => {
+                reply.send(Err(format!("cannot connect to {}: {err}", target.display())));
+                self.sftp_connect_failed(side, target, err, crate::sftp::Connected::Restat, cx);
+            }
             // Сервер і архів: список лишається, а людина бачить, чому він не
             // оновився.
             Err(err) => {
@@ -478,7 +553,7 @@ impl McShell {
     /// людині, після підключення — `then`.
     pub(crate) fn panelize_failed(&mut self, side: Side, root: VfsPath, err: VfsError, then: crate::sftp::Connected, cx: &mut Context<Self>) {
         match err {
-            VfsError::Connect(err) => self.sftp_connect_failed(side, root, err, then, cx),
+            VfsError::Connect(_) | VfsError::ConnectAsks => self.sftp_connect_failed(side, root, err, then, cx),
             err => {
                 self.list_mut(side).last_error = Some(err.to_string());
                 if self.can_show_modal() {
@@ -506,7 +581,7 @@ impl McShell {
                     this.update(cx, |this, cx| {
                         if let Some(side) = this.target_side(&target) {
                             let path = listing.path().clone();
-                            reply.send(this.apply_step(side, Step::Load(path), Ok(listing), opened, cx));
+                            this.apply_step(side, Step::Load(path), Ok(listing), opened, None, reply, cx);
                             cx.notify();
                         }
                     })
@@ -525,48 +600,33 @@ impl McShell {
     /// Перехід `addressee` скасовано: його задача — геть.
     fn cancel_nav(&mut self, addressee: &crate::targets::Target, cx: &mut Context<Self>) {
         if let Some(side) = self.target_side(addressee) {
-            self.content_mut(side).loading = None;
+            let content = self.content_mut(side);
+            content.loading = None;
+            content.navigating = false;
+            content.hiding = None;
             cx.notify();
         }
     }
 
-    /// Новий перехід вмісту панелі `side`: адресат для його відповіді;
-    /// відповіді попередніх переходів цього вмісту застарівають, а задача
-    /// переходу, що ще йде, кидається разом зі своєю відповіддю («panel went
-    /// elsewhere») і typeahead — хоч би яким був новий перехід, зі своєю
-    /// задачею чи без неї (EN-13.2).
+    /// Новий перехід вмісту панелі `side`: адресат для його відповіді
+    /// («панель без нового переходу», AO-1.1); відповіді попередніх
+    /// переходів цього вмісту застарівають, а задача, що ще йде, кидається —
+    /// хоч би яким був новий перехід, зі своєю задачею чи без неї (EN-13.2).
+    /// Перечитування покоління не збільшує.
     pub(crate) fn begin_nav(&mut self, side: Side) -> crate::targets::Target {
-        let content = self.content_mut(side);
-        content.loading = None;
-        content.nav += 1;
-        let generation = content.nav;
-        // Ім'я для курсора належить першому переходу після того, як його
-        // поставили; перехід, що не відбувся, забирає його з собою
-        // (codeReview260929 #77).
-        content.pending_select = match content.pending_select.take() {
-            Some((None, name)) => Some((Some(generation), name)),
-            _ => None,
-        };
-        Target::Content(content.id, generation)
-    }
-
-    /// Ім'я для курсора, якщо його ставили для переходу, що застосовується.
-    fn take_select(&mut self, side: Side) -> Option<std::ffi::OsString> {
-        let content = self.content_mut(side);
-        match content.pending_select.take() {
-            Some((Some(owner), name)) if owner == content.nav => Some(name),
-            _ => None,
-        }
-    }
-
-    /// Курсор — на `name` після наступного переходу чи перечитування панелі.
-    pub(crate) fn select_after_load(&mut self, side: Side, name: Option<std::ffi::OsString>) {
-        self.content_mut(side).pending_select = name.map(|name| (None, name));
+        self.content_mut(side).begin_nav();
+        self.nav_target(side)
     }
 
     /// Перечитати панель у фоні (`reload`): курсор і позначки — за іменами,
     /// у момент, коли прочитане прийшло.
     pub(crate) fn reload_panel(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.reload_selecting(side, None, cx);
+    }
+
+    /// `reload_panel`, а курсор — на `select` (F7, SO-5.4). Панелізований
+    /// список курсора за іменем не ставить — ім'я кидається (R-118).
+    pub(crate) fn reload_selecting(&mut self, side: Side, select: Option<std::ffi::OsString>, cx: &mut Context<Self>) {
         let list = self.list(side);
         // Панелізований список — `lstat` кожного запису в Opsbox.
         if list.panelized {
@@ -576,7 +636,7 @@ impl McShell {
             let (root, names) = (list.cwd.clone(), list.panelized_names());
             let task = host.panel().restat(&root, &names);
             // Доповнення до каталогу: вмісту, поки він у тому самому каталозі.
-            let panel = self.content_dir_target(side);
+            let panel = self.panel_in_target(side);
             // `zmc-cmd Reread` чекає й цього перечитування (CI-2.7).
             let reply = NavReply(self.command_part());
             cx.spawn(async move |this, cx| {
@@ -609,8 +669,18 @@ impl McShell {
             .detach();
             return;
         }
+        // Іде перехід — перечитування не кидає його: перехід сам принесе свіжий
+        // лістинг (R-144).
+        if self.content(side).navigating {
+            return;
+        }
         let target = list.cwd.clone();
-        let addressee = self.begin_nav(side);
+        // Перечитування — не перехід: покоління переходів не збільшує, тож
+        // відповіді, адресовані «панелі без нового переходу» (підключення до
+        // сервера, валіза), лишаються дійсними (AO-1.2, R-33). Попереднє
+        // перечитування кидається, а за стеженням — застаріває.
+        self.content_mut(side).begin_reload();
+        let addressee = self.nav_target(side);
         // На обліку, як перехід (`navigate`): довге перечитування людина бачить,
         // а `zmc-cmd Reread` відповідає, коли воно скінчилось (PT-7.7).
         // Відкриття наново: новий `Dir` і стеження (після переприв'язки
@@ -623,7 +693,7 @@ impl McShell {
             let listing = read.await;
             this.update(cx, |this, cx| {
                 if let Some(side) = this.target_side(&addressee) {
-                    this.apply_reload(side, target, listing, opened, reply, cx);
+                    this.apply_reload(side, target, listing, opened, select, reply, cx);
                     cx.notify();
                 }
             })

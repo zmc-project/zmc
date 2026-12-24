@@ -47,7 +47,12 @@ impl chat::Server for ChatImpl {
         let this = self.place();
         let stripped = blocking(move || {
             this.closed()?;
-            mc_agent::claude::strip_in(&this.config, &this.folder, &this.session, dry_run).map_err(mc_vfs::VfsError::from)
+            mc_agent::claude::strip_in(&this.config, &this.folder, &this.session, dry_run).map_err(|err| match err.kind() {
+                // Chat відкрили між пробним проходом і записом — та сама
+                // відмова, що й перевірка перед дією (R-110).
+                std::io::ErrorKind::ResourceBusy => mc_vfs::VfsError::Live(err.to_string()),
+                _ => mc_vfs::VfsError::from(err),
+            })
         })
         .await;
         put(results.get().init_result(), stripped, |mut out, (removed, before, after)| {
@@ -196,6 +201,17 @@ impl claude::Server for ClaudeImpl {
             Ok(text) => out.set_ok(text.as_str())?,
             Err(err) => convert::write_error(out.init_err(), &err),
         }
+        Ok(())
+    }
+
+    async fn under(self: capnp::capability::Rc<Self>, params: claude::UnderParams, mut results: claude::UnderResults) -> Result<(), capnp::Error> {
+        let dir = os_path(params.get()?.get_dir()?);
+        let config = self.config().await;
+        let count = blocking(move || Ok::<_, mc_vfs::VfsError>((mc_agent::claude::count_under(&config, &dir) as u32, mc_agent::claude::has_memory(&config, &dir)))).await;
+        crate::vfs_calls::put(results.get().init_result(), count, |mut out, (count, memory)| {
+            out.set_count(count);
+            out.set_memory(memory);
+        });
         Ok(())
     }
 

@@ -67,9 +67,12 @@ impl Control {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Пропустити поточний файл і йти далі.
+    /// Пропустити поточний файл і йти далі. Skip під час паузи знімає її,
+    /// як `file_progress_check_buttons` MC (`filegui.c:832-840`): інакше
+    /// пропуск чекав би Continue (R-101).
     pub fn skip(&self) {
         self.0.skip.store(true, Ordering::Relaxed);
+        self.0.suspended.store(false, Ordering::Relaxed);
         self.changed();
     }
 
@@ -157,6 +160,9 @@ pub struct Report {
     created: AtomicBool,
     /// Ціль Append до запису (`Anchor`), коли її відкрито.
     appended: std::sync::Mutex<Option<crate::Anchor>>,
+    /// Квиток наступного запису, коли його дає сама ціль (розділ Markdown,
+    /// SPEC section-write SW-1.4).
+    stamp: std::sync::Mutex<Option<crate::Stamp>>,
 }
 
 impl Report {
@@ -179,6 +185,16 @@ impl Report {
     /// Ціль Append до запису, якщо її відкрито.
     pub fn anchor(&self) -> Option<crate::Anchor> {
         *self.appended.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ціль дала квиток наступного запису (SW-1.4).
+    pub fn stamped(&self, stamp: crate::Stamp) {
+        *self.stamp.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+    }
+
+    /// Квиток наступного запису від цілі; `None` — його дає stat місця.
+    pub fn stamp(&self) -> Option<crate::Stamp> {
+        *self.stamp.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Чи ціль уже відкрито на запис.
@@ -279,6 +295,22 @@ mod tests {
             waker.set_suspended(false);
         });
         assert_eq!(futures::executor::block_on(control.check()), Ok(()));
+        thread.join().unwrap();
+    }
+
+    /// R-101: Skip під час паузи знімає її й пропускає одразу, не чекаючи
+    /// Continue.
+    #[test]
+    fn skip_знімає_паузу() {
+        let control = Control::new();
+        control.set_suspended(true);
+        let waker = control.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waker.skip();
+        });
+        assert_eq!(futures::executor::block_on(control.check()), Err(VfsError::Cancelled));
+        assert!(control.take_skipped() && !control.is_suspended());
         thread.join().unwrap();
     }
 }

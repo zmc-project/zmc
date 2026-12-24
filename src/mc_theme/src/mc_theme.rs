@@ -242,6 +242,10 @@ pub struct Theme {
     pub marked_cursor: Style,
     /// Виділення в редакторі (`editor.editmarked` у скіні MC).
     pub editor_marked: Style,
+    /// Відтінок виділення Sht (PRIMARY, I-4.17): його тло підмішується до
+    /// інверсії клітинок, щоб відрізнити від протягнутого без Sht
+    /// (`core.primarysel`, свій елемент ZMC; береться лише тло).
+    pub primary_selection: Style,
     pub panel_title: Style,
     pub panel_title_inactive: Style,
     pub border: Style,
@@ -333,6 +337,7 @@ impl Theme {
             marked: Style::new(p.yellow, p.blue),
             marked_cursor: Style::new(p.yellow, p.cyan),
             editor_marked: Style::new(p.black, p.cyan),
+            primary_selection: Style::new(p.black, p.magenta),
             panel_title: Style::new(p.yellow, p.blue),
             panel_title_inactive: Style::new(p.lightgray, p.blue),
             border: Style::new(p.lightgray, p.blue),
@@ -444,11 +449,21 @@ pub fn parse_color(palette: &Palette, text: &str) -> Option<Hsla> {
         }
         return Some(rgb(value).into());
     }
+    // `color16…color255` (I-5.6): номер понад 255 — невідомий колір, а не
+    // мовчки `color255` (R-76).
     if let Some(index) = text.strip_prefix("color") {
-        return Some(palette.indexed(index.parse().ok()?));
+        let index: u16 = index.parse().ok()?;
+        return (index <= 255).then(|| palette.indexed(index));
     }
-    // V-4.5: `default` — колір теми за замовчуванням, не чорний.
+    // `default` кольору не дає: його бере елемент зі свого стилю (I-5.7).
     palette.by_name(&text)
+}
+
+/// Чи частина стилю — правильна: порожня, `default` (колір елемента за
+/// замовчуванням, I-5.7, R-75) чи колір.
+fn color_ok(palette: &Palette, part: &str) -> bool {
+    let part = part.trim();
+    part.is_empty() || part.eq_ignore_ascii_case("default") || parse_color(palette, part).is_some()
 }
 
 /// Розбирає пару `передній;фон[;атрибути]` (V-4.2). Порожня або невідома
@@ -500,15 +515,29 @@ impl Theme {
             .and_then(Palette::by_theme_name)
             .map_or_else(Theme::mc_default, Theme::from_palette);
         let palette = theme.palette;
+        // Невідоме й зіпсоване — людині, одним рядком на кожен вид (R-126):
+        // тема зі скіна MC може мати десятки елементів, яких тут нема.
+        let mut unknown: Vec<String> = Vec::new();
+        let mut broken: Vec<String> = Vec::new();
         for (section, values) in table {
+            // Ключ кореня (`palette = "vga"` до першого розділу) — теж
+            // невідомий елемент, а не мовчання (N-2.4, R-70).
             let Some(values) = values.as_table() else {
+                unknown.push(section.clone());
                 continue;
             };
             for (key, value) in values {
-                let Some(text) = value.as_str() else { continue };
                 let name = format!("{section}.{key}");
+                let Some(text) = value.as_str() else {
+                    broken.push(name);
+                    continue;
+                };
+                // Назва палітри — не колір (I-5.1c, R-74).
                 if name == "core.palette" {
                     continue;
+                }
+                if !text.split(';').take(2).all(|part| color_ok(&palette, part)) {
+                    broken.push(format!("{name} = \"{text}\""));
                 }
                 // `[filehighlight] archive = "brightmagenta"` — колір імені групи.
                 if let Some(group) = name.strip_prefix("filehighlight.") {
@@ -516,7 +545,12 @@ impl Theme {
                     if group_of == FileGroup::Normal {
                         warnings.push(format!("unknown file group {group} in the skin"));
                     } else {
-                        theme.file_colors[group_of as usize] = Some(parse_style(&palette, text, theme.panel).fg);
+                        // Колір групи — лише справжній колір; `default`,
+                        // порожнє й зіпсоване лишають типовий колір групи
+                        // (I-5.7, N-2.4, R-68), а не колір тексту панелі.
+                        if let Some(color) = text.split(';').next().and_then(|part| parse_color(&palette, part)) {
+                            theme.file_colors[group_of as usize] = Some(color);
+                        }
                     }
                     continue;
                 }
@@ -527,6 +561,7 @@ impl Theme {
                     "core.marked" => Some(&mut theme.marked),
                     "core.markselect" => Some(&mut theme.marked_cursor),
                     "editor.editmarked" => Some(&mut theme.editor_marked),
+                    "core.primarysel" => Some(&mut theme.primary_selection),
                     "core.title" => Some(&mut theme.panel_title),
                     "core.title_inactive" => Some(&mut theme.panel_title_inactive),
                     "core.border" => Some(&mut theme.border),
@@ -570,9 +605,15 @@ impl Theme {
                 };
                 match slot {
                     Some(slot) => *slot = parse_style(&palette, text, *slot),
-                    None => log::warn!("тема: невідомий елемент {name}"),
+                    None => unknown.push(name),
                 }
             }
+        }
+        if !unknown.is_empty() {
+            warnings.push(format!("unknown elements in the skin: {}", unknown.join(", ")));
+        }
+        if !broken.is_empty() {
+            warnings.push(format!("bad colors in the skin, defaults are used: {}", broken.join(", ")));
         }
         (theme, warnings)
     }
@@ -596,10 +637,9 @@ impl Theme {
 /// кожній зміні теми ми перебудовуємо її з нашої палітри.
 ///
 /// Міст односторонній: наша палітра — джерело, тема Zed — похідна (I-5.4).
-/// `light` — вид Markdown: `MarkdownElement` бере частину кольорів із теми Zed.
 /// `syntax` — підсвітка синтаксису ввімкнена; вимкнена — порожня синтаксична
 /// тема: мова буфера лишається (мовні сервери, відступи), кольорів нема.
-pub fn apply_to_zed(theme: &Theme, markdown: &markdown::Colors, syntax: bool, cx: &mut gpui::App) {
+pub fn apply_to_zed(theme: &Theme, syntax: bool, cx: &mut gpui::App) {
     use theme::ActiveTheme as _;
 
     cx.set_global(BookmarkColors {
@@ -619,7 +659,7 @@ pub fn apply_to_zed(theme: &Theme, markdown: &markdown::Colors, syntax: bool, cx
     colors.element_selected = theme.cursor.bg;
     colors.element_hover = theme.cursor.bg;
     colors.surface_background = theme.panel.bg;
-    // Спливні вікна редактора (доповнення, підказка Alt+H) пишуть текстом і
+    // Спливні вікна редактора (доповнення, підказка Alt-h) пишуть текстом і
     // підсвіткою редактора — тож і тло в них редактора, а від тексту їх
     // відділяє рамка.
     colors.elevated_surface_background = theme.panel.bg;
@@ -630,15 +670,14 @@ pub fn apply_to_zed(theme: &Theme, markdown: &markdown::Colors, syntax: bool, cx
     colors.editor_active_line_number = theme.panel_title.fg;
     // Поточний рядок редактор MC не підсвічує.
     colors.editor_active_line_background = theme.panel.bg;
-    // Кольори «інтерфейсу» Zed (текст, рамки, тло панелей і заголовків) у
-    // ZMC видно лише всередині відрендереного Markdown: `MarkdownElement`
-    // бере з них жирний текст, рамки й тло таблиць. Тож вони — Markdown.
-    colors.text = markdown.text;
-    colors.text_muted = markdown.muted;
-    colors.border = markdown.rule;
-    colors.border_variant = markdown.rule;
-    colors.panel_background = markdown.background;
-    colors.title_bar_background = markdown.code_block_background;
+    // Кольори «інтерфейсу» Zed (текст, другорядне, рамки й тло таблиць) у ZMC
+    // видно лише у спливних вікнах редактора: вони — з його ж кольорів.
+    colors.text = theme.panel.fg;
+    colors.text_muted = theme.panel.fg.opacity(0.7);
+    colors.border = theme.panel.fg.opacity(0.4);
+    colors.border_variant = theme.panel.fg.opacity(0.4);
+    colors.panel_background = theme.panel.bg;
+    colors.title_bar_background = theme.panel.bg;
     zed.styles.syntax = std::sync::Arc::new(if syntax { syntax_theme(&theme.palette) } else { theme::SyntaxTheme::default() });
     // Курсор редактора — блок кольору тексту, як курсор gnome-terminal над
     // mcedit, а не синій курсор «гравця» Zed.
@@ -747,6 +786,31 @@ mod tests {
         assert_eq!(theme.file_color(FileGroup::Archive), theme.palette.brightred);
         assert_eq!(theme.file_color(FileGroup::Doc), Theme::from_toml("").file_color(FileGroup::Doc));
         assert_eq!(warnings.len(), 1);
+    }
+
+    /// R-68: зіпсований, порожній чи `default` колір групи — типовий колір
+    /// групи з попередженням, а не колір тексту панелі. R-70: ключ кореня —
+    /// невідомий елемент.
+    #[test]
+    fn зіпсований_колір_групи_і_ключ_кореня() {
+        let typical = Theme::from_toml("").file_color(FileGroup::Archive);
+        for text in ["brightmagneta", ";blue", "default"] {
+            let (theme, _) = Theme::from_toml_checked(&format!("[filehighlight]\narchive = \"{text}\"\n"));
+            assert_eq!(theme.file_color(FileGroup::Archive), typical, "{text}");
+        }
+        let (_, warnings) = Theme::from_toml_checked("palette = \"vga\"\n[core]\nselected = \"black;cyan\"\n");
+        assert!(warnings.iter().any(|w| w.contains("unknown elements") && w.contains("palette")), "{warnings:?}");
+    }
+
+    /// Палітра, `default` і `color255` — правильні; `color300` — ні
+    /// (R-74, R-75, R-76).
+    #[test]
+    fn сповіщення_лише_про_зіпсовані_кольори() {
+        let (_, warnings) = Theme::from_toml_checked("[core]\npalette = \"vga\"\ncommandline = \"default;default\"\nselected = \"color255;blue\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (_, warnings) = Theme::from_toml_checked("[core]\nselected = \"color300;blue\"\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("color300"), "{warnings:?}");
     }
 
     #[test]

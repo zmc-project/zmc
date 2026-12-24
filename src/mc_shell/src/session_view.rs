@@ -16,20 +16,20 @@ pub(crate) struct SessionView {
     /// Run screen, на якому людина була в підхопленій сесії (EK-5.6):
     /// показується, щойно Run прийде подією підхоплення.
     pub(crate) return_run: Option<u64>,
+    /// Shell точки повернення (`screen=shell:<n>`, EK-6.2): показ — коли
+    /// його підхоплено (R-159).
+    pub(crate) return_shell: Option<u64>,
     /// Блоки редактора команд меню, чиї Runs скінчились (SPEC transitions
     /// TS-11): кожен чекає повернення в свій редактор.
     pub(crate) ready_blocks: Vec<crate::usermenu::PendingBlock>,
-    /// Частини відповідей протоколу «вікно звільнилось»: старт операції з
-    /// діалогу чи F7, відкриття файла (EN-10.6). Чекачі операції — у ній
-    /// самій; переходи панелі тримають свої частини.
+    /// Частини відповідей протоколу «вікно звільнилось»: команди без
+    /// аргументів і команди екрана, чиї дії власного кінця не мають
+    /// (відкриття файла, виклик Opsbox із заглушкою, AO-3.1). Операції,
+    /// задачі з файлами й переходи панелі тримають свої частини.
     pub(crate) op_waiters: Vec<crate::cmd_server::CommandReply>,
-    /// Чекачі `zmc-cmd Copy` і `Move`, чия операція ще не стартувала (ціль
-    /// вирішує Opsbox): операція, що стартує, забирає їх собі й відповідає
-    /// своїм кінцем (PT-7.6); не стартувала — статус 1.
-    pub(crate) op_claim: Vec<futures::channel::oneshot::Sender<crate::cmd_server::Reply>>,
-    /// Задачі з файлами, що саме йдуть (`run_fs_task`: F7, Link, Chmod…):
-    /// `zmc-cmd` відповідає після.
-    pub(crate) pending_fs: usize,
+    /// Підсумки фонових операцій («Errors: N» з переліком), що скінчились,
+    /// поки екран був зайнятий: показуються, щойно він вільний (R-386).
+    pub(crate) op_reports: std::collections::VecDeque<(&'static str, String)>,
     /// Команда атрибутів, що йде (SO-5.6).
     pub(crate) attrs: Option<crate::fsop::FsOperation>,
     /// Сторінки й кроки простого переглядача (P-6.2).
@@ -41,6 +41,9 @@ pub(crate) struct SessionView {
     pub(crate) quick_view_cache: std::cell::RefCell<Option<(QuickViewKey, crate::navigation::QuickView)>>,
     /// Файл, чий початок для швидкого перегляду зараз читається у фоні.
     pub(crate) quick_view_loading: std::cell::RefCell<Option<QuickViewKey>>,
+    /// Запит Quick view, що чекає: новий рух курсора кидає його разом із
+    /// читанням (R-210).
+    pub(crate) quick_view_task: std::cell::RefCell<Option<gpui::Task<()>>>,
     /// Дані режиму Info (F-1.18) і запис, для якого їх прочитано: шлях, час
     /// зміни й час зміни inode. `None` у даних — Opsbox їх не дав (VFS).
     pub(crate) info_cache: std::cell::RefCell<Option<(InfoKey, Option<mc_session::PathInfo>)>>,
@@ -57,6 +60,14 @@ pub(crate) struct SessionView {
     /// Операції вікна (EN-10.1): на екрані й фонові; вікно операції на
     /// екрані — діалог стека модалок (TS-14).
     pub(crate) ops: Vec<crate::operations::Operation>,
+    /// Рахунок розмірів каталогів (Ctl-Space): квиток його заглушки, яка
+    /// тримає задачу рахунку. Рахунок живе, поки жива заглушка (R-80).
+    pub(crate) dir_sizing: Option<crate::modals::Ticket>,
+    /// Клавіші для Prompt, поки його Shell стартує (SL-5.8b): віддаються,
+    /// щойно Prompt видно.
+    pub(crate) prompt_ahead: Vec<gpui::Keystroke>,
+    /// Черга SL-5.8b уже віддається.
+    pub(crate) prompt_ahead_release: bool,
 }
 
 impl SessionView {

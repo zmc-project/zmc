@@ -29,7 +29,7 @@ impl operations::Server for OperationsImpl {
         let params = params.get()?;
         let targets = params.get_targets()?.iter().map(convert::read_path).collect::<capnp::Result<Vec<_>>>()?;
         let label = convert::text(params.get_label()?)?;
-        let (operation, id) = self.session.start_operation(convert::read_key(params.get_key()), crate::ops::Job::Delete { targets }, label, params.get_background(), self.connection, params.get_sink()?);
+        let (operation, id) = self.session.start_operation(convert::read_key(params.get_key()), crate::ops::Job::Delete { targets, trash: params.get_trash() }, label, params.get_background(), self.connection, params.get_sink()?);
         results.get().set_operation(operation);
         results.get().set_id(id);
         Ok(())

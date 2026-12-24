@@ -18,7 +18,7 @@
 #                     `compopt` усередині функції доповнення.
 #
 # Цикл запитів Parent shell — `zmc-parent.bash`. Драйвер перенесено з
-# research/bash-completion/a/bcomp.bash (REPORT-bash-completion.md, SPEC-shell SH-7).
+# argy/research/bash-completion/a/bcomp.bash (REPORT-bash-completion.md, SPEC-shell SH-7).
 # Тимчасові файли — у `$__zmc_tmpdir` (каталог Runner сесії).
 
 # Межі команд у рядку (bash: COMMAND_SEPARATORS у bashline.c).
@@ -676,7 +676,7 @@ __zmc_line_complete() {
     # `\` у кінці: рядок проходиться зліва направо з лапками bash — одинарні
     # (усередині нічого не екранується), подвійні й `$'…'` (усередині `\`
     # екранує наступний знак) — і коментарем від `#` на початку слова поза
-    # лапками до кінця рядка. Лапки вже збалансовані (`bash -n` це перевірив),
+    # лапками до переводу рядка. Лапки вже збалансовані (`bash -n` це перевірив),
     # тож неповним рядок робить лише `\` в останньому знаку поза ними.
     local i c n=${#line} quote= prev=' '
     for ((i = 0; i < n; i++)); do
@@ -684,6 +684,9 @@ __zmc_line_complete() {
         case $quote in
             "'")
                 [[ $c == "'" ]] && quote=
+                ;;
+            '#')
+                [[ $c == $'\n' ]] && quote=
                 ;;
             '"' | '$')
                 if [[ $c == '\' ]]; then
@@ -698,7 +701,7 @@ __zmc_line_complete() {
                     "'") quote="'" ;;
                     '"') quote='"' ;;
                     '$') [[ ${line:i+1:1} == "'" ]] && { quote='$'; ((i++)); } ;;
-                    '#') [[ $prev == [[:space:]\;\&\|\(\)\<\>] ]] && return 0 ;;
+                    '#') [[ $prev == [[:space:]\;\&\|\(\)\<\>] ]] && quote='#' ;;
                 esac
                 ;;
         esac

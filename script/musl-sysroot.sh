@@ -1,7 +1,7 @@
 #!/bin/bash
 # Заголовки musl для статичної збірки zmc-opsbox (SPEC pult-opsbox P-7.1).
 #
-# C-код залежностей Opsbox (aws-lc-sys у russh, libsqlite3-sys у sqlez) під
+# C-код залежностей Opsbox (libsqlite3-sys у sqlez) під
 # musl компілюється clang'ом, а clang'у для чужої архітектури потрібні
 # заголовки libc цієї архітектури. Досить самих заголовків musl: crt-об'єкти й
 # libc.a для лінкування Rust приносить сам (self-contained). Скрипт бере архів

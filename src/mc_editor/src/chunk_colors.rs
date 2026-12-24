@@ -1,9 +1,10 @@
 //! Кольори репліки до повного розбору (SPEC instant-open FO-7.5). Повний
 //! розбір великого файла триває секунди, а редактор стає на екран, щойно в
 //! нього текст і перенос. Поки розбору нема, кольори дає шматок тексту
-//! **самої репліки** навколо видимого — від 64 КіБ перед ним до кінця
-//! видимого: тимчасовий буфер Zed із тією самою мовою й вкладеннями. Шматок
-//! малий, тож розбирається синхронно, і кольори є в тому самому кадрі.
+//! **самої репліки** навколо видимого, по 64 КіБ перед ним і за ним:
+//! тимчасовий буфер Zed із тією самою мовою й вкладеннями. Шматок малий, тож
+//! розбирається синхронно, і кольори є в тому самому кадрі, а запас за
+//! видимим — щоб гортання не розбирало його щокадру.
 //! Діапазони кольорів лягають на репліку текстовими підсвітками без
 //! перекладу: текст той самий.
 //!
@@ -26,6 +27,14 @@ use crate::{McEditor, offsets, syntax};
 /// видимого з правильним станом (рядки, коментарі, що почались вище).
 const BEFORE: usize = 64 << 10;
 
+/// Скільки тексту за видимим бере шматок: наступний потрібен через десятки
+/// екранів.
+const AFTER: usize = 64 << 10;
+
+/// Скільки тексту розфарбовано за краями видимого: кілька екранів. Кадри, що
+/// гортають у цих межах, підсвіток не міняють.
+const PAINT_AROUND: usize = 8 << 10;
+
 /// Скільки чекати розбору шматка в потоці інтерфейсу: довше — кольори
 /// прийдуть наступним кадром.
 const SYNC_PARSE: Duration = Duration::from_millis(200);
@@ -37,10 +46,9 @@ pub(crate) struct ChunkColors {
     range: Range<usize>,
     /// Версія репліки, до якої перенесено правки.
     version: clock::Global,
-    /// Версія шматка й перший байт репліки, від якого його кольори лежать на
-    /// редакторі: розфарбовується лише видиме, решта шматка — для стану
-    /// розбору.
-    painted: Option<(clock::Global, usize)>,
+    /// Версія шматка й байти в ньому, кольори яких лежать на редакторі:
+    /// розфарбовується лише видиме із запасом, решта шматка — для стану розбору.
+    painted: Option<(clock::Global, Range<usize>)>,
     /// Ключі підсвіток (`HighlightKey::HighlightsTreeView`) на редакторі.
     keys: Vec<usize>,
 }
@@ -61,7 +69,7 @@ impl McEditor {
         if !covered {
             self.chunk_build(&buffer, start, end, cx);
         }
-        self.chunk_paint(start, cx);
+        self.chunk_paint(start..end, cx);
     }
 
     /// Дія людини: репліку вже розібрано — підсвітки шматка геть, кольори
@@ -83,9 +91,10 @@ impl McEditor {
         }
     }
 
-    /// Байти репліки від початку першого видимого рядка до кінця видимого.
+    /// Байти репліки від початку першого видимого рядка до кінця видимого; у
+    /// русі — ще й усе, повз що екран їде.
     fn visible_offsets<T: 'static>(&self, cx: &mut Context<T>) -> (usize, usize) {
-        let ((top_row, top_col), (bottom_row, bottom_col)) = self.visible_points(cx);
+        let ((top_row, top_col), (bottom_row, bottom_col)) = self.points_in_motion(cx);
         let start = self.line_offset(top_row, cx) + top_col as usize;
         let end = self.line_offset(bottom_row, cx) + bottom_col as usize;
         (start, end.max(start))
@@ -128,13 +137,12 @@ impl McEditor {
         true
     }
 
-    /// Новий шматок навколо видимого `start..end`: від 64 КіБ перед ним до
-    /// кінця видимого, байтами, а не цілими рядками — рядок файла в один
-    /// рядок на десятки мегабайтів шматком не стає.
+    /// Новий шматок навколо видимого `start..end`, байтами, а не цілими
+    /// рядками — рядок файла в один рядок на десятки мегабайтів шматком не стає.
     fn chunk_build<T: 'static>(&self, buffer: &Entity<Buffer>, start: usize, end: usize, cx: &mut Context<T>) {
         let snapshot = buffer.read(cx).snapshot();
         let from = snapshot.clip_offset(start.saturating_sub(BEFORE), text::Bias::Right);
-        let range = from..snapshot.clip_offset(end.min(snapshot.len()), text::Bias::Left);
+        let range = from..snapshot.clip_offset((end + AFTER).min(snapshot.len()), text::Bias::Left);
         let text: String = snapshot.text_for_range(range.clone()).collect();
         let language = self.chunk_language(buffer, cx);
         let registry = syntax::registry(cx);
@@ -164,22 +172,25 @@ impl McEditor {
         }
     }
 
-    /// Кольори шматка від байта репліки `from` — на редактор, якщо їх ще нема
-    /// для цієї версії й цього початку.
-    fn chunk_paint<T: 'static>(&self, from: usize, cx: &mut Context<T>) {
+    /// Кольори видимих байтів репліки — на редактор, якщо для цієї версії шматка
+    /// вони там ще не лежать.
+    fn chunk_paint<T: 'static>(&self, visible: Range<usize>, cx: &mut Context<T>) {
         let mut slot = self.chunk.borrow_mut();
         let Some(chunk) = slot.as_mut() else { return };
         if !syntax::is_parsed(&chunk.buffer, cx) {
             return;
         }
         let snapshot = chunk.buffer.read(cx).snapshot();
-        if chunk.painted.as_ref().is_some_and(|(version, start)| version == snapshot.version() && *start <= from) {
+        let within = |at: usize| at.saturating_sub(chunk.range.start).min(snapshot.len());
+        let visible = within(visible.start)..within(visible.end);
+        if chunk.painted.as_ref().is_some_and(|(version, painted)| version == snapshot.version() && painted.start <= visible.start && visible.end <= painted.end) {
             return;
         }
-        let local = snapshot.clip_offset(from.saturating_sub(chunk.range.start).min(snapshot.len()), text::Bias::Left);
+        let from = snapshot.clip_offset(visible.start.saturating_sub(PAINT_AROUND), text::Bias::Left);
+        let to = snapshot.clip_offset((visible.end + PAINT_AROUND).min(snapshot.len()), text::Bias::Right);
         let mut by_id: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
-        let mut at = chunk.range.start + local;
-        for piece in snapshot.chunks(local..snapshot.len(), language::LanguageAwareStyling { tree_sitter: true, diagnostics: false }) {
+        let mut at = chunk.range.start + from;
+        for piece in snapshot.chunks(from..to, language::LanguageAwareStyling { tree_sitter: true, diagnostics: false }) {
             let len = piece.text.len();
             if let Some(id) = piece.syntax_highlight_id {
                 let ranges = by_id.entry(usize::from(id)).or_default();
@@ -193,7 +204,7 @@ impl McEditor {
         }
         let old_keys = std::mem::take(&mut chunk.keys);
         chunk.keys = by_id.keys().copied().collect();
-        chunk.painted = Some((snapshot.version().clone(), chunk.range.start + local));
+        chunk.painted = Some((snapshot.version().clone(), from..to));
         self.editor.update(cx, |editor, cx| {
             for key in old_keys {
                 editor.clear_highlights(editor::HighlightKey::HighlightsTreeView(key), cx);

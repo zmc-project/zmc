@@ -299,9 +299,13 @@ impl Diff {
         // рядок губився або дублювався. Межа — рівний рядок, де б він не був.
         if a0[p].ch == Ch::Equ {
             from = [a0[p].line + 1, a1[p].line + 1];
+            p += 1;
         }
+        // Кінець — від першого рядка ханка, а не від `pos`: позиція на
+        // заповнювачі коротшого боку (прокрутка всередину ханка) інакше не
+        // бачить жодного справжнього рядка цього боку, і кінець лишається
+        // меншим за початок (R-21; у MC та сама вада, `ydiff.c:1947`).
         let mut to = [1, 1];
-        let mut p = pos;
         while p < a0.len() && a0[p].ch != Ch::Equ {
             if a0[p].line > 0 {
                 to[LEFT] = from[LEFT].max(a0[p].line);
@@ -592,6 +596,21 @@ mod tests {
         let diff = compare(&b, &a);
         let (_, merged) = merge_hunk(&diff, 1, Direction::FromLeftToRight, [&b, &a]).unwrap();
         assert_eq!(merged, lines("a\nx\nb\n"));
+    }
+
+    /// R-21: верхній рядок на заповнювачі коротшого боку — межі ханка ті
+    /// самі, що з його першого рядка.
+    #[test]
+    fn злиття_з_позиції_на_заповнювачі() {
+        let a = lines("a\nX\nb\n");
+        let b = lines("a\nY1\nY2\nY3\nb\n");
+        let diff = compare(&a, &b);
+        // Позиція 3 — третій рядок ханка: ліворуч там заповнювач.
+        assert_eq!(diff.sides[LEFT][3].line, 0);
+        let (_, merged) = merge_hunk(&diff, 3, Direction::FromLeftToRight, [&a, &b]).unwrap();
+        assert_eq!(merged, b);
+        let (_, merged) = merge_hunk(&diff, 3, Direction::FromRightToLeft, [&a, &b]).unwrap();
+        assert_eq!(merged, a);
     }
 
     #[test]

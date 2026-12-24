@@ -1,0 +1,16 @@
+[package]
+name = "mc_scroll"
+version = "0.21.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+[lints]
+workspace = true
+[lib]
+path = "src/mc_scroll.rs"
+doctest = false
+
+# Рух прокрутки (SPEC GL-1): без GPUI і без знання про екрани, спільний
+# для всіх, де гортають документ.
+[dependencies]
+log.workspace = true

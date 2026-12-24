@@ -1,7 +1,7 @@
-//! Налаштування як конф-файли (PRD §6.13, SPEC §22, DR-055): файли з меню
-//! Options відкриваються в редакторі; збережений у редакторі чи змінений
-//! ззовні файл перечитується й застосовується; змінене з інтерфейсу (Alt+.,
-//! Ctrl+W, пошук…) пишеться у файли в ту ж мить. Помилки в рядках —
+//! Налаштування як конф-файли (PRD §6.13, SPEC §22, DR-055): збережений у
+//! редакторі чи змінений ззовні файл перечитується, застосовується й
+//! переписується у своєму форматі; змінене з інтерфейсу (діалоги меню
+//! Options, Alt-., Ctl-w, пошук…) пишеться у файли в ту ж мить. Помилки в рядках —
 //! сповіщення. Без таймерів: зміни на диску приходять подіями inotify.
 
 use std::collections::HashMap;
@@ -35,6 +35,10 @@ pub(crate) struct ConfSync {
 pub(crate) struct Notice {
     pub text: String,
     pub id: usize,
+    /// «<команда>: exit code N» Run'а не з Prompt при закритому Runs
+    /// (SL-10.3): поки повідомлення видно, F3 відкриває вивід цього Run, а
+    /// відпускається Run разом із повідомленням (R-53).
+    pub run: Option<u64>,
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
@@ -79,6 +83,7 @@ pub(crate) fn apply_globals(config: &mc_config::Config, cx: &mut App) {
     mc_panel::set_cd_follows_links(config.options.cd_symlinks);
     // Поріг один (FO-10.3): файл понад нього повного розбору не має (FO-10.4).
     mc_editor::set_syntax_size_limit(config.editor.filesize_threshold(), cx);
+    crate::scrolling::set(config.appearance.scrolling, cx);
 }
 
 impl McShell {
@@ -90,13 +95,16 @@ impl McShell {
             self.notice(format!("{}: {err}", dir.display()), cx);
             return;
         }
+        let themes = dir.join("themes");
         let fs = fs::RealFs::new(None, cx.background_executor().clone());
         cx.spawn(async move |this, cx| {
             let (events, _watcher) = fs::Fs::watch(fs.as_ref(), &dir, WATCH_LATENCY).await;
             futures::pin_mut!(events);
+            let keymap = dir.join("keymap");
             while let Some(batch) = events.next().await {
-                // Keymap людини — без перезапуску (B-050).
-                if batch.iter().any(|e| e.path.file_name().is_some_and(|n| n == "keymap"))
+                // Робочий keymap — без перезапуску (B-050): і сам symlink, і
+                // файл у цьому каталозі, на який він показує (I-6.8a).
+                if batch.iter().any(|e| keymap_event(&e.path, &keymap))
                     && this.update(cx, |this, cx| this.keymap_reload(cx)).is_err()
                 {
                     break;
@@ -115,19 +123,43 @@ impl McShell {
             }
         })
         .detach();
+        // Файли тем (`themes/<ім'я>.toml`) — окремим стеженням: inotify
+        // бачить лише один каталог. Правка теми діє без перезапуску (I-22.4,
+        // R-166).
+        if std::fs::create_dir_all(&themes).is_ok() {
+            let fs = fs::RealFs::new(None, cx.background_executor().clone());
+            cx.spawn(async move |this, cx| {
+                let (events, _watcher) = fs::Fs::watch(fs.as_ref(), &themes, WATCH_LATENCY).await;
+                futures::pin_mut!(events);
+                while let Some(batch) = events.next().await {
+                    if !batch.iter().any(|e| e.path.extension().is_some_and(|ext| ext == "toml")) {
+                        continue;
+                    }
+                    let applied = this.update(cx, |this, cx| {
+                        let appearance = &this.conf.config().appearance;
+                        let (theme, shadows) = (appearance.theme.clone(), appearance.shadows);
+                        this.apply_theme(&theme, shadows, cx);
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
-    /// Keymap людини змінився: усі клавіші — наново, попередження — сповіщеннями.
+    /// Робочий keymap змінився: усі клавіші — наново, попередження — сповіщеннями.
     fn keymap_reload(&mut self, cx: &mut Context<Self>) {
         let Some(reload) = cx.try_global::<crate::KeymapReload>().map(|r| r.0) else {
             return;
         };
         let warnings = reload(cx);
-        if let Some(shortcuts) = cx.try_global::<crate::MenuShortcuts>().map(|s| s.0) {
-            let [files, editor] = shortcuts();
-            self.set_menu_shortcuts(files);
-            self.set_editor_menu_shortcuts(editor);
-        }
+        // Меню, оверлей і `zmc-cmd` питають keymap самі (SPEC key-place
+        // KP-1.5); пояснення у файлах налаштувань на диску — з новими
+        // клавішами (KP-2.5).
+        self.conf_save(cx);
+        cx.notify();
         if warnings.is_empty() {
             self.notice("keymap: applied".into(), cx);
         }
@@ -137,20 +169,45 @@ impl McShell {
     }
 
     /// Файли, про які прийшла подія: чужі зміни (інший час зміни, ніж наш
-    /// останній запис) перечитуються.
+    /// останній запис) перечитуються — спершу всі файли пачки, а вже потім
+    /// одне застосування й один запис: запис після першого затер би решту
+    /// старими значеннями з пам'яті (R-14, R-30).
     fn conf_changed_on_disk(&mut self, names: &[&'static str], cx: &mut Context<Self>) {
-        for &name in names {
-            let now = mtime(self.conf.dir.join(name).fs_path());
-            if self.conf.mtimes.get(name).copied().flatten() != now {
-                self.conf_reload(name, cx);
-            }
+        let changed: Vec<&'static str> = names.iter().copied().filter(|&name| self.conf_external(name)).collect();
+        if changed.is_empty() {
+            return;
         }
+        let old = self.conf.config.clone();
+        for &name in &changed {
+            self.conf_read(name, cx);
+        }
+        self.apply_config(&old, cx);
+        self.conf_save(cx);
+        for &name in &changed {
+            self.conf_refresh_editors(name, cx);
+        }
+        cx.notify();
+    }
+
+    /// Файл змінено не нами: час зміни на диску — не той, що ми записали чи
+    /// прочитали востаннє.
+    fn conf_external(&self, name: &'static str) -> bool {
+        self.conf.mtimes.get(name).copied().flatten() != mtime(self.conf.dir.join(name).fs_path())
     }
 
     /// Файл перечитується; помилки — сповіщеннями; потім застосування і
     /// запис у своєму форматі.
     fn conf_reload(&mut self, name: &'static str, cx: &mut Context<Self>) {
         let old = self.conf.config.clone();
+        self.conf_read(name, cx);
+        self.apply_config(&old, cx);
+        self.conf_save(cx);
+        self.conf_refresh_editors(name, cx);
+        cx.notify();
+    }
+
+    /// Прочитати файл у налаштування в пам'яті, без застосування й запису.
+    fn conf_read(&mut self, name: &'static str, cx: &mut Context<Self>) {
         let errors = conf::reload_one(self.conf.dir.fs_path(), name, &mut self.conf.config);
         self.conf
             .mtimes
@@ -163,8 +220,10 @@ impl McShell {
         for error in errors {
             self.notice(error.to_string(), cx);
         }
-        self.apply_config(&old, cx);
-        self.conf_save(cx);
+    }
+
+    /// Файл переписано у своєму форматі: відкритий у редакторі бере новий текст.
+    fn conf_refresh_editors(&mut self, name: &'static str, cx: &mut Context<Self>) {
         // Файл переписано у своєму форматі — відкритий у редакторі бере новий
         // текст, інакше буфер і диск розійдуться. Екран відкриває файл Pult
         // напряму лише на таборі цієї машини: на віддаленому той самий шлях
@@ -174,15 +233,19 @@ impl McShell {
             && let Ok(text) = std::fs::read_to_string(path.fs_path())
         {
             for screen in self.all_screens_mut() {
+                // Документ із табору перечитує змінений файл сам (стеження
+                // документа, OP-3.3): текст правкою тут зробив би його
+                // зміненим у Opsbox (R-59). Підставляємо лише в редактор без
+                // документа.
                 if let Screen::File(file) = screen
                     && file.named() == Some(&place)
+                    && file.doc().is_none()
                     && let Some(state) = file.editor_mut()
                 {
                     state.take_disk_text(&text, cx);
                 }
             }
         }
-        cx.notify();
     }
 
     /// Пише файли, що відрізняються від написаного (`conf::save_all`), крім
@@ -204,16 +267,18 @@ impl McShell {
                 cx,
             );
         }
-        let skip: Vec<&str> = self.conf.broken.keys().map(String::as_str).collect();
-        match conf::save_all(self.conf.dir.fs_path(), &self.conf.config, &skip) {
-            Ok(written) => {
-                for name in written {
-                    self.conf
-                        .mtimes
-                        .insert(name, mtime(self.conf.dir.join(name).fs_path()));
-                }
-            }
-            Err(err) => self.notice(format!("cannot save settings: {err}"), cx),
+        // Чужа зміна, якої ще не прочитали, не переписується: її перечитає
+        // подія стеження, що вже в дорозі (R-30).
+        let external: Vec<&'static str> = conf::files().iter().map(|file| file.name).filter(|&name| self.conf_external(name)).collect();
+        let skip: Vec<&str> = self.conf.broken.keys().map(String::as_str).chain(external).collect();
+        let saved = conf::save_all(self.conf.dir.fs_path(), &self.conf.config, &skip);
+        for name in saved.written {
+            self.conf
+                .mtimes
+                .insert(name, mtime(self.conf.dir.join(name).fs_path()));
+        }
+        for failed in saved.failed {
+            self.notice(format!("cannot save settings: {failed}"), cx);
         }
     }
 
@@ -222,7 +287,7 @@ impl McShell {
     pub(crate) fn conf_saved_in_editor(&mut self, path: &Path, cx: &mut Context<Self>) {
         // Шлях екрана — на хості табору (B-123): на віддаленому таборі той
         // самий шлях — файл хоста, а не конфіг Pult; конфіг Pult там
-        // правиться копією, і її запис веде `pult_copy_saved`
+        // правиться копією, і її запис веде `pult_copy_write`
         // (archReview261011 §9.3).
         let pult = self.camp.camp_as_pult(&mc_vfs::VfsPath::Local(path.to_path_buf()));
         if pult.and_then(|pult| pult.parent()).as_ref() != Some(&self.conf.dir) {
@@ -238,38 +303,51 @@ impl McShell {
         self.conf_reload(name, cx);
     }
 
-    /// Пункт меню Options: файл у редакторі. Якщо файла ще нема — спершу
-    /// записати поточні значення.
-    pub(crate) fn open_conf(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.conf_save(cx);
-        let path = self.conf.dir.join(name);
-        // Конф-файли — на машині Pult (B-123): місцем табору вони є лише на
-        // таборі цієї машини; на іншому хості правиться їхня копія, як і
-        // правила (`edit_pult_file`).
-        match self.camp.pult_as_camp(&path) {
-            Some(place) => self.open_file(crate::open::OpenRequest::edit(place), window, cx),
-            None => {
-                let text = std::fs::read_to_string(path.fs_path()).unwrap_or_default();
-                self.edit_pult_file(crate::config_files::PultFile::Config(path), text, window, cx);
-            }
-        }
-    }
-
     /// Сповіщення на `NOTICE_TIME`: таймер — лише на його час.
     pub(crate) fn notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.push_notice(text, None, cx);
+    }
+
+    /// Повідомлення про Run `run`, що тримає його до кінця показу (R-53).
+    pub(crate) fn notice_run(&mut self, text: String, run: u64, cx: &mut Context<Self>) {
+        self.push_notice(text, Some(run), cx);
+    }
+
+    fn push_notice(&mut self, text: String, run: Option<u64>, cx: &mut Context<Self>) {
         self.notice_id += 1;
         let id = self.notice_id;
-        self.notices.push(Notice { text, id });
+        self.notices.push(Notice { text, id, run });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
             this.update(cx, |this, cx| {
-                this.notices.retain(|n| n.id != id);
+                this.drop_notice(id, cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
         cx.notify();
+    }
+
+    /// Повідомлення `id` зникло — будь-яким шляхом. Run, якого воно тримало,
+    /// відпускає `settle_runs`, якщо його не тримає ніхто інший (RH-1.2).
+    pub(crate) fn drop_notice(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.notices.retain(|n| n.id != id);
+        cx.notify();
+    }
+
+    /// F3, поки видно повідомлення про Run (SL-10.3): вивід Run у Viewer, а
+    /// повідомлення — геть. `false` — такого повідомлення нема.
+    pub(crate) fn view_noticed_run(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> bool {
+        let Some((id, run)) = self.notices.iter().rev().find_map(|n| n.run.map(|run| (n.id, run))) else {
+            return false;
+        };
+        // Вивід — без повернення в Runs: такий Run Runs не відкриває
+        // (SL-10.3, R-27).
+        self.view_run_output_back(run, false, window, cx);
+        self.drop_notice(id, cx);
+        cx.notify();
+        true
     }
 
     /// Зміна налаштувань з інтерфейсу (SO-3.2) — єдиний шлях: формати
@@ -292,7 +370,7 @@ impl McShell {
         crate::panel::formats_from(&mut self.panels, &self.conf.config);
     }
 
-    /// Боки → конфіг: зміна з інтерфейсу (Listing format, Ctrl+U).
+    /// Боки → конфіг: зміна з інтерфейсу (Listing format, Ctl-u).
     fn formats_to_config(&mut self) {
         crate::panel::formats_to(&self.panels, &mut self.conf.config);
     }
@@ -315,6 +393,13 @@ impl McShell {
         if old.appearance.theme != new.appearance.theme || old.appearance.shadows != new.appearance.shadows {
             self.apply_theme(&new.appearance.theme, new.appearance.shadows, cx);
         }
+        // Бюджет виводу Runs — Opsbox одразу, а не з наступною сесією
+        // (SH-4.8, R-87).
+        if old.shell.log_size != new.shell.log_size
+            && let Some(set) = self.quiet().and_then(|session| session.set_log_limit((new.shell.log_size as u64) << 20))
+        {
+            cx.spawn(async move |_, _| set.await).detach();
+        }
         if old.appearance.markdown_theme != new.appearance.markdown_theme {
             self.reload_markdown_theme(cx);
         }
@@ -331,7 +416,8 @@ impl McShell {
             }
         }
         if old.editor.syntax_highlighting != new.editor.syntax_highlighting {
-            mc_theme::apply_to_zed(&self.theme, &self.markdown_theme.colors, new.editor.syntax_highlighting, cx);
+            mc_theme::apply_to_zed(&self.theme, new.editor.syntax_highlighting, cx);
+            self.rehighlight_text_views(cx);
             mc_editor::syntax_theme_changed(cx);
         }
         // Перенос — і в редакторах, і в сирцях переглядачів, як вони беруть
@@ -342,27 +428,30 @@ impl McShell {
                 if let Some(state) = file.editor() {
                     state.set_wrap(new.editor.wrap, cx);
                 }
-                if let Some(crate::views::FileView::Source(state)) = file.view_mut() {
+                if let Some(state) = file.view_mut().and_then(crate::views::FileView::source_mut) {
                     state.view_wrap = new.editor.wrap;
                     state.set_wrap(new.editor.wrap, cx);
                 }
+                // Репліка першого етапу, що вже готова, — разом з ним (FS-3.7).
+                if let Some(state) = file.stage_replica() {
+                    state.set_wrap(new.editor.wrap, cx);
+                }
             }
+            self.wrapping_notice(cx);
         }
+        // Номери рядків — і репліці першого етапу, як перенос (FS-3.7, R-67);
+        // смуга міняє ширину переносу — блок «Wrapping lines» (FO-9.3, R-68).
         if old.editor.line_numbers != new.editor.line_numbers {
             for screen in self.all_screens() {
-                if let Screen::File(file) = screen
-                    && let Some(state) = file.editor()
-                {
+                let Screen::File(file) = screen else { continue };
+                if let Some(state) = file.editor() {
+                    state.set_line_numbers(new.editor.line_numbers, cx);
+                }
+                if let Some(state) = file.stage_replica() {
                     state.set_line_numbers(new.editor.line_numbers, cx);
                 }
             }
-        }
-        if old.keyboard.swap_ctrl_alt != new.keyboard.swap_ctrl_alt || old.keyboard.swap_fresh_prompt != new.keyboard.swap_fresh_prompt {
-            if let Some(wh) = self.window_handle {
-                wh.update(cx, |_, window, _| {
-                    Self::apply_keystroke_transformer(new.keyboard.swap_ctrl_alt, new.keyboard.swap_fresh_prompt, window);
-                }).ok();
-            }
+            self.wrapping_notice_next_frame(cx);
         }
     }
 
@@ -384,4 +473,11 @@ impl McShell {
         }
         Some(column.into_any_element())
     }
+}
+
+/// Подія стосується робочого keymap: сам `keymap` (зокрема новий symlink) чи
+/// файл, на який він показує (I-6.8a).
+fn keymap_event(path: &std::path::Path, keymap: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|n| n == "keymap")
+        || std::fs::canonicalize(keymap).is_ok_and(|target| std::fs::canonicalize(path).is_ok_and(|p| p == target))
 }

@@ -14,8 +14,8 @@ use crate::modals::Ticket;
 /// `UX` у `hotlist.c`: вміст діалогу починається з колонки 3.
 const UX: usize = 3;
 
-/// Віджети: список і кнопки режиму з `H_BUTTON` (номер у `buttons()`).
-const H_LIST: WidgetId = 0;
+/// Віджети — лише кнопки режиму, з `H_BUTTON` (номер у `buttons()`): список
+/// фокуса не бере, його клавіші діють завжди (I-11.11a).
 const H_BUTTON: WidgetId = 1;
 
 /// Позиція списку в групі дерева.
@@ -121,6 +121,20 @@ const VFSLIST_BUTTONS: [(usize, &str, bool); 4] = [
     (0, "&Refresh", false),
     (0, "&Cancel", false),
 ];
+
+/// Номер кнопки за підписом — той самий у кожному режимі (hotlist, VFS,
+/// переміщення): фокус, що переходить між режимами, лягає на ту саму кнопку,
+/// а не на чужу з тим самим місцем у таблиці (R-257).
+fn button_id(label: &str) -> WidgetId {
+    const ALL: [&str; 12] = ["Change &to", "&Add current", "&Up", "&Cancel", "New &group", "New &entry", "&Remove", "&Move", "&Free VFSs now", "&Refresh", "&Insert", "A&ppend"];
+    H_BUTTON + ALL.iter().position(|known| *known == label).unwrap_or(ALL.len())
+}
+
+/// «Change to» — типова кнопка кожного режиму: на ній виділення стоїть при
+/// показі й повертається після кожної дії (I-11.11a).
+fn change_to() -> WidgetId {
+    button_id("Change &to")
+}
 
 const MOVELIST_BUTTONS: [(usize, &str, bool); 5] = [
     (0, "Change &to", true),
@@ -284,7 +298,7 @@ impl HotlistDialog {
                 self.view_mut().up();
                 DialogKey::Taken
             }
-            "&Cancel" => self.cancel(),
+            "&Cancel" => self.cancel(cx),
             "&Add current" => input(HotlistInputKind::AddCurrent, cx),
             "New &group" => input(HotlistInputKind::NewGroup, cx),
             "New &entry" => input(HotlistInputKind::NewEntry, cx),
@@ -315,7 +329,7 @@ impl HotlistDialog {
             let Some(directory) = paths.get(self.view.current).cloned() else {
                 return DialogKey::Taken;
             };
-            cx.after(move |shell, _, cx| shell.hotlist_cd(directory, false, cx));
+            cx.after(move |shell, _, cx| shell.vfs_cd(&directory, cx));
             return DialogKey::Done;
         }
         let shell: &McShell = cx.shell;
@@ -327,7 +341,7 @@ impl HotlistDialog {
                 Some(Node::Group { .. }) => view.enter(i),
                 Some(Node::Entry { directory, .. }) if !moving => {
                     let directory = directory.clone();
-                    cx.after(move |shell, _, cx| shell.hotlist_cd(directory, true, cx));
+                    cx.after(move |shell, _, cx| shell.hotlist_cd(&directory, cx));
                     return DialogKey::Done;
                 }
                 Some(Node::Entry { .. }) => return self.finish_move(Place::After, cx),
@@ -337,9 +351,14 @@ impl HotlistDialog {
         DialogKey::Taken
     }
 
-    /// Cancel: зі списку переміщення — назад до hotlist, інакше закрити.
-    fn cancel(&mut self) -> DialogKey {
-        if self.moving.take().is_some() { DialogKey::Taken } else { DialogKey::Cancelled }
+    /// Cancel: зі списку переміщення — назад до hotlist, як Esc і
+    /// `finish_move`, інакше закрити.
+    fn cancel(&mut self, _: &mut DialogCx) -> DialogKey {
+        if self.moving.take().is_some() {
+            DialogKey::Taken
+        } else {
+            DialogKey::Cancelled
+        }
     }
 
     /// `remove_from_hotlist`: `..` не видаляється; з `confirm hotlist delete`
@@ -364,10 +383,16 @@ impl HotlistDialog {
             None
         };
         let ticket = cx.ticket;
+        // Що видаляти — вузол, про який питають, а не номер рядка: поки
+        // питання висить, інше вікно може змінити hotlist (R-373).
+        let Some(target) = mc_config::hotlist::mark_of(group(&shell.hotlist, &path), index) else {
+            return DialogKey::Taken;
+        };
+        let removal = Removal { op: Op::Remove { group: mc_config::hotlist::labels_of(&shell.hotlist, &path), target }, label, non_empty };
         match text {
             // Запитання лягає поверх діалогу hotlist.
-            Some(text) => cx.after(move |shell, _, cx| shell.hotlist_remove_ask(text, path, index, confirmed_entry, ticket, cx)),
-            None => cx.after(move |shell, _, cx| shell.hotlist_remove_now(&path, index, ticket, cx)),
+            Some(text) => cx.after(move |shell, _, cx| shell.hotlist_remove_ask(text, removal, confirmed_entry, ticket, cx)),
+            None => cx.after(move |shell, _, cx| shell.hotlist_remove_now(removal, ticket, cx)),
         }
         DialogKey::Taken
     }
@@ -436,14 +461,15 @@ impl Dialog for HotlistDialog {
         "hotlist"
     }
 
-    /// Список і кнопки режиму. Cancel головного списку — скасування; у
-    /// списку переміщення він лише повертає до hotlist (`init_movelist` —
-    /// окремий діалог MC), як і Esc.
+    /// Кнопки режиму; список фокуса не бере (I-11.11a), тож Tab і стрілки
+    /// вліво-вправо ходять лише по кнопках, а Enter натискає виділену. Cancel
+    /// головного списку — скасування; у списку переміщення він лише повертає
+    /// до hotlist (`init_movelist` — окремий діалог MC), як і Esc.
     fn widgets(&self) -> Vec<Widget> {
         let moving = self.moving.is_some();
-        let mut widgets = vec![Widget::list(H_LIST)];
-        widgets.extend(self.buttons().iter().enumerate().map(|(i, (_, label, default))| {
-            let button = Widget::button(H_BUTTON + i, *label);
+        let mut widgets = Vec::new();
+        widgets.extend(self.buttons().iter().map(|(_, label, default)| {
+            let button = Widget::button(button_id(label), *label);
             if *default {
                 button.default()
             } else if *label == "&Cancel" && !moving {
@@ -456,25 +482,25 @@ impl Dialog for HotlistDialog {
     }
 
     fn escape(&mut self) -> Escape {
-        if self.moving.take().is_some() { Escape::Back } else { Escape::Close }
+        // Зі списку переміщення — назад у hotlist, виділення — на «Change
+        // to», як після будь-якої дії (I-11.11a).
+        if self.moving.take().is_some() { Escape::Back(Some(change_to())) } else { Escape::Close }
     }
 
+    /// Кнопка — Enter на виділеній, гаряча літера чи клік; після дії
+    /// виділення вертається на «Change to» (I-11.11a).
     fn pressed(&mut self, id: WidgetId, cx: &mut DialogCx) -> DialogKey {
-        let Some((_, label, _)) = self.buttons().get(id - H_BUTTON) else {
+        let Some((_, label, _)) = self.buttons().iter().find(|(_, label, _)| button_id(label) == id) else {
             return DialogKey::Pass;
         };
-        self.button(label, cx)
+        let result = self.button(label, cx);
+        cx.set_focus(change_to());
+        result
     }
 
-    /// Enter на списку (`hotlist_handle_key`).
-    fn action(&mut self, action: &dyn gpui::Action, cx: &mut DialogCx) -> DialogKey {
-        if action.as_any().is::<DialogOk>() {
-            return self.enter(cx);
-        }
-        DialogKey::Pass
-    }
-
-    /// Клавіші списку (`hotlist_handle_key`); літери — гарячі, базі.
+    /// Клавіші списку (`hotlist_handle_key`) — за будь-якої виділеної кнопки:
+    /// вгору-вниз по рядках; вліво-вправо — базі, по кнопках (I-11.11a);
+    /// літери — гарячі, базі.
     fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut DialogCx) -> DialogKey {
         let shell: &McShell = cx.shell;
         let lines = self.lines(cx.rows);
@@ -496,27 +522,24 @@ impl Dialog for HotlistDialog {
             "pagedown" => view.current += lines.saturating_sub(1),
             "home" => view.current = 0,
             "end" => view.current = len.saturating_sub(1),
-            "right" => {
-                if let Some(Row::Child(i)) = view.row(&shell.hotlist)
-                    && matches!(group(&shell.hotlist, &view.path).get(i), Some(Node::Group { .. }))
-                {
-                    view.enter(i);
-                }
-            }
-            "left" => view.up(),
             "enter" if alt && !moving => {
-                // Alt+Enter: `cd каталог` у командний рядок.
+                // Alt-Enter: `cd каталог` у командний рядок.
                 if let Some(Row::Child(i)) = view.row(&shell.hotlist)
                     && let Some(Node::Entry { directory, .. }) = group(&shell.hotlist, &view.path).get(i)
                 {
                     // `hotlist.c:541`: `input_insert` без екранування — інакше
-                    // `cd` злилося б з каталогом в одне слово.
-                    let command = format!("cd {}", mc_ext::macros::name_quote(directory));
+                    // `cd` злилося б з каталогом в одне слово. Слово — з форми
+                    // запису: `~/` лишається, щоб bash розгорнув тильду (R-05).
+                    let word = mc_vfs::Tilde::parse(directory).map_or_else(|| mc_ext::macros::name_quote(directory), |tilde| tilde.shell_word());
+                    let command = format!("cd {word}");
                     cx.after(move |shell, _, _| shell.prompt.line_mut().insert(&command));
                     return DialogKey::Done;
                 }
             }
-            "delete" if !moving => return self.remove(cx),
+            "delete" if !moving => {
+                cx.set_focus(change_to());
+                return self.remove(cx);
+            }
             _ => return DialogKey::Pass,
         }
         let view = self.view_mut();
@@ -528,9 +551,12 @@ impl Dialog for HotlistDialog {
     /// Рядок мишею (`listbox_mouse_callback`): вибрати; подвійний клік —
     /// дія списку, як Enter.
     fn click_row(&mut self, index: usize, clicks: usize, cx: &mut DialogCx) -> DialogKey {
-        cx.set_focus(H_LIST);
         self.view_mut().current = index;
-        if clicks >= 2 { self.enter(cx) } else { DialogKey::Taken }
+        if clicks < 2 {
+            return DialogKey::Taken;
+        }
+        cx.set_focus(change_to());
+        self.enter(cx)
     }
 
     /// Колесо — рядок угору чи вниз, без переходу з кінця на початок.
@@ -567,8 +593,8 @@ impl Dialog for HotlistDialog {
         let lines = self.lines(rcx.rows);
         let list_cols = width.saturating_sub(2);
         let texts = self.texts(nodes);
-        let list_style = if rcx.focused(H_LIST) { theme.listbox_focus } else { theme.dialog_focus };
-        let list = mc_widget::listbox_rows(&texts, view.top, view.current, lines, list_cols, theme.dialog, list_style, m);
+        // Список завжди діє — його курсор завжди в кольорі фокуса списку.
+        let list = mc_widget::listbox_rows(&texts, view.top, view.current, lines, list_cols, theme.dialog, theme.listbox_focus, m);
         // `update_path_name`: назва поточної групи в рамці, обрізана до
         // ширини списку, і шлях вибраного рядка під нею.
         let label = match vfs {
@@ -613,7 +639,7 @@ impl Dialog for HotlistDialog {
         for row in 0..buttons.iter().map(|b| b.0 + 1).max().unwrap_or(1) {
             let mut line = div().relative().flex_none().h(m.line_height).w(m.width_of(width));
             for (i, button) in arranged.iter().enumerate().filter(|(_, b)| b.row == row) {
-                line = line.child(div().absolute().left(m.width_of(button.x)).child(rcx.button(H_BUTTON + i, &theme)));
+                line = line.child(div().absolute().left(m.width_of(button.x)).child(rcx.button(button_id(buttons[i].1), &theme)));
             }
             body = body.child(line);
         }
@@ -636,6 +662,9 @@ pub(crate) struct HotlistInputDialog {
     second: Option<Input>,
     /// Куди вставити; `None` — Cancel.
     place: Place,
+    /// Каталог, названий у питанні «Add to hotlist»: додається він, а не
+    /// той, де панель стоїть у мить відповіді.
+    current: String,
 }
 
 /// Віджети піддіалогу: поля з нуля, кнопки з `HI_BUTTON` — Append,
@@ -708,7 +737,7 @@ impl Dialog for HotlistInputDialog {
     fn finish(self: Box<Self>, end: DialogEnd, shell: &mut McShell, _: &mut Window, cx: &mut Context<McShell>) {
         if end == DialogEnd::Done {
             let second = self.second.map(|s| s.value().to_string());
-            shell.answer_hotlist_input(self.kind, self.first.value().to_string(), second, self.place, cx);
+            shell.answer_hotlist_input(self.kind, self.first.value().to_string(), second, self.place, self.current.clone(), cx);
         }
     }
 
@@ -716,7 +745,7 @@ impl Dialog for HotlistInputDialog {
 }
 
 impl McShell {
-    /// `vfs_list` (Ctrl+X A): архіви, чиї індекси тримає Opsbox, і сервери
+    /// `vfs_list` (Ctl-x a): архіви, чиї індекси тримає Opsbox, і сервери
     /// SFTP, до яких він підключений (B-045).
     pub(crate) fn vfs_list(&mut self, _: &VfsList, _w: &mut Window, cx: &mut Context<Self>) {
         self.vfs_list_refresh(false, cx);
@@ -748,7 +777,7 @@ impl McShell {
         }, cx);
     }
 
-    /// `hotlist_cmd`: Ctrl+\ відкриває діалог.
+    /// `hotlist_cmd`: Ctl-\ відкриває діалог.
     pub(crate) fn hotlist(&mut self, _: &HotList, _w: &mut Window, cx: &mut Context<Self>) {
         if self.no_valise("Hotlist", "the hotlist lives", cx) {
             return;
@@ -761,13 +790,19 @@ impl McShell {
     /// — поверх того, що в ній зараз лежить, щоб зміна з сесії іншого
     /// табору не загубилась. Файл, що розібрався з помилкою, не пишеться.
     fn hotlist_change(&mut self, op: Op, cx: &mut Context<Self>) {
-        if self.hotlist_readonly || !mc_config::hotlist::apply(&mut self.hotlist, &op) {
+        // Зламаний файл не пишеться — людина знає, чому дія не лягла (R-66).
+        if self.hotlist_readonly {
+            self.modals.error("The hotlist file has errors and is not changed: fix it in the valise first");
+            cx.notify();
+            return;
+        }
+        if !mc_config::hotlist::apply(&mut self.hotlist, &op) {
             return;
         }
         self.save_hotlist_op(op, cx);
     }
 
-    /// Ctrl+X H (`add2hotlist_cmd`) — запитує назву і дописує в кінець.
+    /// Ctl-x h (`add2hotlist_cmd`) — запитує назву і дописує в кінець.
     pub(crate) fn hotlist_add(&mut self, _: &HotListAdd, window: &mut Window, cx: &mut Context<Self>) {
         if self.no_valise("Hotlist", "the hotlist lives", cx) {
             return;
@@ -777,7 +812,12 @@ impl McShell {
     }
 
     fn open_hotlist_input(&mut self, kind: HotlistInputKind, window: &Window) {
-        let cwd = self.list(self.active).cwd.display();
+        // Домівка — `~`, як у заголовку панелі: валіза їздить між таборами,
+        // і запис `~/…` веде в домівку того хоста, де табір (DR-447).
+        // Каталог запису — оборотною формою з тильдою (PF-2.4), підписи —
+        // показом.
+        let tilde = self.host_facts().tilde(&self.list(self.active).cwd);
+        let (cwd, stored) = (tilde.display(), tilde.stored().into_string());
         let columns = self.metrics.columns_in(window.viewport_size().width);
         let (title, prompt, first, second) = match kind {
             HotlistInputKind::AddCurrent => {
@@ -785,7 +825,7 @@ impl McShell {
                 let room = columns.saturating_sub(2 * UX + mc_text::display_width(format) + 8);
                 ("Add to hotlist", format!("Label for \"{}\":", mc_text::truncate_middle(&cwd, room)), cwd.clone(), None)
             }
-            HotlistInputKind::NewEntry => ("New hotlist entry", "Directory label:".to_string(), cwd.clone(), Some(cwd)),
+            HotlistInputKind::NewEntry => ("New hotlist entry", "Directory label:".to_string(), cwd.clone(), Some(stored.clone())),
             HotlistInputKind::NewGroup => ("New hotlist group", "Name of new group:".to_string(), String::new(), None),
         };
         // Піддіалог лягає поверх діалогу hotlist; той повертається, щойно
@@ -807,13 +847,13 @@ impl McShell {
             ),
             second: second.map(|s| self.history_input(s, 58, "input-lbl")),
             place: Place::After,
+            current: stored,
         };
         self.show_dialog(dialog);
     }
 
     /// Відповідь піддіалогу введення: новий вузол на місце `place`.
-    fn answer_hotlist_input(&mut self, kind: HotlistInputKind, first: String, second: Option<String>, place: Place, cx: &mut Context<Self>) {
-        let cwd = self.list(self.active).cwd.display();
+    fn answer_hotlist_input(&mut self, kind: HotlistInputKind, first: String, second: Option<String>, place: Place, cwd: String, cx: &mut Context<Self>) {
         let node = match kind {
             HotlistInputKind::AddCurrent if !first.is_empty() => Node::Entry { label: first, directory: cwd },
             HotlistInputKind::NewEntry if !first.is_empty() && second.as_deref().is_some_and(|s| !s.is_empty()) => {
@@ -832,7 +872,7 @@ impl McShell {
     /// `add2hotlist`: після поточного, перед ним або в кінець групи; `..`
     /// лишається першим.
     fn hotlist_insert(&mut self, node: Node, place: Place, cx: &mut Context<Self>) {
-        // Поза діалогом (Ctrl+X H) — у кінець верхньої групи.
+        // Поза діалогом (Ctl-x h) — у кінець верхньої групи.
         let (view, current) = match self.modals.top_as::<HotlistDialog>() {
             Some(dialog) => (dialog.view.clone(), dialog.view.row(&self.hotlist)),
             None => (ListView::default(), None),
@@ -848,55 +888,46 @@ impl McShell {
         self.hotlist_change(Op::Insert { group, at, node }, cx);
     }
 
-    /// Перехід панеллю в каталог запису: шлях VFS у синтаксисі MC
-    /// (`sftp://…`) — як є; `home` — ще й `~` запису розкрити.
-    fn hotlist_cd(&mut self, directory: String, home: bool, cx: &mut Context<Self>) {
-        if crate::sftp::remote_link(&directory) {
-            self.sftp_cd(self.active, &directory, cx);
-            return;
-        }
-        let failure = format!("Cannot change directory to\n{directory}");
-        let stored = if home { self.camp.expand_home(&directory, &self.host_facts()) } else { directory };
-        match crate::paths::parse_stored_path(&stored) {
-            Some(target) => self.navigate(self.active, crate::panelload::Nav::Cd(target, failure), cx),
-            None => {
-                self.modals.error(failure);
-            }
-        }
-        cx.notify();
+    /// Перехід панеллю в каталог запису (PF-2.4): `~` — домівка хоста табору
+    /// (DR-447); домівки ще не знаємо — «Cannot change directory to», а не
+    /// каталог `~` (R-266).
+    fn hotlist_cd(&mut self, directory: &str, cx: &mut Context<Self>) {
+        let path = mc_vfs::Tilde::parse(directory).and_then(|tilde| self.host_facts().untilde(&tilde));
+        self.cd_place(path, directory, cx);
+    }
+
+    /// Перехід у каталог зі списку VFS (архів, сервер): адреса як є.
+    fn vfs_cd(&mut self, directory: &str, cx: &mut Context<Self>) {
+        self.cd_place(mc_vfs::VfsPath::parse(directory), directory, cx);
     }
 
     /// Запитання про видалення поверх діалогу hotlist `hotlist`.
-    fn hotlist_remove_ask(&mut self, text: String, path: Vec<usize>, index: usize, confirmed_entry: bool, hotlist: Ticket, cx: &mut Context<Self>) {
-        self.show_dialog(crate::query::QueryDialog::new("Delete", text, &["&Yes", "&No"], 0, true, move |this, answer, _, cx| {
-            this.answer_hotlist_remove(answer == Some(0), path, index, confirmed_entry, hotlist, cx);
+    fn hotlist_remove_ask(&mut self, text: String, removal: Removal, confirmed_entry: bool, hotlist: Ticket, cx: &mut Context<Self>) {
+        // Питання про запис з `safe_delete` — фокус на No, як F8
+        // (`hotlist.c:1148`, R-153); про непорожню групу — на Yes, як MC.
+        let focus = usize::from(confirmed_entry && self.conf.config().options.safe_delete);
+        self.show_dialog(crate::query::QueryDialog::new("Delete", text, &["&Yes", "&No"], focus, true, move |this, answer, _, cx| {
+            this.answer_hotlist_remove(answer == Some(0), removal, confirmed_entry, hotlist, cx);
         }));
         cx.notify();
     }
 
     /// Відповідь на запитання про видалення.
-    fn answer_hotlist_remove(&mut self, yes: bool, path: Vec<usize>, index: usize, confirmed_entry: bool, hotlist: Ticket, cx: &mut Context<Self>) {
+    fn answer_hotlist_remove(&mut self, yes: bool, removal: Removal, confirmed_entry: bool, hotlist: Ticket, cx: &mut Context<Self>) {
         if !yes {
             return;
         }
         // Після «видалити запис?» непорожня група питає ще раз.
-        let non_empty = matches!(
-            group(&self.hotlist, &path).get(index),
-            Some(Node::Group { children, .. }) if !children.is_empty()
-        );
-        if confirmed_entry && non_empty {
-            let label = mc_text::truncate_middle(group(&self.hotlist, &path)[index].label(), 30);
-            self.hotlist_remove_ask(format!("Group \"{label}\" is not empty.\nRemove it?"), path, index, false, hotlist, cx);
+        if confirmed_entry && removal.non_empty {
+            let text = format!("Group \"{}\" is not empty.\nRemove it?", removal.label);
+            self.hotlist_remove_ask(text, removal, false, hotlist, cx);
             return;
         }
-        self.hotlist_remove_now(&path, index, hotlist, cx);
+        self.hotlist_remove_now(removal, hotlist, cx);
     }
 
-    fn hotlist_remove_now(&mut self, path: &[usize], index: usize, hotlist: Ticket, cx: &mut Context<Self>) {
-        if let Some(target) = mc_config::hotlist::mark_of(group(&self.hotlist, path), index) {
-            let op = Op::Remove { group: mc_config::hotlist::labels_of(&self.hotlist, path), target };
-            self.hotlist_change(op, cx);
-        }
+    fn hotlist_remove_now(&mut self, removal: Removal, hotlist: Ticket, cx: &mut Context<Self>) {
+        self.hotlist_change(removal.op, cx);
         // `listbox_remove_current`: курсор лишається на місці, але в межах.
         let nodes = &self.hotlist;
         self.modals.with::<HotlistDialog, _>(hotlist, |dialog| {
@@ -918,6 +949,14 @@ pub(crate) enum HotlistInputKind {
     NewGroup,
 }
 
+/// Видалення з hotlist, вирішене в мить питання: операція над названим
+/// вузлом, його підпис і чи це непорожня група (R-373).
+struct Removal {
+    op: Op,
+    label: String,
+    non_empty: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,7 +969,7 @@ mod tests {
             moving: Some(MoveState { from: Vec::new(), index: 0, label: "x".into(), view: ListView::default() }),
             ..Default::default()
         };
-        assert_eq!(dialog.escape(), Escape::Back);
+        assert_eq!(dialog.escape(), Escape::Back(Some(change_to())));
         assert!(dialog.moving.is_none());
         assert_eq!(dialog.escape(), Escape::Close);
     }

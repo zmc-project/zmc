@@ -422,8 +422,11 @@ impl<T: Default> std::future::Future for Pending<T> {
 }
 
 impl<T> Drop for Pending<T> {
+    /// Кинутий виклик — скасування, але лише поки відповіді нема: відповідь,
+    /// що вже лежить у каналі, означає, що підпроцес скінчився, і сигнал за
+    /// його номером дістався б чужому (AO-2.5, R-451).
     fn drop(&mut self) {
-        if !self.settled {
+        if !self.settled && !matches!(self.receive.try_recv(), Ok(Some(_))) {
             self.cancel.cancel();
         }
     }
@@ -444,6 +447,27 @@ mod tests {
 
     fn all(parser: &mut Parser) -> Vec<Record> {
         std::iter::from_fn(|| parser.next()).collect()
+    }
+
+    /// AO-2.5: відповідь уже в каналі — кинутий виклик сигналу не шле.
+    #[test]
+    fn кинутий_після_відповіді_не_вбиває() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let (cancel, send, waiting) = pending::<Option<Vec<u8>>>(libc::SIGKILL);
+        cancel.started(child.id() as i32);
+        let _ = send.send(Some(b"done".to_vec()));
+        drop(waiting);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(matches!(child.try_wait(), Ok(None)), "підпроцес живий");
+        let _ = child.kill();
+        let _ = child.wait();
+        // А без відповіді — скасування з сигналом.
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let (cancel, _send, waiting) = pending::<Option<Vec<u8>>>(libc::SIGKILL);
+        cancel.started(child.id() as i32);
+        drop(waiting);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "скасування вбило підпроцес");
     }
 
     #[test]

@@ -27,6 +27,9 @@ pub(crate) struct PendingBlock {
     /// після кінця свого Run, як MC (`edit_user_menu`, `edit.c:1810`): до
     /// того блок — поле Run (TS-11).
     editor: crate::targets::Target,
+    /// Місце блоку (чи курсора) на мить запиту: результат лягає сюди, а не
+    /// в те, що виділено, коли Run скінчився (TS-11.1, R-06).
+    place: mc_editor::BlockPlace,
 }
 
 /// `export K='v'` для скрипту `/bin/sh`.
@@ -38,7 +41,7 @@ pub(crate) fn env_exports(vars: &[(String, String)]) -> String {
 
 /// Одинарні лапки: усередині них shell не розгортає нічого.
 pub(crate) fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
+    mc_paths::shell::quote(text)
 }
 
 /// Список для змінної: шляхи через LF; задовгий — не кладеться (CI-4.5).
@@ -109,7 +112,7 @@ impl McShell {
         (file, dir, tagged)
     }
 
-    /// Те саме місцями панелі, а не їхнім показом: `Get … local` (TS-3.5).
+    /// Те саме місцями панелі, а не їхнім показом: `Get … local` (TS-3.3).
     pub(crate) fn panel_places(&self, side: Side) -> (Option<mc_vfs::VfsPath>, mc_vfs::VfsPath, Vec<mc_vfs::VfsPath>) {
         let list = self.list(side);
         let file = list.selected().filter(|e| !e.is_parent).map(|e| e.path().clone());
@@ -125,7 +128,7 @@ impl McShell {
             Screen::File(file) => Some((crate::views::name_of_place(file.path()), None)),
             Screen::Diff(diff) => {
                 let left = diff.ord();
-                Some((crate::views::name_of(&diff.paths[left]), Some(crate::views::name_of(&diff.paths[1 - left]))))
+                Some((crate::views::name_of(diff.side(left).path()), Some(crate::views::name_of(diff.side(1 - left).path()))))
             }
             Screen::Panels => None,
         }
@@ -171,11 +174,15 @@ impl McShell {
                         set(&mut vars, env::OTHER_DIR, dir);
                     }
                 }
-                if let Some(editor) = self.active_editor() {
-                    // Колонка — у знаках з 1, як `Get edit-col` (B-125).
-                    let pos = editor.caret_pos(cx);
-                    vars.push((env::EDIT_LINE.into(), pos.line().to_string()));
-                    vars.push((env::EDIT_COL.into(), (pos.column.get() + 1).to_string()));
+                // Колонка — у знаках з 1, як `Get edit-col` (B-125); рядок —
+                // файла, а не вікна першого етапу (FS-1.4, R-137). Поки `base`
+                // невідомий, змінних нема.
+                if self.active_editor().is_some()
+                    && let Some(crate::open::Placed::At(place)) = self.caret_place(self.active_screen(), mc_textfile::place::ColumnUnit::Char, cx)
+                    && let mc_textfile::place::FileColumn::Char(column) = place.column
+                {
+                    vars.push((env::EDIT_LINE.into(), place.line_number().to_string()));
+                    vars.push((env::EDIT_COL.into(), (column + 1).to_string()));
                 }
             }
         }
@@ -186,7 +193,7 @@ impl McShell {
     /// каталогу й системного нема (P-13.3).
     fn menu_levels(&mut self, cx: &mut Context<Self>) -> Vec<Vec<mc_cmd::menu::MenuLine>> {
         let mut texts: Vec<(PathBuf, String)> = Vec::new();
-        if let Some(text) = self.valise.as_ref().and_then(|valise| valise.menu.clone()) {
+        if let Some(text) = self.binding.valise().and_then(|valise| valise.menu.clone()) {
             texts.push((PathBuf::from(mc_valise::files::MENU), text));
         }
         texts.push((PathBuf::new(), mc_cmd::usercmd::BUILTIN_MENU.to_string()));
@@ -234,16 +241,18 @@ impl McShell {
             mc_panel::Mask::new(mask, flags).is_ok_and(|m| m.matches(name))
         };
         let mut unknown = Vec::new();
-        let mut entries: Vec<(Option<char>, UserCommand)> = Vec::new();
         for item in mc_cmd::menu::merge(&levels) {
-            let Some(command) = commands.iter().find(|c| c.name == item.command) else {
+            if !commands.iter().any(|c| c.name == item.command) {
                 unknown.push(format!("user menu: no command \"{}\"", item.command));
-                continue;
-            };
-            if command.applies(screen, file_name.as_deref(), has_tagged, matches) {
-                entries.push((item.key, command.clone()));
             }
         }
+        // Літери роздаються вже над видимими пунктами: прихований (нема
+        // команди чи не підходить екрану) не забирає літери (R-288).
+        let visible = |name: &str| commands.iter().find(|c| c.name == name).is_some_and(|command| command.applies(screen, file_name.as_deref(), has_tagged, matches));
+        let entries: Vec<(Option<char>, UserCommand)> = mc_cmd::menu::merge_visible(&levels, visible)
+            .into_iter()
+            .filter_map(|item| commands.iter().find(|c| c.name == item.command).map(|command| (item.key, command.clone())))
+            .collect();
         self.warn_once(unknown, cx);
         if entries.is_empty() {
             self.modals.error("No suitable entries found in the user menu");
@@ -314,8 +323,9 @@ impl McShell {
     }
 
     /// Запуск користувацької команди (CI-6.5–CI-6.7) — на хості shell
-    /// (Opsbox, P-8.3). Результат — коли команда скінчилась: для фонової —
-    /// після виходу процесу, для термінальної — одразу після запуску.
+    /// (Opsbox, P-8.3). Результат — на старті в обох режимах: `Ok`, щойно
+    /// Run запущено, `Err` з текстом, якщо не запустився; код виходу до
+    /// клієнта не доходить (§26.1 «Команда меню в терміналі», R-163).
     pub(crate) fn run_user_command(
         &mut self,
         command: &UserCommand,
@@ -325,14 +335,17 @@ impl McShell {
     ) -> oneshot::Receiver<Result<(), String>> {
         let (done, result) = oneshot::channel();
         if !self.session_ready(cx) {
-            let _ = done.send(Err(crate::link::NOT_READY.to_string()));
+            let _ = done.send(Err(self.link.absent_text()));
             return result;
         }
         let vars = self.context_env(cx);
         // Блок редактора — файлом на хості; порожній, якщо блоку нема: тоді
         // написане командою вставляється в позицію курсора.
-        let block = match (self.active_editor(), self.file().is_some()) {
-            (Some(state), true) => Some((state.block_bytes(cx).unwrap_or_default(), self.screen_target())),
+        // Блок — лише команді з редактора, тим самим правилом, що й
+        // `ZMC_EDIT_LINE` (`context_screen`): з Shell над редактором блоку нема
+        // (R-142).
+        let block = match (self.active_editor(), self.context_screen() == CmdScreen::Editor) {
+            (Some(state), true) => Some((state.block_bytes(cx).unwrap_or_default(), self.screen_target(), state.block_place(cx))),
             _ => None,
         };
         // Робочий каталог — каталог активної панелі; на VFS — домівка (CI-6.7).
@@ -350,6 +363,7 @@ impl McShell {
         // Обидва режими — Run у терміналі (SH-14.3, SL-8.4); `background` —
         // тихо у фоні, без свого screen, вивід лише при помилці (CM-5.5).
         let quiet = command.mode == mc_cmd::usercmd::Mode::Background;
+        let name = command.name.clone();
         let dir = cwd.clone();
         let work = move |host: mc_session::Session| async move {
             // Команда лежить на машині Pult; Opsbox на іншому хості отримує її
@@ -371,10 +385,10 @@ impl McShell {
             };
             let mut vars = vars;
             let block = match block {
-                Some((bytes, editor)) => match host.temp_copy(std::ffi::OsStr::new("block"), &bytes, false).await {
+                Some((bytes, editor, place)) => match host.temp_copy(std::ffi::OsStr::new("block"), &bytes, false).await {
                     Ok(file) => {
                         vars.push((env::EDIT_BLOCK.into(), file.path().to_string_lossy().into_owned()));
-                        Some(PendingBlock { bytes, file, editor })
+                        Some(PendingBlock { bytes, file, editor, place })
                     }
                     Err(_) => None,
                 },
@@ -398,22 +412,26 @@ impl McShell {
             Ok::<_, String>((copies, block))
         };
         self.call_result_in(crate::targets::Target::Window, crate::call::Call::action(), work, move |this, prepared, _, cx| {
-            let (mut copies, block) = match prepared {
-                Ok(prepared) => prepared,
-                Err(message) => {
-                    this.notice(message.clone(), cx);
+            let mut done = Some(done);
+            let prepared = prepared.or(|message| {
+                this.notice(message.clone(), cx);
+                if let Some(done) = done.take() {
                     let _ = done.send(Err(message));
-                    return;
                 }
-            };
+                crate::call::Handled::Shown
+            });
+            let (Some((mut copies, block)), Some(done)) = (prepared, done) else { return };
             // Скрипт — останнім у копіях; решта — копії програми.
             let script = copies.pop();
             let path = script.as_ref().map(|script| script.path().to_string_lossy().into_owned()).unwrap_or_default();
             let line = format!("/bin/sh {}", mc_ext::escape(&path));
             // Каталог уже обчислено (на VFS — домівка, CI-6.7): не через
             // `run_here`, що на VFS відмовляє.
+            let (started, start) = futures::channel::oneshot::channel();
             let launch = crate::runs::Launch {
                 cmd: line,
+                name: Some(name),
+                started: Some(started),
                 dir: cwd,
                 origin: mc_session::run::Origin::UserMenu,
                 back,
@@ -427,8 +445,12 @@ impl McShell {
                 // Блок — власність запуску, потім Run (TS-11).
                 block,
             };
+            // Відповідь — коли Run стартував чи не зміг (CI-2.7, R-141).
             if this.launch(launch, cx) {
-                let _ = done.send(Ok(()));
+                cx.spawn(async move |_, _| {
+                    let _ = done.send(start.await.unwrap_or_else(|_| Err("Cannot run the command".to_string())));
+                })
+                .detach();
             } else {
                 let _ = done.send(Err("Cannot run the command".to_string()));
             }
@@ -460,17 +482,33 @@ impl McShell {
         // Файл блоку — на хості: прочитати; копію відпускає блок.
         let file = mc_vfs::VfsPath::Local(block.file.path().to_path_buf());
         let editor = block.editor.when_active();
-        self.call_result_in(editor, crate::call::Call::action(), move |host| async move { host.files().read_all(&file).await.ok() }, move |this, read, window, cx| {
-            let Some(bytes) = read.filter(|bytes| *bytes != block.bytes) else {
+        let shown = block.file.path().display().to_string();
+        self.call_result_in(editor, crate::call::Call::action(), move |host| async move { host.files().read_all(&file).await }, move |this, read, window, cx| {
+            // Не прочитався — сказати, а не мовчки лишити блок як був (Н6).
+            let read = read.or(|err| {
+                this.modals.message("User menu", format!("Cannot read the block file\n{shown}\n{err}"));
+                cx.notify();
+                crate::call::Handled::Shown
+            });
+            let Some(read) = read else { return };
+            // Порожній файл при непорожньому блоці — не зміна, як
+            // `edit_user_menu` MC (`edit.c:1827`, `st_size != 0`): так
+            // буває, коли скрипт обрізав файл раніше, ніж прочитав
+            // (`sort "$F" > "$F"`), чи фільтр упав, — блок лишається (R-25).
+            if read == block.bytes || (read.is_empty() && !block.bytes.is_empty()) {
                 return;
-            };
+            }
+            let bytes = read;
             if let Some(state) = this.active_editor_mut() {
-                if !state.mark_ranges(cx).is_empty() {
-                    state.block_delete(window, cx);
+                let ranges = state.place_ranges(&block.place, cx);
+                let had_block = ranges.iter().any(|range| !range.is_empty());
+                let inserted = state.replace_output(ranges, bytes, cx);
+                state.goto_offset(inserted.start, window, cx);
+                // Був блок — вставлене виділяється, як `edit_user_menu`
+                // (`edit.c:1850`): наступна команда бере його ж (R-289).
+                if had_block {
+                    state.set_stream_mark(Some(inserted), cx);
                 }
-                let at = state.cursor_offset(cx);
-                let at = state.replace_output(vec![at..at], bytes, cx);
-                state.goto_offset(at, window, cx);
             }
         }, window, cx);
     }

@@ -148,12 +148,20 @@ impl RenderCx<'_> {
     /// гаряча літера; `item` — пункт групи; у полі — ще й курсор на знак.
     fn clickable(&self, element: impl IntoElement, id: WidgetId, item: Option<usize>) -> AnyElement {
         let (this, ticket) = (self.shell.this.clone(), self.ticket);
-        mc_widget::on_cell_down(element, &self.shell.metrics, move |column, _, _, window, cx| {
-            this.update(cx, |shell, cx| {
-                shell.with_dialog(ticket, window, cx, move |dialog, dcx| base_click(dialog, dcx, id, item, column));
-            })
-            .ok();
-        })
+        // Протягування в полі — позначене; жест розпізнає вікно (I-4.17e).
+        let field = self.widget(id).is_some_and(|widget| widget.kind == WidgetKind::Field);
+        let select = field.then(|| crate::selection::SelectTarget::Field(ticket, id).tag());
+        mc_widget::on_cell_select(
+            element,
+            &self.shell.metrics,
+            move |column, _, _, window, cx| {
+                this.update(cx, |shell, cx| {
+                    shell.with_dialog(ticket, window, cx, move |dialog, dcx| base_click(dialog, dcx, id, item, column));
+                })
+                .ok();
+            },
+            select,
+        )
     }
 
     /// Кнопка `id` з опису: підпис, типова, фокус — з бази.
@@ -161,6 +169,16 @@ impl RenderCx<'_> {
         let (label, default) = self.widget(id).map_or(("", false), Widget::button_face);
         let face = mc_widget::button(label, default, self.focused(id), theme, &self.shell.metrics);
         self.clickable(face, id, None)
+    }
+
+    /// Вузька кнопка `[<]` (`NARROW_BUTTON`); недоступна — сіра й без кліку.
+    pub(crate) fn narrow_button(&self, id: WidgetId, theme: &Theme) -> AnyElement {
+        let Some(widget) = self.widget(id) else { return div().into_any_element() };
+        if !widget.enabled {
+            return self.text(format!("[{}]", mc_text::strip_hotkey(&widget.label)), theme.disabled, None);
+        }
+        let (style, hot) = if self.focused(id) { (theme.dialog_focus, theme.dialog_hotkey_focus) } else { (theme.dialog, theme.dialog_hotkey) };
+        self.clickable(mc_widget::hotkey_text("[", &widget.label, "]", style, hot, self.metrics()), id, None)
     }
 
     /// Ряд кнопок через одне знакомісце з колонки вмісту `x`
@@ -318,6 +336,12 @@ impl RenderCx<'_> {
 
 /// Модальний діалог.
 pub(crate) trait Dialog: Any {
+    /// Ім'я діалогу в журналі ходів (P-4.4a) — ім'я його типу.
+    fn journal_name(&self) -> &'static str {
+        let name = std::any::type_name::<Self>();
+        name.rsplit("::").next().unwrap_or(name)
+    }
+
     /// Контекст keymap (таблиця `KEY_CONTEXTS`).
     fn context(&self) -> &'static str {
         "dialog"
@@ -325,6 +349,13 @@ pub(crate) trait Dialog: Any {
 
     /// Клавіша, що не стала дією keymap.
     fn key(&mut self, _key: &gpui::Keystroke, _cx: &mut DialogCx) -> DialogKey {
+        DialogKey::Pass
+    }
+
+    /// Клавіша списку `list`, що у фокусі (`WListbox`, archReview261122 П4):
+    /// база кличе її лише тоді, тож діалогові не треба перевіряти фокус, а
+    /// клавіші руху на кнопках і в полях списку не дістаються.
+    fn list_key(&mut self, _list: WidgetId, _key: &gpui::Keystroke, _cx: &mut DialogCx) -> DialogKey {
         DialogKey::Pass
     }
 
@@ -410,7 +441,7 @@ pub(crate) trait Dialog: Any {
 /// екран-об'єкт (Diff): без них — нічого.
 pub(crate) fn dialog_only<A>(_: &mut McShell, _: &A, _: &mut Window, _: &mut Context<McShell>) {}
 
-/// Поле у фокусі (вставка, голос, `zmc-cmd`, Alt+H) — поле-віджет у фокусі.
+/// Поле у фокусі (вставка, голос, `zmc-cmd`, Alt-h) — поле-віджет у фокусі.
 pub(crate) fn current_field(dialog: &mut dyn Dialog, focus: Option<WidgetId>) -> Option<&mut Input> {
     let widgets = dialog.widgets();
     let id = focus.filter(|id| crate::dialog_base::find(&widgets, *id).is_some_and(|widget| widget.kind == WidgetKind::Field))?;
@@ -473,7 +504,12 @@ fn base_activate(dialog: &mut dyn Dialog, widgets: &[Widget], id: WidgetId, item
 /// `Cancelled`.
 fn base_escape(dialog: &mut dyn Dialog, widgets: &[Widget], cx: &mut DialogCx) -> DialogKey {
     match dialog.escape() {
-        Escape::Back => DialogKey::Taken,
+        Escape::Back(focus) => {
+            if let Some(id) = focus {
+                cx.base.focus = Some(id);
+            }
+            DialogKey::Taken
+        }
         Escape::Close => {
             if let Some(id) = crate::dialog_base::cancel_button(widgets) {
                 cx.base.focus = Some(id);
@@ -515,8 +551,18 @@ fn base_action(dialog: &mut dyn Dialog, widgets: &[Widget], action: &dyn gpui::A
             }
             _ => {}
         }
+        // Enter натискає типову кнопку, не переносячи на неї фокуса: дія, що
+        // не вдалась (повідомлення, діалог лишається), лишає людину в полі,
+        // де вона була (R-256).
         return match crate::dialog_base::default_button(widgets) {
-            Some(id) => base_press(dialog, widgets, id, cx),
+            Some(id) => {
+                let before = cx.base.focus;
+                let result = base_press(dialog, widgets, id, cx);
+                if result == DialogKey::Taken {
+                    cx.base.focus = before;
+                }
+                result
+            }
             None => DialogKey::Done,
         };
     }
@@ -551,6 +597,12 @@ fn base_key(dialog: &mut dyn Dialog, widgets: &[Widget], keystroke: &gpui::Keyst
     let kind = focused.as_ref().map(|widget| &widget.kind);
     // 1. Список чи власний віджет у фокусі — першим.
     let owns_keys = matches!(kind, Some(WidgetKind::List | WidgetKind::Own));
+    if let (Some(WidgetKind::List), Some(widget)) = (kind, focused.as_ref()) {
+        let result = dialog.list_key(widget.id, keystroke, cx);
+        if result != DialogKey::Pass {
+            return result;
+        }
+    }
     if owns_keys {
         let result = dialog.key(keystroke, cx);
         if result != DialogKey::Pass {
@@ -582,14 +634,19 @@ fn base_key(dialog: &mut dyn Dialog, widgets: &[Widget], keystroke: &gpui::Keyst
     if modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
         return DialogKey::Pass;
     }
+    // На краю групи стрілка йде далі — до сусіднього віджета, як у MC
+    // (`radio_callback` повертає `MSG_NOT_HANDLED`, R-259).
     if let Some(widget) = focused.as_ref()
         && let WidgetKind::Radio { items, .. } = &widget.kind
         && matches!(keystroke.key.as_str(), "up" | "down")
     {
         let pos = cx.base.radio_pos(widget);
-        let pos = if keystroke.key == "up" { pos.saturating_sub(1) } else { (pos + 1).min(items.len().saturating_sub(1)) };
-        cx.base.set_radio_pos(widget.id, pos);
-        return DialogKey::Taken;
+        let up = keystroke.key == "up";
+        let edge = if up { pos == 0 } else { pos + 1 >= items.len() };
+        if !edge {
+            cx.base.set_radio_pos(widget.id, if up { pos - 1 } else { pos + 1 });
+            return DialogKey::Taken;
+        }
     }
     match keystroke.key.as_str() {
         "up" | "left" => {
@@ -605,6 +662,18 @@ fn base_key(dialog: &mut dyn Dialog, widgets: &[Widget], keystroke: &gpui::Keyst
 }
 
 /// Клік по віджету (DB-5.1).
+/// Фокус — у поле `id`, як клік, але без руху курсора: протягування в полі
+/// позначає там, де видно (MK-1.4). `false` — не поле чи недоступне.
+pub(crate) fn focus_field(dialog: &mut dyn Dialog, cx: &mut DialogCx, id: WidgetId) -> bool {
+    let widgets = dialog.widgets();
+    let Some(widget) = crate::dialog_base::find(&widgets, id) else { return false };
+    if widget.kind != WidgetKind::Field || !widget.enabled {
+        return false;
+    }
+    cx.base.focus = Some(id);
+    true
+}
+
 fn base_click(dialog: &mut dyn Dialog, cx: &mut DialogCx, id: WidgetId, item: Option<usize>, column: usize) -> DialogKey {
     let widgets = dialog.widgets();
     let Some(widget) = crate::dialog_base::find(&widgets, id) else { return DialogKey::Pass };
@@ -612,7 +681,15 @@ fn base_click(dialog: &mut dyn Dialog, cx: &mut DialogCx, id: WidgetId, item: Op
         if widget.enabled {
             cx.base.focus = Some(id);
             if let Some(input) = dialog.field(id) {
-                input.click(column);
+                // Кнопка `[^]` — список історії, як Alt-h (`input_mouse_callback`,
+                // R-158); інакше — курсор.
+                if input.clicked_history_button(column) {
+                    cx.after(|shell, window, cx| {
+                        shell.field_history_list(window, cx);
+                    });
+                } else {
+                    input.click(column);
+                }
             }
         }
         return DialogKey::Taken;
@@ -649,6 +726,7 @@ impl McShell {
     /// `false` — діалогу вже нема.
     pub(crate) fn dismiss(&mut self, ticket: Ticket, cx: &mut Context<Self>) -> bool {
         let Some(dialog) = self.modals.remove(ticket) else { return false };
+        crate::moves::event(format!("dialog {} Dismissed", dialog.journal_name()));
         self.finish_later(dialog, DialogEnd::Dismissed, cx);
         true
     }
@@ -693,6 +771,7 @@ impl McShell {
             DialogKey::Done | DialogKey::Cancelled => {
                 self.modals.remove(ticket);
                 let end = if result == DialogKey::Done { DialogEnd::Done } else { DialogEnd::Cancelled };
+                crate::moves::event(format!("dialog {} {end:?}", dialog.journal_name()));
                 if end == DialogEnd::Done {
                     let mut values: Vec<(&'static str, String)> = dialog.fields().into_iter().filter_map(|input| input.history_entry()).collect();
                     // Діалог на базі без власного `fields` — усі поля-віджети.
@@ -796,7 +875,10 @@ impl McShell {
             &self.metrics,
             view.body,
         );
-        let rows_cell = if layer == crate::modal::Layer::Top { &self.modal_rows } else { &self.under_rows };
+        // Одне сховище висот на обидва шари: ключ від шару не залежить, тож
+        // діалог, що опинився під новим, бере висоту, виміряну, коли він був
+        // верхнім, і не зникає на кадр (R-291).
+        let rows_cell = &self.modal_rows;
         let key = {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -899,7 +981,7 @@ impl ShellActions for DirectAction<'_, '_> {
 }
 
 impl McShell {
-    /// Ctrl+R, що йде, приймається перед будь-якою дією, крім нового Ctrl+R
+    /// Ctl-r, що йде, приймається перед будь-якою дією, крім нового Ctl-r
     /// (SH-7.11): стрілки, Home, End, Tab під панелями — дії keymap, і без
     /// цього вони правили б прихований рядок.
     fn before_shell_action(&mut self, action: &dyn Any) {
@@ -915,9 +997,14 @@ impl McShell {
     /// нема в переліку.
     pub(crate) fn invoke_shell_action(&mut self, action: &dyn gpui::Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.before_shell_action(action.as_any());
+        // Прямий виклик протоколу — дія панелі, а не прокрутка переглядача на
+        // виду (CI-2.5, R-164): рух курсора гортає лише клавіша екрана.
+        let outer = std::mem::replace(&mut self.protocol_action, true);
         let mut direct = DirectAction { action, shell: self, window, cx, handled: false };
         Self::shell_actions(&mut direct);
-        direct.handled
+        let handled = direct.handled;
+        self.protocol_action = outer;
+        handled
     }
 }
 

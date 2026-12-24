@@ -57,10 +57,16 @@ pub struct MenuItem {
 /// лише запис найконкретнішого рівня; та сама літера — за найконкретнішим,
 /// пункт загальнішого без літери. Порядок — рівень за рівнем.
 pub fn merge(levels: &[Vec<MenuLine>]) -> Vec<MenuItem> {
+    merge_visible(levels, |_| true)
+}
+
+/// `merge` лише над пунктами, які `visible` лишає (команда є й підходить
+/// екрану): прихований пункт не забирає літери у видимого (R-288).
+pub fn merge_visible(levels: &[Vec<MenuLine>], visible: impl Fn(&str) -> bool) -> Vec<MenuItem> {
     let mut items: Vec<MenuItem> = Vec::new();
     for (level, lines) in levels.iter().enumerate() {
         for line in lines {
-            if items.iter().any(|i| i.command == line.command) {
+            if items.iter().any(|i| i.command == line.command) || !visible(&line.command) {
                 continue;
             }
             let key = line.key.filter(|k| !items.iter().any(|i| i.key == Some(*k)));

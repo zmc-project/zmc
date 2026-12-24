@@ -1,0 +1,87 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -933,6 +933,9 @@
+     fn is_hovered(&self) -> bool;
+     fn background_appearance(&self) -> WindowBackgroundAppearance;
+     fn set_title(&mut self, title: &str);
++    /// ZMC: the smallest window size in logical pixels, for a window that is
++    /// already open (the scale is known only then).
++    fn set_min_size(&self, _size: Size<Pixels>) {}
+     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+     fn minimize(&self);
+     fn zoom(&self);
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2905,6 +2905,11 @@
+         self.platform_window.set_traffic_light_position(position);
+     }
+ 
++    /// ZMC: the smallest window size in logical pixels; the platform scales it.
++    pub fn set_window_min_size(&self, size: Size<Pixels>) {
++        self.platform_window.set_min_size(size);
++    }
++
+     /// Sets the application identifier.
+     pub fn set_app_id(&mut self, app_id: &str) {
+         self.platform_window.set_app_id(app_id);
+diff --git a/crates/gpui_linux/src/linux/x11/window.rs b/crates/gpui_linux/src/linux/x11/window.rs
+--- a/crates/gpui_linux/src/linux/x11/window.rs
++++ b/crates/gpui_linux/src/linux/x11/window.rs
+@@ -777,9 +777,12 @@
+             // This prevents the window from being resized larger than what the GPU can render.
+             let max_texture_size = renderer.max_texture_size();
+             let mut size_hints = WmSizeHints::new();
++            // ZMC: WM_SIZE_HINTS are device pixels, like `bounds` above.
+             if let Some(size) = params.window_min_size {
+-                size_hints.min_size =
+-                    Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
++                size_hints.min_size = Some((
++                    (f32::from(size.width) * scale_factor).ceil() as i32,
++                    (f32::from(size.height) * scale_factor).ceil() as i32,
++                ));
+             }
+             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+             check_reply(
+@@ -1380,6 +1383,24 @@
+ }
+ 
+ impl PlatformWindow for X11Window {
++    fn set_min_size(&self, size: Size<Pixels>) {
++        let (scale_factor, max_texture_size) = {
++            let state = self.0.state.borrow();
++            (state.scale_factor, state.renderer.max_texture_size())
++        };
++        let mut size_hints = WmSizeHints::new();
++        size_hints.min_size = Some((
++            (f32::from(size.width) * scale_factor).ceil() as i32,
++            (f32::from(size.height) * scale_factor).ceil() as i32,
++        ));
++        size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
++        check_reply(
++            || "X11 change of WM_SIZE_HINTS failed.",
++            size_hints.set_normal_hints(&*self.0.xcb, self.0.x_window),
++        )
++        .log_err();
++    }
++
+     fn bounds(&self) -> Bounds<Pixels> {
+         self.0.state.borrow().bounds
+     }
+diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -1646,6 +1646,12 @@
+ }
+ 
+ impl PlatformWindow for WaylandWindow {
++    fn set_min_size(&self, size: Size<Pixels>) {
++        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
++            toplevel.set_min_size(f32::from(size.width).ceil() as i32, f32::from(size.height).ceil() as i32);
++        }
++    }
++
+     fn bounds(&self) -> Bounds<Pixels> {
+         self.borrow().bounds
+     }

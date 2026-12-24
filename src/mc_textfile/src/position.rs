@@ -16,6 +16,12 @@ impl Position {
         crate::column::TextPos::at_line(self.line.max(1), crate::column::CharCol::new(self.column.map_or(0, |c| c.saturating_sub(1)) as usize))
     }
 
+    /// Місце у файлі (SPEC first-stage-edit FS-1.3): рядок з 1 і колонка в
+    /// знаках з 1 — у рядок з нуля й знак з нуля.
+    pub fn place(&self) -> crate::place::FilePlace {
+        crate::place::FilePlace::at_line(u64::from(self.line.max(1)), self.column.map_or(0, |c| c.saturating_sub(1)) as usize)
+    }
+
     /// `ім'я:рядок[:колонка][:текст]` — як рядок виводу.
     pub fn suffixed(&self, name: &str) -> String {
         let mut out = format!("{name}:{}", self.line);

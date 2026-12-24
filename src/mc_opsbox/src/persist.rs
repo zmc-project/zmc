@@ -13,6 +13,8 @@ use mc_valise::Ini;
 const SESSION: &str = "session.conf";
 const POINT: &str = "point.conf";
 const FILES: &str = "files.conf";
+/// Останній номер Run сесії (R-91).
+const RUNS: &str = "runs.conf";
 
 /// Каталог сесій.
 fn base() -> PathBuf {
@@ -70,7 +72,7 @@ pub struct EntryFile {
     pub how: mc_proto::opsbox_capnp::EntryHow,
     pub doc: Option<uuid::Uuid>,
     /// Місце текстом VFS; порожньо — документ без імені.
-    pub place: String,
+    pub place: mc_vfs::Stored,
 }
 
 /// Список сесії на диску.
@@ -105,7 +107,7 @@ impl FilesFile {
         ini.set(Ini::FILE, "next", self.next.to_string());
         for entry in &self.entries {
             let doc = entry.doc.map(|id| id.to_string()).unwrap_or_default();
-            ini.set(Ini::FILE, &entry.number.to_string(), format!("{}:{doc}:{}", how_name(entry.how), entry.place));
+            ini.set(Ini::FILE, &entry.number.to_string(), format!("{}:{doc}:{}", how_name(entry.how), entry.place.as_str()));
         }
         ini.render()
     }
@@ -122,7 +124,7 @@ impl FilesFile {
             // Місце — останнім: у ньому буває `:`.
             let mut parts = value.splitn(3, ':');
             let (Some(how), Some(doc), Some(place)) = (parts.next().and_then(how_of), parts.next(), parts.next()) else { continue };
-            files.entries.push(EntryFile { number, how, doc: uuid::Uuid::parse_str(doc).ok(), place: place.to_string() });
+            files.entries.push(EntryFile { number, how, doc: uuid::Uuid::parse_str(doc).ok(), place: mc_vfs::Stored::read(place) });
         }
         files.entries.sort_by_key(|entry| entry.number);
         files.next = files.next.max(files.entries.last().map_or(0, |entry| entry.number));
@@ -166,6 +168,24 @@ pub fn write_files(id: u64, files: FilesFile) {
             write(&dir, FILES, files.render().as_bytes());
         }
     });
+}
+
+/// Останній номер Run сесії — на диск, у черзі; лише сесії, що пишуться.
+/// Runner сесії, піднятої з диска, продовжує з нього: записи Runs, що
+/// лишились у вікні після перезапуску Opsbox (EK-5.7), не стикаються з
+/// новими Run'ами за номером (R-91).
+pub fn write_runs(id: u64, last: u64) {
+    crate::docs::draft_job(move || {
+        let dir = dir(id);
+        if dir.join(SESSION).exists() {
+            write(&dir, RUNS, last.to_string().as_bytes());
+        }
+    });
+}
+
+/// Останній номер Run сесії з диска; нема — 0.
+pub fn read_runs(id: u64) -> u64 {
+    std::fs::read_to_string(dir(id).join(RUNS)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
 }
 
 /// Сесію закрито: каталог — геть, останнім завданням сесії в черзі (EK-5.3).
@@ -235,7 +255,7 @@ fn adopt_orphans_in(drafts: &Path, base: &Path, saved: &mut Vec<Saved>, next_id:
         let files = FilesFile {
             next: docs.len() as u64,
             // Місце знає чернетка: пункт стане в її буфер на старті.
-            entries: docs.into_iter().enumerate().map(|(index, doc)| EntryFile { number: index as u64 + 1, how: mc_proto::opsbox_capnp::EntryHow::Edit, doc: Some(doc), place: String::new() }).collect(),
+            entries: docs.into_iter().enumerate().map(|(index, doc)| EntryFile { number: index as u64 + 1, how: mc_proto::opsbox_capnp::EntryHow::Edit, doc: Some(doc), place: mc_vfs::Stored::default() }).collect(),
         };
         let session = SessionFile { valise: if key == "none" { String::new() } else { key }, machine: machine.to_string(), abandoned: now, ..Default::default() };
         let dir = base.join(id.to_string());
@@ -276,8 +296,8 @@ mod tests {
         let files = FilesFile {
             next: 5,
             entries: vec![
-                EntryFile { number: 2, how: mc_proto::opsbox_capnp::EntryHow::Edit, doc: Some(doc), place: "sftp://h/a:b".into() },
-                EntryFile { number: 5, how: mc_proto::opsbox_capnp::EntryHow::Raw, doc: None, place: "/tmp/x".into() },
+                EntryFile { number: 2, how: mc_proto::opsbox_capnp::EntryHow::Edit, doc: Some(doc), place: mc_vfs::Stored::read("sftp://h/a:b") },
+                EntryFile { number: 5, how: mc_proto::opsbox_capnp::EntryHow::Raw, doc: None, place: mc_vfs::Stored::read("/tmp/x") },
             ],
         };
         assert_eq!(FilesFile::parse(&files.render()), files);
@@ -294,7 +314,7 @@ mod tests {
         let dir = base.join("12");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(SESSION), SessionFile { machine: "deb".into(), ..Default::default() }.render()).unwrap();
-        std::fs::write(dir.join(FILES), FilesFile { next: 1, entries: vec![EntryFile { number: 1, how: mc_proto::opsbox_capnp::EntryHow::Edit, doc: Some(known), place: "/a".into() }] }.render()).unwrap();
+        std::fs::write(dir.join(FILES), FilesFile { next: 1, entries: vec![EntryFile { number: 1, how: mc_proto::opsbox_capnp::EntryHow::Edit, doc: Some(known), place: mc_vfs::Stored::read("/a") }] }.render()).unwrap();
         // Каталог без session.conf — пошкоджений, пропускається.
         std::fs::create_dir_all(base.join("13")).unwrap();
         std::fs::create_dir_all(drafts.join("valise-a")).unwrap();

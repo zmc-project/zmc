@@ -1,14 +1,15 @@
 //! Табір і хост `ops://` — два Opsbox у тимчасових каталогах (bigjob
-//! opsbox-protocol PT-10.1, R-126…R-128). Табір — справжній `zmc-opsbox attach`
+//! opsbox-protocol PT-10.1, R-126…R-128). Табір — справжній `zmc-opsbox`
 //! тесту; його з'єднання з «хостом» — тестовий канал `ZMC_TEST_OPS_LOCAL`:
-//! `zmc-opsbox attach` того самого бінарника з каталогами хоста, без SSH.
-//! Обрив з'єднання табору з хостом — `kill` цього `attach`.
+//! той самий бінарник з каталогами хоста, без `ssh`. Обрив з'єднання табору
+//! з хостом — файл `cut` у каталозі хоста.
 
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use futures::StreamExt as _;
 
@@ -51,39 +52,37 @@ impl Env {
         pids
     }
 
-    /// Обрив з'єднання табору з хостом: `attach` хоста — геть.
-    fn break_link(&self) -> usize {
-        let pids = Self::pids(&self.host().join("run"), b"attach");
-        for pid in &pids {
-            let _ = std::process::Command::new("kill").arg("-9").arg(pid).status();
+    /// Обрив з'єднання табору з хостом: файл бере й прибирає сам табір.
+    fn break_link(&self) {
+        let cut = self.host().join("cut");
+        std::fs::write(&cut, b"").unwrap();
+        let start = std::time::Instant::now();
+        while cut.exists() {
+            assert!(start.elapsed().as_secs() < 5, "нема що рвати");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        pids.len()
     }
 
-    /// Табір: `attach` з тестовим каналом до хоста (`local`) чи без нього.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>, local: bool) -> (mc_session::CampLink, mc_session::Host, u64, std::process::Child) {
+    /// Табір з тестовим каналом до хоста (`local`) чи без нього.
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>, local: bool) -> (mc_session::CampLink, mc_session::Host, u64, common::Wire) {
         let camp = self.camp();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
         command
-            .arg("attach")
+            .arg("ensure")
             .env("ZMC_TMPDIR", camp.join("run"))
             .env("XDG_STATE_HOME", camp.join("state"))
             .env("XDG_DATA_HOME", camp.join("data"))
-            .env("XDG_CACHE_HOME", camp.join("cache"))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped());
+            .env("XDG_CACHE_HOME", camp.join("cache"));
         if local {
             command.env("ZMC_TEST_OPS_LOCAL", self.host());
         } else {
             command.env_remove("ZMC_TEST_OPS_LOCAL");
         }
-        let mut child = command.spawn().unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+        let mut child = common::enter(&mut command, None);
+        let (connection, driver) = child.connection();
         ex.spawn(driver).detach();
         let link = mc_session::CampLink::hello(connection, "laptop").await.unwrap();
-        let taken = link.take(mc_session::Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = link.take(mc_session::Take::New, 1).await.unwrap();
         (link, taken.host, taken.id, child)
     }
 }
@@ -91,10 +90,8 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         for run in [self.camp().join("run"), self.host().join("run")] {
-            for arg in [&b"serve"[..], b"attach"] {
-                for pid in Self::pids(&run, arg) {
+            for pid in Self::pids(&run, b"serve") {
                     let _ = std::process::Command::new("kill").arg(pid).status();
-                }
             }
         }
         let _ = std::fs::remove_dir_all(&self.root);
@@ -164,7 +161,7 @@ fn обрив_з_хостом_операція_живе_і_підхоплюєт�
         ex.spawn(copy).detach();
         // Питання хоста про перезапис — через табір.
         let (first, _unanswered) = ask(&mut asked, 20_000).await.expect("питання про перезапис");
-        assert!(env.break_link() > 0, "attach хоста");
+        env.break_link();
         // Обрив не кінчає операції табору: «Errors: 1» нема, а питання тієї
         // самої операції хоста приходить знову, з нового з'єднання.
         let (again, ask_again) = ask(&mut asked, 20_000).await.expect("питання після обриву");
@@ -244,7 +241,7 @@ fn стеження_на_хості_переживає_обрив() {
         }
         assert!(placed, "стеження на хості");
         while next_within(&mut changes, 800).await.is_some() {}
-        assert!(env.break_link() > 0, "attach хоста");
+        env.break_link();
         // Зміни за час обриву невідомі: одне `Changed`, коли стеження стало знову.
         assert_eq!(next_within(&mut changes, 20_000).await, Some(mc_session::DirChange::Changed));
         assert_eq!(next_within(&mut changes, 1500).await, None, "одне Changed");
@@ -352,11 +349,13 @@ fn переглядач_файла_хоста() {
         let options = mc_textfile::search::SearchOptions::default();
         let found = view.search("рядок 49999", &options, 0, probe.size, "").await.unwrap().unwrap();
         assert_eq!(view.line_of(found.start).await.unwrap(), 49_998);
+        let mc_markdown::Answer::Parts(parts) = view.markdown(&mc_markdown::At::Line(39_999), 0, 0, 0, false).await.unwrap() else { panic!() };
+        assert_eq!((parts.line, parts.lines, parts.text.concat()), (39_999, 50_001, text.clone()));
         // Файл виріс на місці — новий розмір, без `changed`.
         std::fs::OpenOptions::new().append(true).open(files.join("t.txt")).unwrap().write_all(b"tail\n").unwrap();
         assert_eq!(view.probe().await.unwrap().size, text.len() as u64 + 5);
         // Обрив з хостом: файл хоста скінчився разом із з'єднанням.
-        assert!(env.break_link() > 0);
+        env.break_link();
         sleep(300).await;
         assert!(matches!(view.read(0, 10).await, Err(mc_vfs::VfsError::Lost(_))));
         let again = host.viewer().open(&path);

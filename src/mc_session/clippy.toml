@@ -23,6 +23,7 @@ disallowed-methods = [
     { path = "tokio::fs::OpenOptions::append", reason = "вміст файла — mc_vfs::TargetFile (OP-1.4)" },
     { path = "tokio::fs::write", reason = "вміст файла — mc_vfs::TargetFile (OP-1.4)" },
     { path = "tokio::fs::copy", reason = "копія вмісту — mc_vfs::copy_file (OP-1.4)" },
+    { path = "lsp::LanguageServer::notify", reason = "повідомлення lscode — notify_ordered: у порядку з запитами (LC-2.5a, call-order CO-3.4)" },
     { path = "capnp::capability::Request::send", reason = "запит до Opsbox — mc_session::asked::Ask (ask, long, pipe): облік очікувань (O-1.4)" },
     { path = "capnp::capability::StreamingRequest::send", reason = "запит до Opsbox — mc_session::asked::AskStream: облік очікувань (O-1.4)" },
 ]

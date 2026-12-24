@@ -34,6 +34,7 @@ const WAIT_TICK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Runner сесії.
 pub struct Runner {
+    session: u64,
     files: Files,
     parent: Rc<Parent>,
     runs: RefCell<Vec<Rc<RunCore>>>,
@@ -82,10 +83,13 @@ impl Runner {
         let files = Files::new(session, valise)?;
         let parent = Parent::new(files.clone());
         let runner = Rc::new(Self {
+            session,
             files,
             parent,
             runs: RefCell::default(),
-            next: Cell::new(0),
+            // Номери — наскрізні за життя сесії, і через перезапуск Opsbox
+            // теж (R-91).
+            next: Cell::new(crate::persist::read_runs(session)),
             sink: Slot::default(),
             history_seen: Cell::new(None),
             env: RefCell::default(),
@@ -106,7 +110,7 @@ impl Runner {
     }
 
     /// Run, якому належить процес `pid` і який ще працює (`Get … local`,
-    /// TS-3.5).
+    /// TS-3.3).
     pub fn run_of(&self, pid: i32) -> Option<Weak<RunCore>> {
         self.runs.borrow().iter().find(|run| run.owns_process(pid)).map(Rc::downgrade)
     }
@@ -114,10 +118,17 @@ impl Runner {
     /// Новий приймач Runner: знімок — історія одразу, а не за тактом
     /// опитування (SPEC §40.1).
     pub fn set_sink(&self, owner: ConnId, sink: runner_sink::Client, log_limit: u64) {
-        if log_limit > 0 {
-            self.log_limit.set(log_limit);
-        }
+        self.set_log_limit(log_limit);
         self.sink.attach(Some(owner), sink, self);
+    }
+
+    /// Бюджет виводу Runs (SH-4.8): новий діє одразу — понад нього
+    /// найстаріші скінчені забуваються (R-87). Нуль — не задано.
+    pub fn set_log_limit(&self, log_limit: u64) {
+        if log_limit > 0 && log_limit != self.log_limit.get() {
+            self.log_limit.set(log_limit);
+            self.trim();
+        }
     }
 
     /// З'єднання `owner` скінчилось (SC-5.3): його приймачі — Runner, Runs і
@@ -146,17 +157,19 @@ impl Runner {
         self.runs.borrow().iter().filter(|run| run.running()).count()
     }
 
+    /// Runs, які вікно ще має: відпущений, що працює далі, — лише в обліку
+    /// (`working`, RH-1.5).
     pub fn runs(&self) -> Vec<Rc<RunCore>> {
-        self.runs.borrow().clone()
+        self.runs.borrow().iter().filter(|run| !run.released.get()).cloned().collect()
     }
 
     pub fn find(&self, id: u64) -> Option<Rc<RunCore>> {
-        self.runs.borrow().iter().find(|run| run.id == id).cloned()
+        self.runs.borrow().iter().find(|run| run.id == id && !run.released.get()).cloned()
     }
 
     /// Run, запущений запитом із ключем `key` (PT-4.2).
     fn find_key(&self, key: RequestKey) -> Option<Rc<RunCore>> {
-        key.is_some().then(|| self.runs.borrow().iter().find(|run| run.key == key).cloned()).flatten()
+        key.is_some().then(|| self.runs.borrow().iter().find(|run| run.key == key && !run.released.get()).cloned()).flatten()
     }
 
     /// Дочекатися, поки запусків, що чекають Parent, не стане.
@@ -204,10 +217,20 @@ impl Runner {
         }
         let id = self.next.get() + 1;
         self.next.set(id);
+        crate::persist::write_runs(self.session, id);
         let env = self.run_env(id, &request);
         let cannot = |err: std::io::Error| mc_vfs::VfsError::Io(format!("Cannot run the command: {err}"));
         let log = Log::create(self.files.log(id), self.log_limit.get()).map_err(cannot)?;
+        log::info!("run {id} started in {}: {}", request.dir.display(), request.cmd);
         let run = RunCore::spawn(id, request, env, &self.files.run_script, log).map_err(cannot)?;
+        // Кінець Run — Runner'у: відпущений забувається, бюджет — одразу
+        // (RH-1.5, SH-4.8).
+        let runner = self.me.borrow().clone();
+        *run.on_end.borrow_mut() = Some(Box::new(move |id| {
+            if let Some(runner) = runner.upgrade() {
+                runner.run_ended(id);
+            }
+        }));
         self.runs.borrow_mut().push(run.clone());
         Ok(run)
     }
@@ -226,6 +249,13 @@ impl Runner {
             ("ZMC_NESTED_RC".into(), path(&self.files.nested_rc)),
             ("ZMC_RUN".into(), id.to_string()),
         ]);
+        // Каталог `zmc-cmd` версії — попереду й після знімка Parent, який
+        // `PATH` перекриває (RE-1.2, R-102), тим самим тілом правила `PATH`
+        // (`SH_PREPEND`), що Shell і lscode, — і без каталогу (HR-1.1, R-56).
+        env.push(("ZMC_PATH_RULE".into(), mc_paths::searchpath::SH_PREPEND.into()));
+        if let Some(dir) = crate::cmd_dir() {
+            env.push(("ZMC_CMD_DIR".into(), path(&dir)));
+        }
         env.extend(terminal_env());
         let keep = env.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" ");
         env.push(("ZMC_KEEP".into(), keep));
@@ -234,7 +264,8 @@ impl Runner {
 
     /// Бюджет Runs (SH-4.8, SPEC §40.2): понад межу байтів логів
     /// чи кількості скінчених Runs найстаріший скінчений забувається цілком.
-    /// Голову логу одного Run, що працює, обрізає сам лог (`Log::push`).
+    /// Run, що працює, логу не пише: файл — на кінці, а запис, більший за
+    /// бюджет, лишає хвіст на половину (`Log::push`, R-162).
     fn trim(&self) {
         let limit = self.log_limit.get();
         let mut runs = self.runs.borrow_mut();
@@ -266,17 +297,53 @@ impl Runner {
         }
     }
 
-    /// Runs закрито (SL-10.2): групам Run'ів, що працюють, — `SIGHUP`,
-    /// скінчені — забуто разом із файлами виводу. Журнал порожній.
-    pub fn close_runs(&self) {
-        let runs = std::mem::take(&mut *self.runs.borrow_mut());
-        for run in runs {
+    /// Runs закрито (SL-10.2): Run'ам не з `keep`, що працюють, —
+    /// `SIGHUP`; усі не з `keep` вікно відпустило (`release`). Run не з
+    /// Prompt (chat, тихе user menu, клон) і скінчений, якого вікно ще
+    /// тримає, приходять у `keep` (SL-10.3, R-313, RH-1.4).
+    pub fn close_runs(&self, keep: &[u64]) {
+        let gone: Vec<Rc<RunCore>> = self.runs.borrow().iter().filter(|run| !keep.contains(&run.id)).cloned().collect();
+        for run in &gone {
             if run.running() {
                 run.signal(libc::SIGHUP);
-            } else {
-                run.forget();
             }
         }
+        self.release(&gone.iter().map(|run| run.id).collect::<Vec<_>>());
+    }
+
+    /// Скінчені Run'и `ids` вікно відпустило (SL-10.3): забути разом із
+    /// файлами виводу — інакше вони поверталися б після обриву (R-178).
+    pub fn forget_runs(&self, ids: &[u64]) {
+        self.release(ids);
+    }
+
+    /// Вікно відпустило Run'и `ids` — одне місце забування (RH-1.5):
+    /// скінчений забувається одразу, разом із файлом виводу; той, що працює,
+    /// — на своєму кінці (`run_ended`), а доти лишається в обліку сесії
+    /// (`working`: простій, «Still running»), але вікну його вже не видно.
+    fn release(&self, ids: &[u64]) {
+        self.runs.borrow_mut().retain(|run| {
+            if !ids.contains(&run.id) {
+                return true;
+            }
+            run.released.set(true);
+            if run.running() {
+                return true;
+            }
+            run.forget();
+            false
+        });
+    }
+
+    /// Run `id` скінчився (RH-1.5): відпущений вікном — забути; далі —
+    /// бюджет (SH-4.8, R-396): Run, що скінчився, пише свій лог, і понад межу
+    /// найстаріші забуваються одразу, а не на старті наступного.
+    fn run_ended(&self, id: u64) {
+        let released = self.runs.borrow().iter().any(|run| run.id == id && run.released.get());
+        if released {
+            self.release(&[id]);
+        }
+        self.trim();
     }
 
     /// Пошук у виводі Runs (SH-9.7) від рядка `from_line` Run `from_run` — у
@@ -388,6 +455,9 @@ pub enum Seen {
     Waiting { question: String, has_question: bool, secret: bool },
 }
 
+/// Що робити на кінці Run: Runner забуває відпущений і стежить за бюджетом.
+type OnEnd = Box<dyn FnOnce(u64)>;
+
 /// Один Run.
 pub struct RunCore {
     pub id: u64,
@@ -397,8 +467,9 @@ pub struct RunCore {
     pub dir: PathBuf,
     pub origin: Origin,
     pub prompt: String,
-    /// Мітка chat від Pult: зберігається й віддається в `RunInfo`.
-    pub chat: String,
+    /// Мітка chat від Pult: зберігається й віддається в `RunInfo`; міняє
+    /// її перейменування проєкту (`relabel`, PJ-1.4).
+    pub chat: RefCell<String>,
     pub keep_output: bool,
     pub started_at: i64,
     pub ended_at: Cell<i64>,
@@ -419,11 +490,23 @@ pub struct RunCore {
     pub screen: Rc<Screens>,
     /// Копії Run (TS-3.1): повертаються на кінці процесу (EN-4.4).
     copies: RefCell<Vec<crate::copies::OwnedCopy>>,
-    /// Копії повернуто.
-    pub copies_done: Cell<bool>,
     /// Невдалі повернення копій: повторюються новому приймачеві, доки Run
     /// не забуто.
     copy_failures: RefCell<Vec<crate::copies::Failure>>,
+    /// Chat працював на минулому такті (знак `◐`/`◑` заголовка, CS-3.9) і
+    /// хід скінчився без вікна (S-2.4).
+    working: Cell<bool>,
+    changed: Cell<bool>,
+    /// Процеси сесії Run, що лишились після кінця: рахуються раз.
+    leftovers: RefCell<Option<Vec<u32>>>,
+    /// Рядок документа terminal з рядком команди (B-167): у файл виводу він
+    /// не йде — у записі Runs заголовок свій (SH-9.2).
+    command_line: Option<LineNo>,
+    /// Вікно Run відпустило, поки він працював (RH-1.5): забувається на
+    /// кінці.
+    released: Cell<bool>,
+    /// Кінець — Runner'у (`Runner::run_ended`).
+    on_end: RefCell<Option<OnEnd>>,
 }
 
 impl RunCore {
@@ -431,6 +514,8 @@ impl RunCore {
         let cols = request.cols.max(2);
         let rows = request.rows.max(1);
         let screen = Screens::new();
+        // Знімок кінця — полотну після запису файла виводу, у його номерах.
+        screen.owner_delivers();
         let watcher = Rc::new(Watcher::default());
         let args = crate::parent::run_args(script);
         let command = mc_term::Command { program: "bash".into(), args, dir: request.dir.clone(), env, cols, rows };
@@ -438,6 +523,16 @@ impl RunCore {
         let options = mc_term::Options { listener: screen.clone(), filter: Some(filter), palette: request.palette.clone() };
         let (terminal, events, drive) = mc_term::Terminal::spawn(command, options)?;
         screen.set_source(Source::Terminal(Rc::downgrade(&terminal)));
+        // Рядок команди — першим рядком terminal, як запрошення з командою,
+        // яке друкує bash (B-167, ST-3.4): Run screen до першого виводу не
+        // порожній, а strip бере рядок з полотна. Chat — не команда людини:
+        // без рядка.
+        let command_line = (request.origin != Origin::Chat).then(|| {
+            let line = terminal.first_line();
+            let text = mc_textfile::column::command_line(&request.prompt, &request.cmd.replace('\n', " ↵ "), usize::from(cols));
+            terminal.preface(format!("\x1b[1m{text}\x1b[m\r\n").as_bytes());
+            line
+        });
         let pid = terminal.pid();
         let run = Rc::new(Self {
             id,
@@ -446,7 +541,7 @@ impl RunCore {
             dir: request.dir,
             origin: request.origin,
             prompt: request.prompt,
-            chat: request.chat,
+            chat: RefCell::new(request.chat),
             keep_output: request.keep_output,
             started_at: unix_now(),
             ended_at: Cell::new(0),
@@ -463,8 +558,13 @@ impl RunCore {
             me: RefCell::default(),
             screen,
             copies: RefCell::default(),
-            copies_done: Cell::new(false),
             copy_failures: RefCell::default(),
+            working: Cell::new(false),
+            changed: Cell::new(false),
+            leftovers: RefCell::default(),
+            command_line,
+            released: Cell::new(false),
+            on_end: RefCell::default(),
         });
         *run.me.borrow_mut() = Rc::downgrade(&run);
         // Знімок для першого приймача — «Started».
@@ -501,7 +601,7 @@ impl RunCore {
         pid > 0 && self.running() && unsafe { libc::getsid(pid) } == self.pid as i32
     }
 
-    /// Копія `Get … local` — цьому Run (TS-3.5). Run уже скінчився — копію
+    /// Копія `Get … local` — цьому Run (TS-3.3). Run уже скінчився — копію
     /// не бере й повертає.
     pub fn adopt(&self, copy: crate::copies::OwnedCopy) -> Option<crate::copies::OwnedCopy> {
         if self.ended() {
@@ -512,6 +612,18 @@ impl RunCore {
     }
 
     /// Процес вийшов.
+    /// Такт сесії (S-2.4): хід chat скінчився, поки сесія без вікна, —
+    /// позначка «змінене без вікна». Хід — знак стану в заголовку (CS-3.9).
+    pub fn watch_turn(&self, abandoned: bool) {
+        if self.chat.borrow().is_empty() {
+            return;
+        }
+        let working = self.screen.current_title().is_some_and(|title| title.starts_with(['◐', '◑']));
+        if self.working.replace(working) && !working && abandoned {
+            self.changed.set(true);
+        }
+    }
+
     pub fn ended(&self) -> bool {
         self.life.get() == Life::Ended
     }
@@ -553,8 +665,9 @@ impl RunCore {
         }
     }
 
-    /// Логічні рядки виводу (SH-4.7): Run, що працює, — з емулятора.
-    pub async fn lines(&self, from: usize, count: usize) -> (Vec<Vec<u8>>, usize) {
+    /// Логічні рядки виводу (SH-4.7): Run, що працює, — з емулятора, за
+    /// наскрізними номерами; скінчений — з файла виводу, від 0 (DR-431).
+    pub async fn lines(&self, from: u64, count: usize) -> DocLines {
         // Поки Run працює, документ — рядки його емулятора: їх показує полотно, і
         // на них стоїть виділення (SH-10.7).
         if let Some(found) = self.with_doc(|doc| doc_lines(doc, from, count)) {
@@ -562,7 +675,13 @@ impl RunCore {
         }
         // Закінчений — з файла виводу, у пулі потоків (WGF #59).
         let reader = self.log.borrow().reader();
-        smol::unblock(move || (reader.lines(from, count), reader.len())).await
+        smol::unblock(move || {
+            let end = reader.len() as u64;
+            let upto = from.saturating_add(count as u64).min(end);
+            let lines = if from < upto { reader.lines(from as usize, (upto - from) as usize) } else { Vec::new() };
+            DocLines { lines, first: 0, end }
+        })
+        .await
     }
 
     pub fn total_lines(&self) -> usize {
@@ -591,6 +710,7 @@ impl RunCore {
         self.exit.set(code);
         self.ended_at.set(unix_now());
         self.write_terminal_log();
+        self.screen.deliver();
         self.life.set(Life::Ended);
         self.log.borrow_mut().close();
         self.report_finished();
@@ -598,6 +718,10 @@ impl RunCore {
         // вихід власнику (TM-4.3).
         self.release_heavy();
         self.return_copies();
+        let on_end = self.on_end.borrow_mut().take();
+        if let Some(on_end) = on_end {
+            on_end(self.id);
+        }
     }
 
     /// Процес скінчився: копії Run повертаються на місце й відпускаються;
@@ -605,14 +729,15 @@ impl RunCore {
     fn return_copies(&self) {
         let taken = std::mem::take(&mut *self.copies.borrow_mut());
         if taken.is_empty() {
-            self.copies_done.set(true);
             return;
         }
         let me = self.me.borrow().clone();
+        // Повернення стартує тут, а не з першим опитуванням задачі: закриття
+        // сесії кидає виконавець, але не повернення (QD-3.1, R-23).
+        let returned = crate::copies::give_back(taken);
         spawn_local(async move {
-            let failures = crate::copies::give_back(taken).await;
+            let failures = returned.await;
             let Some(run) = me.upgrade() else { return };
-            run.copies_done.set(true);
             if failures.is_empty() {
                 return;
             }
@@ -634,41 +759,66 @@ impl RunCore {
         self.term.borrow_mut().take();
     }
 
-    /// Запис Run (SH-9.3): кінцевий текст емулятора, «кадр», рамки.
+    /// Запис Run (SH-9.3): кінцевий текст емулятора, «кадр», рамки. Знімок
+    /// полотна переходить у номери файла виводу — документа скінченого Run
+    /// (DR-431): рядок, що в файлі є, — свій номер; пропущений (злитий
+    /// порожній, рамка) — номер наступного записаного.
     fn write_terminal_log(&self) {
-        let Some((lines, rows)) = self.with_doc(|doc| {
-            let (first, end) = (doc.first_line(), doc.end_line());
-            let lines: Vec<_> = doc.lines(first, (end.0 - first.0) as usize).unwrap_or_default().iter().map(|cells| mc_term::lines::render(cells)).collect();
-            (lines, doc.view().rows)
+        // Основний екран — і тоді, коли програма вийшла на альтернативному
+        // (TUI впав, `kill -9`): інакше запис губив би весь вивід до неї (R-08).
+        // Заповненість — самого основного екрана: після `clear` прокрутка над
+        // ним і довгі логічні рядки її не роздувають (DL-1.1, R-57).
+        let Some((lines, rows, screen_filled, first)) = self.with_doc(|doc| {
+            let lines: Vec<_> = doc.final_lines().iter().map(|cells| mc_term::lines::render(cells)).collect();
+            (lines, doc.view().rows, doc.filled_rows(), doc.first_line().0)
         }) else {
             return;
         };
         let watcher = &self.watcher;
-        let screen_filled = lines.iter().rev().take(rows).filter(|line| !line.text.trim().is_empty()).count();
         if watcher.jumped.get() && screen_filled * 2 >= rows {
             self.dropped.set(true);
-            return;
         }
-        if !self.keep_output {
+        // Файл порожній (`dropped`, без запису): номери знімка — від першого
+        // рядка емулятора, документа поза полотном нема.
+        if self.dropped.get() || !self.keep_output {
+            self.screen.renumber(|line| line.saturating_sub(first));
             return;
         }
         let mut log = self.log.borrow_mut();
-        for line in lines {
-            if watcher.positioned.get() && crate::runlog::is_frame_line(&line) {
+        let mut numbers = Vec::with_capacity(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            numbers.push(log.pushed());
+            if self.command_line == Some(LineNo(first + index as u64)) {
+                continue;
+            }
+            if watcher.positioned.get() && crate::runlog::is_frame_line(line) {
                 continue;
             }
             log.push(&line.sgr);
         }
+        let (cut, end) = (log.cut(), log.len() as u64);
+        self.screen.renumber(|line| {
+            let index = line.saturating_sub(first) as usize;
+            match numbers.get(index) {
+                Some(number) => number.saturating_sub(cut),
+                // Порожні рядки екрана під останнім — за кінцем файла.
+                None => end + (index - numbers.len()) as u64,
+            }
+        });
     }
 
     fn report_finished(&self) {
+        log::info!("run {} finished: exit {:?}", self.id, self.exit.get());
         self.send_finished(&self.sink);
     }
 
     /// Подія кінця приймачеві `slot`: код, час, рядки виводу й процеси, що
     /// лишились.
     fn send_finished(&self, slot: &Slot<run_sink::Client>) {
-        let leftovers = session_processes(self.pid);
+        // Процеси, що лишились, — один раз на кінці (RM-2.2): знімок
+        // скінченого Run для кожного нового приймача бере збережене, а не
+        // обходить `/proc` щоразу (R-235).
+        let leftovers = self.leftovers.borrow_mut().get_or_insert_with(|| session_processes(self.pid)).clone();
         let (exit, ended, lines) = (self.exit.get(), self.ended_at.get(), self.log.borrow().len() as u32);
         // Номер стану останнього кадру Run (NF-2.4): знімок скінченого Run
         // несе його ж, тож і пізнє полотно застосує кінець за кадром.
@@ -694,12 +844,23 @@ impl RunCore {
     }
 }
 
-/// Логічні рядки емулятора для `Run.lines` і їх кількість. Протокол рахує від
-/// найстарішого наявного рядка, а не від першого байта (TM-7.1).
-pub(crate) fn doc_lines(doc: &dyn Readable, from: usize, count: usize) -> (Vec<Vec<u8>>, usize) {
-    let (first, end) = (doc.first_line(), doc.end_line());
-    let lines = doc.lines(LineNo(first.0 + from as u64), count).unwrap_or_default();
-    (lines.iter().map(|cells| mc_term::lines::render(cells).sgr).collect(), (end.0 - first.0) as usize)
+/// Відповідь запиту рядків документа (`Run.lines`, `Shell.lines`): рядки
+/// з номерами `max(from, first)..min(from + count, end)` і межі номерів, що
+/// є. Рядків, що випали, у відповіді нема — чужих на їхньому місці теж
+/// (TM-3.6, DR-431).
+pub(crate) struct DocLines {
+    pub lines: Vec<Vec<u8>>,
+    pub first: u64,
+    pub end: u64,
+}
+
+/// Логічні рядки емулятора за наскрізними номерами (TM-3.6).
+pub(crate) fn doc_lines(doc: &dyn Readable, from: u64, count: usize) -> DocLines {
+    let (first, end) = (doc.first_line().0, doc.end_line().0);
+    let at = from.max(first);
+    let upto = from.saturating_add(count as u64).min(end);
+    let lines = if at < upto { doc.lines(LineNo(at), (upto - at) as usize).unwrap_or_default() } else { Vec::new() };
+    DocLines { lines: lines.iter().map(|cells| mc_term::lines::render(cells).sgr).collect(), first, end }
 }
 
 /// Подія «програма взяла екран» (SH-8.1).
@@ -959,7 +1120,9 @@ impl runner::Server for RunnerImpl {
             info.set_keep_output(run.keep_output);
             info.set_dropped(run.dropped.get());
             info.set_log(&crate::vfs_calls::path_bytes(&run.log.borrow().path));
-            info.set_chat(run.chat.as_str());
+            info.set_chat(run.chat.borrow().as_str());
+            // Позначку віддано — знято (S-2.4).
+            info.set_changed(run.changed.take());
             mc_proto::convert::write_key(info.init_key(), run.key);
         }
         Ok(())
@@ -1020,15 +1183,39 @@ impl runner::Server for RunnerImpl {
 
     async fn parse(self: capnp::capability::Rc<Self>, params: runner::ParseParams, mut results: runner::ParseResults) -> Result<(), capnp::Error> {
         let line = params.get()?.get_line()?.to_string()?;
-        // Parent не відповів — рядок вважається повним: краще віддати bash,
-        // ніж тримати в Prompt. Не стартував — причина (PT-4.1).
-        let complete = self.runner.parent().parse(&line).await.map(|complete| complete.unwrap_or(true)).map_err(mc_vfs::VfsError::from);
-        crate::vfs_calls::put(results.get().init_result(), complete, |mut out, complete| out.set_complete(complete));
+        // Parent не відповів — рядок як є і вважається повним: краще віддати
+        // bash, ніж тримати в Prompt. Не стартував — причина (PT-4.1).
+        use crate::parent::Parsed;
+        let parsed = self.runner.parent().parse(&line).await.map(|parsed| parsed.unwrap_or(Parsed::Complete(line))).map_err(mc_vfs::VfsError::from);
+        crate::vfs_calls::put(results.get().init_result(), parsed, |mut out, parsed| match parsed {
+            Parsed::Complete(line) => {
+                out.set_complete(true);
+                out.set_line(line.as_str());
+            }
+            Parsed::Incomplete(line) => out.set_line(line.as_str()),
+            Parsed::Print(line) => {
+                out.set_print(true);
+                out.set_line(line.as_str());
+            }
+            Parsed::Failed(failure) => out.set_failure(failure.as_str()),
+        });
         Ok(())
     }
 
-    async fn close_runs(self: capnp::capability::Rc<Self>, _: runner::CloseRunsParams, _: runner::CloseRunsResults) -> Result<(), capnp::Error> {
-        self.runner.close_runs();
+    async fn close_runs(self: capnp::capability::Rc<Self>, params: runner::CloseRunsParams, _: runner::CloseRunsResults) -> Result<(), capnp::Error> {
+        let keep: Vec<u64> = params.get()?.get_keep()?.iter().collect();
+        self.runner.close_runs(&keep);
+        Ok(())
+    }
+
+    async fn forget(self: capnp::capability::Rc<Self>, params: runner::ForgetParams, _: runner::ForgetResults) -> Result<(), capnp::Error> {
+        let ids: Vec<u64> = params.get()?.get_ids()?.iter().collect();
+        self.runner.forget_runs(&ids);
+        Ok(())
+    }
+
+    async fn set_log_limit(self: capnp::capability::Rc<Self>, params: runner::SetLogLimitParams, _: runner::SetLogLimitResults) -> Result<(), capnp::Error> {
+        self.runner.set_log_limit(params.get()?.get_log_limit());
         Ok(())
     }
 }
@@ -1142,6 +1329,11 @@ impl run::Server for RunImpl {
         Ok(())
     }
 
+    async fn relabel(self: capnp::capability::Rc<Self>, params: run::RelabelParams, _: run::RelabelResults) -> Result<(), capnp::Error> {
+        *self.run.chat.borrow_mut() = mc_proto::convert::text(params.get()?.get_chat()?)?;
+        Ok(())
+    }
+
     async fn release(self: capnp::capability::Rc<Self>, _: run::ReleaseParams, _: run::ReleaseResults) -> Result<(), capnp::Error> {
         // Відпускає лише своє полотно: пізній `release` старого з'єднання
         // нового не чіпає (SC-5.4).
@@ -1151,10 +1343,12 @@ impl run::Server for RunImpl {
 
     async fn lines(self: capnp::capability::Rc<Self>, params: run::LinesParams, mut results: run::LinesResults) -> Result<(), capnp::Error> {
         let params = params.get()?;
-        let (lines, total) = self.run.lines(params.get_from() as usize, params.get_count() as usize).await;
-        results.get().set_total(total as u32);
-        let mut list = results.get().init_lines(lines.len() as u32);
-        for (index, line) in lines.iter().enumerate() {
+        let found = self.run.lines(params.get_from(), params.get_count() as usize).await;
+        let mut out = results.get();
+        out.set_first(found.first);
+        out.set_end(found.end);
+        let mut list = out.init_lines(found.lines.len() as u32);
+        for (index, line) in found.lines.iter().enumerate() {
             list.set(index as u32, line);
         }
         Ok(())

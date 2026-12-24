@@ -81,12 +81,17 @@ fn dir_file(dir: &std::path::Path, name: &str) -> PathBuf {
     dir.join(name)
 }
 
-/// Живий процес Parent і його канали: stdout — записи (PT-2.24), один читач.
+/// Живий процес Parent: `Child` і stdin завжди лежать у комірці власника
+/// (AO-2.3) — убити й прибрати процес може лише він, за `Child`, а не за
+/// номером.
 struct Process {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
-    stdout: Reader<smol::Async<std::process::ChildStdout>>,
 }
+
+/// stdout Parent — записи (PT-2.24), один читач: читання бере його з
+/// комірки на час очікування.
+type Stdout = Reader<smol::Async<std::process::ChildStdout>>;
 
 /// Найдовший вміст запису Parent: Parent пише сам, по одному, тож межа лише
 /// від сміття.
@@ -102,6 +107,8 @@ pub enum StartFailure {
     NoReady,
     /// bash вийшов до мітки готовності.
     ExitedEarly(std::process::ExitStatus),
+    /// bash машини старший за 4.4 (DR-432): причина текстом.
+    OldBash(String),
 }
 
 impl std::fmt::Display for StartFailure {
@@ -110,6 +117,7 @@ impl std::fmt::Display for StartFailure {
         write!(f, "The parent shell did not start: ")?;
         match self {
             StartFailure::NoBash(err) => write!(f, "cannot run bash: {err}"),
+            StartFailure::OldBash(reason) => write!(f, "{reason}"),
             StartFailure::NoReady => write!(
                 f,
                 "bash was not ready in {} s (~/.bashrc waits for input or replaces the shell)",
@@ -167,15 +175,17 @@ impl Answer {
 /// відповідь (PT-4.4).
 pub struct Parent {
     files: Files,
-    process: Rc<RefCell<Option<Process>>>,
+    process: RefCell<Option<Process>>,
+    /// stdout процесу; поки читання чекає, його вийнято.
+    stdout: RefCell<Option<Stdout>>,
+    /// Номер життя процесу: читання повертає stdout лише тому процесові, у
+    /// якого його взяло (`kill` номер міняє).
+    life: Cell<u64>,
     queue: Rc<smol::lock::Mutex<()>>,
     /// Номер останнього запиту (PT-2.27).
     nonce: Cell<u64>,
     /// Знімок стану готовий (Parent дійшов до циклу запитів).
     ready: Cell<bool>,
-    /// Процес Parent: поки читання висить, `process` вийнято з комірки, а
-    /// вбити процес однаково треба.
-    pid: Cell<Option<u32>>,
     /// Невдалий старт (PT-4.5): до `reset` Parent наново не піднімається, і
     /// кожен запит одразу відмовляє цією причиною.
     failed: RefCell<Option<StartFailure>>,
@@ -210,11 +220,12 @@ impl Parent {
     pub fn new(files: Files) -> Rc<Self> {
         Rc::new(Self {
             files,
-            process: Rc::default(),
+            process: RefCell::default(),
+            stdout: RefCell::default(),
+            life: Cell::new(0),
             queue: Rc::default(),
             nonce: Cell::new(0),
             ready: Cell::new(false),
-            pid: Cell::new(None),
             failed: RefCell::new(None),
             epoch: Cell::new(0),
         })
@@ -224,45 +235,53 @@ impl Parent {
     /// (SH-3.5). Невдалий старт запам'ятовується (PT-4.5): 15 с чекає лише
     /// перший запит, решта відмовляє одразу, доки `reset` не змінить того, з
     /// чого Parent стартує.
+    ///
+    /// Старт, який перебив `reset` (розпакування валізи), — не невдача
+    /// запиту, що його чекав: Parent стартує наново з новим (R-298).
     async fn ensure(&self) -> Result<(), StartFailure> {
-        if let Some(failure) = self.failed.borrow().clone() {
-            return Err(failure);
-        }
-        if let Some(process) = self.process.borrow_mut().as_mut()
-            && matches!(process.child.try_wait(), Ok(None))
-        {
-            return Ok(());
-        }
-        // Мертвий процес `try_wait` уже прибрав: його номер більше не наш.
-        self.process.borrow_mut().take();
-        self.pid.set(None);
-        self.ready.set(false);
-        let epoch = self.epoch.get();
-        let process = match self.spawn() {
-            Ok(process) => process,
-            Err(err) => return Err(self.fail(epoch, StartFailure::NoBash(mc_vfs::unix_error_string(&err)))),
-        };
-        self.pid.set(Some(process.child.id()));
-        *self.process.borrow_mut() = Some(process);
-        // Усе, що надрукував `.bashrc`, — до мітки готовності.
-        let started = {
-            use futures::FutureExt as _;
-            let marker = self.skip_ready().fuse();
-            let timeout = smol::Timer::after(READY_TIMEOUT).fuse();
-            futures::pin_mut!(marker, timeout);
-            futures::select! {
-                started = marker => started,
-                _ = timeout => Err(StartFailure::NoReady),
+        loop {
+            if let Some(failure) = self.failed.borrow().clone() {
+                return Err(failure);
             }
-        };
-        match started {
-            Ok(()) => {
-                self.ready.set(true);
-                Ok(())
+            // Ensure іде в черзі, тож живого читання зараз нема: stdout, якого
+            // нема в комірці, загубило покинуте читання — такий процес
+            // відповідати вже не може.
+            let alive = self.process.borrow_mut().as_mut().is_some_and(|process| matches!(process.child.try_wait(), Ok(None)));
+            if alive && self.stdout.borrow().is_some() {
+                return Ok(());
             }
-            Err(failure) => {
-                self.kill();
-                Err(self.fail(epoch, failure))
+            self.kill();
+            let epoch = self.epoch.get();
+            if let Some(reason) = crate::shell::bash_too_old() {
+                return Err(self.fail(epoch, StartFailure::OldBash(reason)));
+            }
+            let (process, stdout) = match self.spawn() {
+                Ok(spawned) => spawned,
+                Err(err) => return Err(self.fail(epoch, StartFailure::NoBash(mc_vfs::unix_error_string(&err)))),
+            };
+            *self.process.borrow_mut() = Some(process);
+            *self.stdout.borrow_mut() = Some(stdout);
+            // Усе, що надрукував `.bashrc`, — до мітки готовності.
+            let started = {
+                use futures::FutureExt as _;
+                let marker = self.skip_ready().fuse();
+                let timeout = smol::Timer::after(READY_TIMEOUT).fuse();
+                futures::pin_mut!(marker, timeout);
+                futures::select! {
+                    started = marker => started,
+                    _ = timeout => Err(StartFailure::NoReady),
+                }
+            };
+            match started {
+                Ok(()) => {
+                    self.ready.set(true);
+                    return Ok(());
+                }
+                Err(_) if self.epoch.get() != epoch => continue,
+                Err(failure) => {
+                    self.kill();
+                    return Err(self.fail(epoch, failure));
+                }
             }
         }
     }
@@ -276,7 +295,7 @@ impl Parent {
         failure
     }
 
-    fn spawn(&self) -> std::io::Result<Process> {
+    fn spawn(&self) -> std::io::Result<(Process, Stdout)> {
         let files = &self.files;
         let driver = [files.dir.join("zmc-complete.bash"), files.dir.join("zmc-parent.bash")];
         let driver: Vec<&std::path::Path> = driver.iter().map(PathBuf::as_path).collect();
@@ -298,20 +317,33 @@ impl Parent {
             return Err(std::io::Error::other("no pipes"));
         };
         let stdout = Reader::new(smol::Async::new(stdout)?, crate::records::Parser::new(None, RECORD_MAX));
-        Ok(Process { child, stdin, stdout })
+        Ok((Process { child, stdin }, stdout))
+    }
+
+    /// Читання повертає stdout у комірку — лише якщо процес той самий, що
+    /// був, коли його брали.
+    fn give_back(&self, life: u64, stdout: Stdout) {
+        if self.life.get() == life {
+            *self.stdout.borrow_mut() = Some(stdout);
+        }
     }
 
     /// Пропускає вивід Parent до мітки готовності включно. stdout
     /// скінчився без мітки — bash вийшов (чи закрив stdout і чекає):
     /// причина — його код виходу, щойно він є.
     async fn skip_ready(&self) -> Result<(), StartFailure> {
-        let Some(mut process) = self.process.borrow_mut().take() else { return Err(StartFailure::NoReady) };
-        let ready = process.stdout.skip_past(b"ZMC-READY\0").await;
-        *self.process.borrow_mut() = Some(process);
-        if ready {
+        let life = self.life.get();
+        let Some(mut stdout) = self.stdout.borrow_mut().take() else { return Err(StartFailure::NoReady) };
+        let ready = stdout.skip_past(b"ZMC-READY\0").await;
+        self.give_back(life, stdout);
+        if ready && self.life.get() == life {
             return Ok(());
         }
         loop {
+            // Процес убили (`reset`) — чекати нема на що.
+            if self.life.get() != life {
+                return Err(StartFailure::NoReady);
+            }
             if let Some(process) = self.process.borrow_mut().as_mut()
                 && let Ok(Some(status)) = process.child.try_wait()
             {
@@ -323,9 +355,10 @@ impl Parent {
 
     /// Наступний запис відповіді (PT-2.26).
     async fn read_record(&self) -> Option<crate::records::Record> {
-        let mut process = self.process.borrow_mut().take()?;
-        let record = process.stdout.next().await;
-        *self.process.borrow_mut() = Some(process);
+        let life = self.life.get();
+        let mut stdout = self.stdout.borrow_mut().take()?;
+        let record = stdout.next().await;
+        self.give_back(life, stdout);
         record
     }
 
@@ -352,6 +385,8 @@ impl Parent {
         let kind = kind.to_vec();
         spawn_local(async move {
             let _turn = this.queue.lock().await;
+            // Скасований до свого ходу — Parent навіть не стартує заради нього;
+            // скасування за час старту ловить `turn` перед записом.
             if cancel.cancelled() {
                 return;
             }
@@ -367,6 +402,11 @@ impl Parent {
     async fn turn(&self, kind: &[u8], args: &[Vec<u8>], cancel: &crate::records::Cancel) -> Answer {
         if let Err(failure) = self.ensure().await {
             return Answer::NotStarted(failure);
+        }
+        // Хід настає записом: запит, скасований за час старту Parent, у
+        // Parent не пишеться (PT-4.4, AO-2.4, R-299).
+        if cancel.cancelled() {
+            return Answer::None;
         }
         let nonce = self.nonce.get() + 1;
         self.nonce.set(nonce);
@@ -416,22 +456,18 @@ impl Parent {
     }
 
     /// Зупинити (закриття сесії, збій запиту): наступний запит підніме новий.
+    /// Процес завжди в комірці (AO-2.3): `Child` убивається й прибирається
+    /// тут, один раз; читання, що чекає, дістає кінець stdout, і свого stdout
+    /// новому процесові не поверне (номер життя змінився).
     pub fn kill(&self) {
-        let pid = self.pid.take();
         if let Some(mut process) = self.process.borrow_mut().take() {
             let _ = process.child.kill();
             std::thread::spawn(move || {
                 let _ = process.child.wait();
             });
-        } else if let Some(pid) = pid {
-            // Процес у руках читання, що висить чи вже покинуте: сигнал — за
-            // номером, і зомбі — прибрати.
-            // SAFETY: сигнал і очікування власного дочірнього процесу.
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            std::thread::spawn(move || unsafe {
-                libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
-            });
         }
+        self.stdout.borrow_mut().take();
+        self.life.set(self.life.get() + 1);
         self.ready.set(false);
     }
 
@@ -459,11 +495,12 @@ impl Parent {
         let _ = self.call(b"h", vec![line.as_bytes().to_vec()]).await;
     }
 
-    /// Чи рядок повний (`p`, SL-5.6): `+` — так, `-` — ні; `None` — Parent не
+    /// Розбір рядка з Prompt (`p`, SL-5.6, SPEC prompt-commitment PC-4.1):
+    /// розширення історії й повнота — від самого bash. `None` — Parent не
     /// відповів.
-    pub async fn parse(self: &Rc<Self>, line: &str) -> Result<Option<bool>, StartFailure> {
+    pub async fn parse(self: &Rc<Self>, line: &str) -> Result<Option<Parsed>, StartFailure> {
         let answer = self.call(b"p", vec![line.as_bytes().to_vec()]).await.started()?;
-        Ok(answer.map(|answer| answer.first() == Some(&b'+')))
+        Ok(answer.map(|answer| Parsed::from_reply(&answer)))
     }
 
     /// Тіло функції з рядком, аліаси розкриті (`n`).
@@ -483,6 +520,33 @@ impl Parent {
             return Vec::new();
         };
         parse_resolved(&String::from_utf8_lossy(&answer))
+    }
+}
+
+/// Розбір рядка Parent (`p`): розширений рядок і що з ним робити.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// Повний рядок — виконати.
+    Complete(String),
+    /// Неповний — Prompt чекає продовження.
+    Incomplete(String),
+    /// `:p` — лише показати розширений рядок.
+    Print(String),
+    /// Розширення не вдалось — текст bash.
+    Failed(String),
+}
+
+impl Parsed {
+    /// Відповідь `p`: знак і рядок. Невідомий знак — рядок повний, як і
+    /// Parent, що не відповів: краще віддати bash, ніж тримати в Prompt.
+    fn from_reply(answer: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(answer.get(1..).unwrap_or_default()).into_owned();
+        match answer.first() {
+            Some(b'-') => Parsed::Incomplete(text),
+            Some(b'p') => Parsed::Print(text),
+            Some(b'!') => Parsed::Failed(text),
+            _ => Parsed::Complete(text),
+        }
     }
 }
 
@@ -538,6 +602,33 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
 
     use super::*;
+
+    /// AO-2.3, R-298: `reset` посеред старту Parent — запит, що чекав
+    /// старту, не дістає хибної невдачі, а Parent стартує наново; запит,
+    /// скасований за час старту, у Parent не пишеться і відповіді не має.
+    #[test]
+    fn reset_посеред_старту() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let session = 9_000_000 + std::process::id() as u64 * 100 + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let files = Files::new(session, None).unwrap();
+        let dir = files.dir.clone();
+        let (answer, dropped) = crate::server::run_thread(async move {
+            let parent = Parent::new(files);
+            let pending = parent.call(b"v", vec![b"BASH_VERSION".to_vec()]);
+            let cancelled = parent.call(b"v", vec![b"BASH_VERSION".to_vec()]);
+            // Задача запиту стартує bash і чекає мітки готовності.
+            smol::Timer::after(std::time::Duration::from_millis(5)).await;
+            assert!(!parent.ready.get(), "bash ще стартує");
+            drop(cancelled);
+            parent.reset();
+            let answer = pending.await;
+            let nonce = parent.nonce.get();
+            (answer, nonce)
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(&answer, Answer::Reply(body) if body.starts_with(b"+")), "{answer:?}");
+        assert_eq!(dropped, 1, "скасований запит у Parent не писався");
+    }
 
     #[test]
     fn відповідь_resolve() {
@@ -648,7 +739,7 @@ mod tests {
         input.extend(request_record(3, b"p", &[b"echo 'a"]));
         input.extend(request_record(4, b"q", &[]));
         let got = parent_loop("a='щось і так'", &input);
-        assert_eq!(got, vec![reply(1, b""), reply(2, "+щось і так".as_bytes()), reply(3, b"-")]);
+        assert_eq!(got, vec![reply(1, b""), reply(2, "+щось і так".as_bytes()), reply(3, b"-echo 'a")]);
     }
 
     /// Повнота рядка (SL-5.6, SL-17.1): апостроф у подвійних лапках, у
@@ -675,6 +766,9 @@ mod tests {
             ("if true; then", false),
             ("echo )", true),
             ("ls !(x)", true),
+            // Коментар — до переводу рядка (R-481).
+            ("make # build\nmake install \\", false),
+            ("make # it's \\\nls", true),
         ];
         let mut script = format!("{COMPLETE_BASH}\n");
         for (line, _) in cases {

@@ -5,6 +5,8 @@
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::rc::Rc;
 
 use mc_session::{CampLink, Host, Take};
@@ -52,32 +54,24 @@ impl Opsbox {
         std::env::temp_dir().join(format!("zmc-{}", self.id))
     }
 
-    /// `attach` (з номером сесії — у її потік) і рукостискання.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>) -> (CampLink, std::process::Child) {
+    /// З'єднання (з номером сесії — у її потік) і рукостискання.
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>) -> (CampLink, common::Wire) {
         self.connect_with(ex, resume, &[]).await
     }
 
     /// Те саме, зі змінними оточення `env` для Opsbox, що стартує (конфіг
     /// Claude Code, домівка).
-    async fn connect_with(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, env: &[(&str, &std::path::Path)]) -> (CampLink, std::process::Child) {
+    async fn connect_with(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, env: &[(&str, &std::path::Path)]) -> (CampLink, common::Wire) {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        if let Some(resume) = resume {
-            command.arg(resume.to_string());
-        }
+        command.arg("ensure");
         for (name, value) in env {
             command.env(name, value);
         }
-        let mut child = command
+        command
             .env("ZMC_TMPDIR", self.run_dir())
-            .env("XDG_STATE_HOME", self.state_dir())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+            .env("XDG_STATE_HOME", self.state_dir());
+        let mut child = common::enter(&mut command, resume);
+        let (connection, driver) = child.connection();
         ex.spawn(driver).detach();
         (CampLink::hello_as(connection, "laptop", mc_proto::BUILD).await.unwrap(), child)
     }
@@ -88,7 +82,7 @@ async fn sleep(ms: u64) {
 }
 
 async fn take(camp: &CampLink, how: Take, window: u64) -> (Host, u64) {
-    let taken = camp.take(how, window, Rc::new(mc_session::NoAsker)).await.unwrap();
+    let taken = camp.take(how, window).await.unwrap();
     (taken.host, taken.id)
 }
 
@@ -146,7 +140,7 @@ fn невідома_операція_об_єкт_відмова() {
         let (host, _) = take(&camp, Take::New, 1).await;
         let (progress, _progressed) = futures::channel::mpsc::unbounded();
         let (requests, _asked) = futures::channel::mpsc::unbounded();
-        let (driven, operation) = within(5000, host.operations().follow(424242, mc_fileops::Cancel::new(), progress, requests)).await.expect("відповідь");
+        let (driven, operation) = within(5000, host.operations().follow(424242, mc_fileops::Cancel::new(), progress, requests, Default::default())).await.expect("відповідь");
         assert_eq!(driven, mc_session::Driven::Missing);
         assert!(within(5000, operation.forget()).await.is_some(), "forget на відмові нічого не робить");
         assert!(host.session_state().await.unwrap().operations.is_empty());
@@ -325,7 +319,7 @@ fn spawn_session_work(ex: &smol::LocalExecutor<'_>, session: &mc_session::Sessio
 }
 
 /// Прив'язана сесія вікна `window` на новому з'єднанні.
-async fn bound(opsbox: &Opsbox, ex: &smol::LocalExecutor<'_>, window: u64) -> (mc_session::Session, Host, CampLink, std::process::Child) {
+async fn bound(opsbox: &Opsbox, ex: &smol::LocalExecutor<'_>, window: u64) -> (mc_session::Session, Host, CampLink, common::Wire) {
     let (camp, child) = opsbox.connect(ex, None).await;
     let (host, id) = take(&camp, Take::New, window).await;
     let session = mc_session::Session::new();
@@ -403,7 +397,7 @@ fn копія_іншої_сесії_в_запуску_notfound() {
         let finished = within(10000, async {
             while let Some(event) = received.next().await {
                 if let mc_session::run::RunEvent::Finished(finished) = event {
-                    return Some(finished.exit);
+                    return finished.exit.code();
                 }
             }
             None

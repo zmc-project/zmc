@@ -13,7 +13,9 @@ pub(crate) fn message(title: impl Into<String>, body: impl Into<String>) -> Box<
 }
 
 fn message_at(level: Level, title: impl Into<String>, body: impl Into<String>) -> Box<dyn Dialog> {
-    Box::new(MessageDialog { level, title: title.into(), body: body.into() })
+    let (title, body) = (title.into(), body.into());
+    crate::moves::event(format!("message {level:?} «{title}»: {}", body.replace('\n', " / ")));
+    Box::new(MessageDialog { level, title, body })
 }
 
 /// Повідомлення про помилку: заголовок «Error» і червоний — лише тут.
@@ -64,7 +66,8 @@ pub(crate) type OnCancel = Box<dyn FnOnce(&mut McShell, &mut Context<McShell>)>;
 /// відкидається, а задача з файлами (`cancelled`) скасовується. Enter її не
 /// знімає.
 pub(crate) struct WaitDialog {
-    pub cancelled: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    /// Кінець задачі з файлами: Esc її скасовує (DB-3.4, AO-3.4).
+    pub cancelled: Option<std::rc::Rc<crate::call::FsTaskEnd>>,
     /// Кінцевий стан вікна на Esc (`wait_for`, SO-1.8).
     pub on_cancel: Option<OnCancel>,
     /// Очікування на обліку вікна: знімається разом із заглушкою.
@@ -98,7 +101,7 @@ impl Dialog for WaitDialog {
             return;
         }
         if let Some(cancelled) = self.cancelled {
-            cancelled.set(true);
+            cancelled.cancel();
             shell.attrs_abort();
             shell.file_attrs_finish(cx);
         }

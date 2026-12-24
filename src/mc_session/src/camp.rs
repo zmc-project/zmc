@@ -1,70 +1,40 @@
 //! Табір очима клієнта (SPEC §38.3): рукостискання, узяти
-//! сесію, список сесій, закрити сесію, розпаковані валізи. Питання людині
-//! (ключ хоста, пароль) — через trait `Asker`; Cap'n Proto назовні не видно.
+//! сесію, список сесій, закрити сесію, розпаковані валізи; питання `ssh`
+//! табору — людині. Cap'n Proto назовні не видно.
 
 use crate::asked::Ask as _;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
-use std::rc::Rc;
 
-use futures::future::LocalBoxFuture;
 use mc_proto::convert;
 use mc_proto::opsbox_capnp::{asker, opsbox, refusal};
 use mc_vfs::VfsError;
+use mc_vfs::ssh::{Question, Questions};
 
-use crate::{Connection, Host, rpc_error};
+use crate::socket::{self, Knock};
+use crate::{Connection, Host, call_error};
 
-/// Питання людині від табору чи мультиплексора SSH (P-5.4, P-4.2).
-pub trait Asker {
-    /// Довіряти новому ключу машини `host`?
-    fn trust_host_key(&self, host: String, fingerprint: String) -> LocalBoxFuture<'static, bool>;
-    /// Пароль на питання `prompt`; порожній — відмова.
-    fn password(&self, prompt: String) -> LocalBoxFuture<'static, String>;
-}
-
-/// Нікого питати: ключам не довіряти, паролів не давати (службові
-/// з'єднання Opsbox).
-pub struct NoAsker;
-
-impl Asker for NoAsker {
-    fn trust_host_key(&self, _: String, _: String) -> LocalBoxFuture<'static, bool> {
-        Box::pin(async { false })
-    }
-
-    fn password(&self, _: String) -> LocalBoxFuture<'static, String> {
-        Box::pin(async { String::new() })
-    }
-}
-
-struct AskerServer(Rc<dyn Asker>);
+/// Питання `ssh` табору (P-5.4) — людині через той самий канал, що й питання
+/// `ssh` самого Pult.
+struct AskerServer(Questions);
 
 impl asker::Server for AskerServer {
-    async fn trust_host_key(
-        self: capnp::capability::Rc<Self>,
-        params: asker::TrustHostKeyParams,
-        mut results: asker::TrustHostKeyResults,
-    ) -> Result<(), capnp::Error> {
+    async fn ask(self: capnp::capability::Rc<Self>, params: asker::AskParams, mut results: asker::AskResults) -> Result<(), capnp::Error> {
         let params = params.get()?;
-        let trust = self.0.trust_host_key(params.get_host()?.to_string()?, params.get_fingerprint()?.to_string()?).await;
-        results.get().set_trust(trust);
-        Ok(())
-    }
-
-    async fn password(
-        self: capnp::capability::Rc<Self>,
-        params: asker::PasswordParams,
-        mut results: asker::PasswordResults,
-    ) -> Result<(), capnp::Error> {
-        let password = self.0.password(params.get()?.get_prompt()?.to_string()?).await;
-        results.get().set_password(password.as_str());
+        let (reply, answer) = futures::channel::oneshot::channel();
+        // Каналу нема — вікна нема: відмова, як і без відповіді.
+        let _ = self.0.unbounded_send(Question { prompt: convert::text(params.get_prompt()?)?, confirm: params.get_confirm(), reply });
+        match answer.await {
+            Ok(Some(answer)) => results.get().set_answer(answer.as_str()),
+            Ok(None) | Err(_) => results.get().set_refused(true),
+        }
         Ok(())
     }
 }
 
-/// `Asker` як клієнт схеми.
-pub(crate) fn asker_client(asker: Rc<dyn Asker>) -> asker::Client {
-    capnp_rpc::new_client(AskerServer(asker))
+pub(crate) fn asker_client(questions: Questions) -> asker::Client {
+    capnp_rpc::new_client(AskerServer(questions))
 }
 
 /// Відомості про хост табору з рукостискання.
@@ -96,7 +66,7 @@ pub enum Take {
 }
 
 impl Take {
-    /// Номер сесії, у потік якої має прийти з'єднання (`attach <id>`).
+    /// Номер сесії, у потік якої має прийти з'єднання.
     pub fn route(self) -> Option<u64> {
         match self {
             Take::New => None,
@@ -237,26 +207,28 @@ pub struct CampLink {
 impl CampLink {
     /// Рукостискання (P-5.5, DR-201): Opsbox іншої збірки — відмова
     /// `Version`. RPC з'єднання має вже крутитися.
-    pub async fn hello(connection: Connection, machine: &str) -> Result<CampLink, TakeError> {
-        Self::hello_as(connection, machine, mc_proto::BUILD).await
+    pub fn hello(connection: Connection, machine: &str) -> crate::Reply<Result<CampLink, TakeError>> {
+        Self::hello_as(connection, machine, mc_proto::BUILD)
     }
 
     /// Рукостискання, що називає Opsbox збірку `build`, — для тестів
     /// відмови `Version` з боку Opsbox. Відповідь звіряється з власною
     /// збіркою, `mc_proto::BUILD`.
     #[doc(hidden)]
-    pub async fn hello_as(connection: Connection, machine: &str, build: &str) -> Result<CampLink, TakeError> {
+    pub fn hello_as(connection: Connection, machine: &str, build: &str) -> crate::Reply<Result<CampLink, TakeError>> {
         let mut hello = connection.opsbox.hello_request();
         hello.get().set_build(build);
         hello.get().set_machine(machine);
-        let reply = hello.long().await.map_err(|err| TakeError::Connect(rpc_error(err)))?;
-        let reply = reply.get().map_err(|err| TakeError::Connect(rpc_error(err)))?;
-        let build = reply.get_build().ok().and_then(|b| b.to_str().ok()).unwrap_or_default().to_string();
-        if build != mc_proto::BUILD {
-            return Err(TakeError::Version { host: build });
-        }
-        let info = reply.get_host().and_then(read_host_info).map_err(|err| TakeError::Connect(rpc_error(err)))?;
-        Ok(CampLink { connection, info, build })
+        hello.long(move |reply| {
+            let reply = reply.map_err(|err| TakeError::Connect(call_error(err)))?;
+            let reply = reply.get().map_err(|err| TakeError::Connect(call_error(err)))?;
+            let build = reply.get_build().ok().and_then(|b| b.to_str().ok()).unwrap_or_default().to_string();
+            if build != mc_proto::BUILD {
+                return Err(TakeError::Version { host: build });
+            }
+            let info = reply.get_host().and_then(read_host_info).map_err(|err| TakeError::Connect(call_error(err)))?;
+            Ok(CampLink { connection, info, build })
+        })
     }
 
     pub fn info(&self) -> &HostInfo {
@@ -269,12 +241,11 @@ impl CampLink {
     }
 
     /// Узяти сесію (SC-3.1): `window` — номер вікна (S-5.3).
-    pub async fn take(&self, how: Take, window: u64, asker: Rc<dyn Asker>) -> Result<Taken, TakeError> {
+    pub fn take(&self, how: Take, window: u64) -> crate::Reply<Result<Taken, TakeError>> {
         let mut request = self.connection.opsbox.take_session_request();
         {
             let mut params = request.get();
             params.set_window(window);
-            params.set_asker(asker_client(asker));
             let mut out = params.init_how();
             match how {
                 Take::New => {
@@ -288,65 +259,73 @@ impl CampLink {
                 }
             }
         }
-        let reply = request.long().await.map_err(|err| TakeError::Connect(rpc_error(err)))?;
-        read_taken(reply.get().map_err(|err| TakeError::Connect(rpc_error(err)))?)
+        request.long(|reply| {
+            let reply = reply.map_err(|err| TakeError::Connect(call_error(err)))?;
+            read_taken(reply.get().map_err(|err| TakeError::Connect(call_error(err)))?)
+        })
     }
 
     /// Сесії табору (S-2.1).
-    pub async fn sessions(&self) -> Result<Vec<SessionInfo>, VfsError> {
-        let reply = self.connection.opsbox.sessions_request().ask().await.map_err(rpc_error)?;
-        let list = reply.get().and_then(|r| r.get_sessions()).map_err(rpc_error)?;
-        // Зіпсоване поле — помилка відповіді, а не порожній рядок (B-122).
-        let text = |t: capnp::Result<capnp::text::Reader>| convert::text(t?);
-        list.iter()
-            .map(|s| -> capnp::Result<SessionInfo> {
-                Ok(SessionInfo {
-                    id: s.get_id(),
-                    valise: text(s.get_valise())?,
-                    name: text(s.get_name())?,
-                    machine: text(s.get_machine())?,
-                    held: s.get_held(),
-                    current: s.get_current(),
-                    detached_at: s.get_detached_at(),
-                    idle_left: s.get_idle_left(),
-                    runs: s.get_runs(),
-                    busy_runs: s.get_busy_runs(),
-                    operations: s.get_operations(),
-                    unsaved: s.get_unsaved(),
-                    files: s.get_files(),
-                    lost: s.get_lost(),
+    pub fn sessions(&self) -> crate::Reply<Result<Vec<SessionInfo>, VfsError>> {
+        self.connection.opsbox.sessions_request().ask(|reply| {
+            let reply = reply.map_err(call_error)?;
+            let list = reply.get().and_then(|r| r.get_sessions()).map_err(call_error)?;
+            // Зіпсоване поле — помилка відповіді, а не порожній рядок (B-122).
+            let text = |t: capnp::Result<capnp::text::Reader>| convert::text(t?);
+            list.iter()
+                .map(|s| -> capnp::Result<SessionInfo> {
+                    Ok(SessionInfo {
+                        id: s.get_id(),
+                        valise: text(s.get_valise())?,
+                        name: text(s.get_name())?,
+                        machine: text(s.get_machine())?,
+                        held: s.get_held(),
+                        current: s.get_current(),
+                        detached_at: s.get_detached_at(),
+                        idle_left: s.get_idle_left(),
+                        runs: s.get_runs(),
+                        busy_runs: s.get_busy_runs(),
+                        operations: s.get_operations(),
+                        unsaved: s.get_unsaved(),
+                        files: s.get_files(),
+                        lost: s.get_lost(),
+                    })
                 })
-            })
-            .collect::<capnp::Result<Vec<_>>>()
-            .map_err(rpc_error)
+                .collect::<capnp::Result<Vec<_>>>()
+                .map_err(call_error)
+        })
     }
 
     /// Закрити сесію `id`, якої це з'єднання не тримає (SC-4.5, PT-5.14):
     /// покинуту — закрито, з вікном — `Held`. Відповідь — коли сесію справді
     /// закрито чи вирішено не закривати (PT-5.5). Свою — `Host::close`.
-    pub async fn close_session(&self, id: u64) -> Result<SessionClosed, VfsError> {
+    pub fn close_session(&self, id: u64) -> crate::Reply<Result<SessionClosed, VfsError>> {
         use mc_proto::opsbox_capnp::session_closed;
         let mut request = self.connection.opsbox.close_session_request();
         request.get().set_id(id);
-        let reply = request.ask().await.map_err(rpc_error)?;
-        let result = reply.get().and_then(|r| r.get_result()).map_err(rpc_error)?;
-        Ok(match result.which().map_err(|err| VfsError::Protocol(err.to_string()))? {
-            session_closed::Closed(_) => SessionClosed::Closed,
-            session_closed::Gone(_) => SessionClosed::Gone,
-            session_closed::Held(machine) => SessionClosed::Held { machine: machine.and_then(convert::text).map_err(rpc_error)? },
+        request.ask(|reply| {
+            let reply = reply.map_err(call_error)?;
+            let result = reply.get().and_then(|r| r.get_result()).map_err(call_error)?;
+            Ok(match result.which().map_err(|err| VfsError::Protocol(err.to_string()))? {
+                session_closed::Closed(_) => SessionClosed::Closed,
+                session_closed::Gone(_) => SessionClosed::Gone,
+                session_closed::Held(machine) => SessionClosed::Held { machine: machine.and_then(convert::text).map_err(call_error)? },
+            })
         })
     }
 
     /// Ідентифікатори валіз, розпакованих у сесіях табору (P-13.2).
-    pub async fn unpacked(&self) -> Result<Vec<String>, VfsError> {
-        let reply = self.connection.opsbox.unpacked_request().ask().await.map_err(rpc_error)?;
-        let list = reply.get().and_then(|r| r.get_valises()).map_err(rpc_error)?;
-        list.iter().map(|id| convert::text(id?)).collect::<capnp::Result<Vec<_>>>().map_err(rpc_error)
+    pub fn unpacked(&self) -> crate::Reply<Result<Vec<String>, VfsError>> {
+        self.connection.opsbox.unpacked_request().ask(|reply| {
+            let reply = reply.map_err(call_error)?;
+            let list = reply.get().and_then(|r| r.get_valises()).map_err(call_error)?;
+            list.iter().map(|id| convert::text(id?)).collect::<capnp::Result<Vec<_>>>().map_err(call_error)
+        })
     }
 }
 
 fn read_taken(reply: opsbox::take_session_results::Reader) -> Result<Taken, TakeError> {
-    let protocol = |err: capnp::Error| TakeError::Connect(rpc_error(err));
+    let protocol = |err: capnp::Error| TakeError::Connect(call_error(err));
     let refused = match reply.get_refusal().map_err(protocol)?.which().map_err(|err| TakeError::Connect(VfsError::Protocol(err.to_string())))? {
         refusal::None(_) => None,
         refusal::Busy(machine) => Some(TakeError::Busy { machine: machine.map_err(protocol)?.to_string().unwrap_or_default() }),
@@ -399,19 +378,22 @@ fn read_host_info(input: mc_proto::opsbox_capnp::host_info::Reader) -> capnp::Re
 }
 
 /// Одне питання локальному табору окремим з'єднанням (діалог валіз, P-13.2,
-/// S-4.3): `ask` — що спитати. Локального Opsbox нема — `None`, нового не
-/// піднімати.
-pub async fn ask_local<T>(ask: impl AsyncFnOnce(&CampLink) -> Result<T, VfsError>) -> Option<T> {
-    if !mc_paths::opsbox_running() {
-        return None;
-    }
-    let (connection, driver) = crate::connect_local(None).ok()?;
-    let asked = async move {
-        let camp = CampLink::hello(connection, "").await.ok()?;
-        ask(&camp).await.ok()
+/// S-4.3): `ask` — що спитати. Локального Opsbox своєї збірки нема —
+/// `Ok(None)`: питання Opsbox не запускає й не заміщає (SC-3.5). Табір
+/// привітався, а відповів помилкою чи обірвався — `Err` (CE-4.6, R-219): це
+/// не «табору нема».
+pub async fn ask_local<T>(ask: impl AsyncFnOnce(&CampLink) -> Result<T, VfsError>) -> Result<Option<T>, VfsError> {
+    let Knock::Same(stream) = socket::knock(&mc_paths::opsbox_socket(), socket::LOCAL_KNOCK).await else { return Ok(None) };
+    let Ok(stream) = socket::enter(stream, None).await else { return Ok(None) };
+    let (connection, driver) = socket::connection(stream);
+    let greeted = std::cell::Cell::new(false);
+    let asked = async {
+        let Ok(camp) = CampLink::hello(connection, "").await else { return Ok(None) };
+        greeted.set(true);
+        ask(&camp).await.map(Some)
     };
     futures::select! {
         answer = futures::FutureExt::fuse(asked) => answer,
-        _ = futures::FutureExt::fuse(driver) => None,
+        _ = futures::FutureExt::fuse(driver) => if greeted.get() { Err(VfsError::Lost(socket::NO_GREETING.into())) } else { Ok(None) },
     }
 }

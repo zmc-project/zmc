@@ -13,6 +13,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 PROFILE=debug
 ARGS=()
+# Бінарники для хостів — без налагоджувальної інформації (SPEC P-4.4a, DR-441,
+# DR-531): їх копіює на хост кожна нова збірка, а з нею вони в рази більші.
+export CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_DEV_STRIP=symbols
+export CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
 if [[ "${1:-}" == "--release" ]]; then
     PROFILE=release
     ARGS+=(--release)

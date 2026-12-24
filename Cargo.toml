@@ -13,6 +13,7 @@ edition = "2024"
 # --- наші крейти -----------------------------------------------------------
 mc_agent = { path = "src/mc_agent" }
 mc_lsp = { path = "src/mc_lsp" }
+mc_markdown = { path = "src/mc_markdown" }
 mc_clipboard = { path = "src/mc_clipboard" }
 mc_cmd = { path = "src/mc_cmd" }
 mc_config = { path = "src/mc_config" }
@@ -24,6 +25,7 @@ mc_fileops = { path = "src/mc_fileops" }
 mc_find = { path = "src/mc_find" }
 mc_frame = { path = "src/mc_frame" }
 mc_keymap = { path = "src/mc_keymap" }
+mc_scroll = { path = "src/mc_scroll" }
 mc_session = { path = "src/mc_session" }
 mc_opsbox = { path = "src/mc_opsbox" }
 mc_panel = { path = "src/mc_panel" }
@@ -70,7 +72,6 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c9827338
 language = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
 lsp = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
 # Рендер Markdown у переглядачі (MarkdownElement Zed), DR-054.
-markdown = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
 multi_buffer = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
 release_channel = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
 sqlez = { git = "https://github.com/zed-industries/zed", rev = "c982733897f7f8dcde4a69938bd62e35f445a756" }
@@ -117,11 +118,11 @@ encoding_rs = "0.8"
 futures = "0.3.34"
 imara-diff = "0.2.0"
 pulldown-cmark = { version = "0.13.0", default-features = false }
+linkify = "0.10.0"
 libc = "0.2"
 log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }
 regex = "1.5"
-# SFTP (B-084): клієнт SSH на чистому Rust; криптографія — aws-lc-rs, уже в графі Zed.
-russh = "=0.57.1"
+# SFTP (B-084): лише протокол; канал — системний `ssh` (DR-537).
 russh-sftp = "=2.1.1"
 semver = { version = "1.0", features = ["serde"] }
 rayon = "1.8"
@@ -151,6 +152,10 @@ string_slice = "deny"
 # запускає `script/check` (його кличуть /changelog і `script/release-build`),
 # тож версія й пакет з обходом не з'являться.
 disallowed_methods = "deny"
+# Кількість параметрів — не міра якості: плоский список функції малювання за
+# MC чи старту операції ясніший за структуру, заведену лише заради лічильника.
+# Як у Zed (DR-430).
+too_many_arguments = "allow"
 
 # `[patch]` діє лише з кореня того воркспейсу, який збирається, і НЕ
 # успадковується від Zed. Тут повторені ті патчі Zed, які досяжні з графа
@@ -159,7 +164,9 @@ disallowed_methods = "deny"
 [patch.crates-io]
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "43623ec9bf0eaaf7113285c46e8a09018f181b18" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
-async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+# Новіша за корінь Zed: у тій редакції задача не впізнає власного будильника й
+# будить себе без кінця (DR-541). Далі за цей коміт не йти, поки не піде Zed.
+async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
 calloop = { git = "https://github.com/zed-industries/calloop" }
 notify = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
@@ -171,7 +178,9 @@ notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f1
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+# Таблиці рядків — у бінарнику (P-4.4a): backtrace падіння в журналі називає
+# функції й рядки. У пакет вони йдуть окремо, `zmc-dbgsym` (`debian/rules`, DR-543).
+debug = "line-tables-only"
 
 [profile.dev]
 split-debuginfo = "unpacked"
@@ -186,6 +195,18 @@ tree-sitter = { opt-level = 3 }
 taffy = { opt-level = 3 }
 resvg = { opt-level = 3 }
 serde_json = { opt-level = 3 }
+# Текст і розкладка рушія: без оптимізації кадр великого файла довший за повтор
+# клавіші, і поки PageDown тримають, на екран не йде жоден (DR-536).
+sum_tree = { opt-level = 3 }
+rope = { opt-level = 3 }
+text = { opt-level = 3 }
+language = { opt-level = 3 }
+multi_buffer = { opt-level = 3 }
+editor = { opt-level = 3 }
+gpui = { opt-level = 3 }
+# Стиснення Opsbox перед передачею на хост (SPEC P-9.3).
+miniz_oxide = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
 tree-sitter-bash = { opt-level = 3 }
 tree-sitter-c = { opt-level = 3 }
 tree-sitter-cpp = { opt-level = 3 }

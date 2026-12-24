@@ -52,6 +52,13 @@ appearance.conf [Font] font_size
 appearance.conf [Markdown] theme
 appearance.conf [Markdown] themes
 appearance.conf [Markdown] font_size
+appearance.conf [Scrolling] wheel_start
+appearance.conf [Scrolling] wheel_fade
+appearance.conf [Scrolling] line_start
+appearance.conf [Scrolling] line_fade
+appearance.conf [Scrolling] page_start
+appearance.conf [Scrolling] page_fade
+appearance.conf [Scrolling] page_speed
 editor.conf [Save mode] backup_name
 editor.conf [Save mode] check_posix_newline
 editor.conf [Languages] preload_languages

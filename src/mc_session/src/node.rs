@@ -10,7 +10,6 @@
 
 use crate::asked::{Ask as _, AskStream as _};
 use std::cell::RefCell;
-use std::future::Future;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,15 +45,11 @@ pub struct Writer {
 /// Знаходження вузла з відповіді запиту з полями `node` і `result`.
 macro_rules! found_node {
     ($request:expr) => {{
-        let (pipeline, promise) = $request.ask_with();
-        let object = $crate::node::Node::new(pipeline.get_node());
-        $crate::host::Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err($crate::rpc)?;
-                $crate::host::take(reply.get().and_then(|r| r.get_result()), mc_proto::convert::read_meta)
-            }),
-        }
+        let (pipeline, reply) = $request.ask_with(|reply| {
+            let reply = reply.map_err($crate::rpc)?;
+            $crate::host::take(reply.get().and_then(|r| r.get_result()), mc_proto::convert::read_meta)
+        });
+        $crate::host::Found { object: $crate::node::Node::new(pipeline.get_node()), reply }
     }};
 }
 pub(crate) use found_node;
@@ -63,15 +58,11 @@ pub(crate) use found_node;
 /// відповідь — з якого місця джерела слати.
 macro_rules! started {
     ($request:expr) => {{
-        let (pipeline, promise) = $request.ask_with();
-        let object = $crate::node::Writer::new(pipeline.get_sink(), pipeline.get_node());
-        $crate::host::Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err($crate::rpc)?;
-                $crate::host::take(reply.get().and_then(|r| r.get_result()), |start| Ok(start.get_offset()))
-            }),
-        }
+        let (pipeline, reply) = $request.ask_with(|reply| {
+            let reply = reply.map_err($crate::rpc)?;
+            $crate::host::take(reply.get().and_then(|r| r.get_result()), |start| Ok(start.get_offset()))
+        });
+        $crate::host::Found { object: $crate::node::Writer::new(pipeline.get_sink(), pipeline.get_node()), reply }
     }};
 }
 pub(crate) use started;
@@ -91,10 +82,9 @@ macro_rules! write_params {
 }
 pub(crate) use write_params;
 
-/// Відповідь `result :Result(Void)`.
-async fn void(promise: impl Future<Output = capnp::Result<capnp::capability::Response<impl ResultVoid>>> + 'static) -> VfsResult<()> {
-    let reply = promise.await.map_err(rpc)?;
-    ResultVoid::check(&reply)
+/// Читач відповіді `result :Result(Void)`.
+fn void<R: ResultVoid>(reply: crate::asked::Answer<R>) -> VfsResult<()> {
+    R::check(&reply.map_err(rpc)?)
 }
 
 /// Відповідь з полем `result :Result(Void)`.
@@ -120,73 +110,68 @@ impl Node {
     }
 
     /// Поточні дані вузла.
-    pub fn metadata(&self) -> impl Future<Output = VfsResult<Meta>> + 'static + use<> {
-        let sent = self.client.metadata_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn metadata(&self) -> crate::Reply<VfsResult<Meta>> {
+        self.client.metadata_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), convert::read_meta)
-        }
+        })
     }
 
     /// Ціль симлінка.
-    pub fn read_link(&self) -> impl Future<Output = VfsResult<PathBuf>> + 'static + use<> {
-        let sent = self.client.read_link_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn read_link(&self) -> crate::Reply<VfsResult<PathBuf>> {
+        self.client.read_link_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |data| Ok(PathBuf::from(std::ffi::OsStr::from_bytes(data))))
-        }
+        })
     }
 
     /// Режим Info (F-1.18, PT-6.19): блоки, атрибути й файлова система під
     /// вузлом; лише локальний файл хоста.
-    pub fn info(&self) -> impl Future<Output = VfsResult<crate::PathInfo>> + 'static + use<> {
-        let sent = self.client.info_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn info(&self) -> crate::Reply<VfsResult<crate::PathInfo>> {
+        self.client.info_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), crate::host::read_path_info)
-        }
+        })
     }
 
     /// Байти від `offset` (`count` = 0 — до кінця) потоком у приймач (SC-9.2).
-    pub fn read(&self, offset: u64, count: u64) -> impl Future<Output = VfsResult<Vec<u8>>> + 'static + use<> {
+    pub fn read(&self, offset: u64, count: u64) -> crate::Reply<VfsResult<Vec<u8>>> {
         let collected = Rc::new(RefCell::new(Vec::new()));
         let sink: byte_sink::Client = capnp_rpc::new_client(Collect(collected.clone()));
         let mut request = self.client.read_request();
         request.get().set_offset(offset);
         request.get().set_count(count);
         request.get().set_sink(sink);
-        let sent = request.ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))?;
             Ok(std::mem::take(&mut *collected.borrow_mut()))
-        }
+        })
     }
 
     /// Файл цілком.
-    pub fn read_all(&self) -> impl Future<Output = VfsResult<Vec<u8>>> + 'static + use<> {
+    pub fn read_all(&self) -> crate::Reply<VfsResult<Vec<u8>>> {
         self.read(0, 0)
     }
 
     /// Файл цілком потоком у файл `file` машини Pult: шматок пишеться, щойно
     /// прийшов, і цілком у пам'яті файл не збирається.
-    pub fn read_into(&self, file: std::fs::File) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn read_into(&self, file: std::fs::File) -> crate::Reply<VfsResult<()>> {
         let sink = Rc::new(WriteTo { file: RefCell::new(file), error: RefCell::new(None) });
         let client: byte_sink::Client = capnp_rpc::new_client(WriteToClient(sink.clone()));
         let mut request = self.client.read_request();
         request.get().set_offset(0);
         request.get().set_count(0);
         request.get().set_sink(client);
-        let sent = request.ask();
-        async move {
-            let reply = sent.await.map_err(rpc);
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc);
             // Збій запису на диск Pult — справжня причина, хоч би що
             // відповів хост на зупинений приймач.
             if let Some(err) = sink.error.borrow_mut().take() {
                 return Err(VfsError::from(err));
             }
             take(reply?.get().and_then(|r| r.get_result()), |_| Ok(()))
-        }
+        })
     }
 
     /// Переписати цей файл потоком (PT-6.16); `unchanged` — відмова
@@ -206,75 +191,77 @@ impl Node {
 
     /// Власник, права, часи одним викликом (PT-6.15): дані вузла після
     /// кроків і збої кроків; помилка самого вузла — помилка всього виклику.
-    pub fn set_attributes(&self, attributes: &Attributes) -> impl Future<Output = VfsResult<(Meta, Vec<AttributeFailure>)>> + 'static + use<> {
+    pub fn set_attributes(&self, attributes: &Attributes) -> crate::Reply<VfsResult<(Meta, Vec<AttributeFailure>)>> {
         let mut request = self.client.set_attributes_request();
         convert::write_attributes(request.get().init_attributes(), attributes);
-        let sent = request.ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |set| {
                 let failures = if set.has_failures() { convert::read_failures(set.get_failures()?)? } else { Vec::new() };
                 Ok((convert::read_meta(set.get_meta()?)?, failures))
             })
-        }
+        })
     }
 
     /// Користувачі й групи машини, де лежить вузол (діалог chown).
-    pub fn owner_tables(&self) -> impl Future<Output = VfsResult<(IdNames, IdNames)>> + 'static + use<> {
-        let sent = self.client.owner_tables_request().ask();
-        async move {
+    pub fn owner_tables(&self) -> crate::Reply<VfsResult<(IdNames, IdNames)>> {
+        self.client.owner_tables_request().ask(move |reply| {
             let names = |list: capnp::struct_list::Reader<mc_proto::opsbox_capnp::id_name::Owned>| {
                 list.iter().map(|item| Ok((item.get_id(), convert::text(item.get_name()?)?))).collect::<capnp::Result<Vec<_>>>()
             };
-            let reply = sent.await.map_err(rpc)?;
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |tables| Ok((names(tables.get_users()?)?, names(tables.get_groups()?)?)))
-        }
+        })
     }
 
     /// Чи можна писати вузол до запису (SPEC §45.2).
-    pub fn writable(&self) -> impl Future<Output = mc_vfs::Writable> + 'static + use<> {
-        let sent = self.client.writable_request().ask();
-        async move {
-            let answer = async { sent.await.map_err(rpc)?.get().map_err(rpc)?.get_answer().map_err(|_| VfsError::Unsupported) }.await;
+    pub fn writable(&self) -> crate::Reply<mc_vfs::Writable> {
+        self.client.writable_request().ask(move |reply| {
+            let answer = (|| reply.map_err(rpc)?.get().map_err(rpc)?.get_answer().map_err(|_| VfsError::Unsupported))();
             answer.map_or(mc_vfs::Writable::Unknown, convert::writable_from)
-        }
+        })
     }
 
     /// Вільне й усе місце; не дізнатися — помилка.
-    pub fn statfs(&self) -> impl Future<Output = VfsResult<(u64, u64)>> + 'static + use<> {
-        let sent = self.client.statfs_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn statfs(&self) -> crate::Reply<VfsResult<(u64, u64)>> {
+        self.client.statfs_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |free| Ok((free.get_avail(), free.get_total())))
-        }
+        })
     }
 
-    pub fn dir_size(&self) -> impl Future<Output = VfsResult<u64>> + 'static + use<> {
-        let sent = self.client.dir_size_request().long();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn dir_size(&self) -> crate::Reply<VfsResult<u64>> {
+        self.client.dir_size_request().long(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |count| Ok(count.get_value()))
-        }
+        })
     }
 
-    pub fn canonicalize(&self) -> impl Future<Output = VfsResult<VfsPath>> + 'static + use<> {
-        let sent = self.client.canonicalize_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    /// Чи файл розріджений (EN-2.1, R-133).
+    pub fn is_sparse(&self) -> crate::Reply<VfsResult<bool>> {
+        self.client.is_sparse_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
+            take(reply.get().and_then(|r| r.get_result()), |found| Ok(found.get_sparse()))
+        })
+    }
+
+    pub fn canonicalize(&self) -> crate::Reply<VfsResult<VfsPath>> {
+        self.client.canonicalize_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), convert::read_path)
-        }
+        })
     }
 
     /// Зняти дописаний шматок перед повтором Append (SPEC §45.2, R-01).
-    pub fn undo_append(&self, anchor: mc_vfs::Anchor) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn undo_append(&self, anchor: mc_vfs::Anchor) -> crate::Reply<VfsResult<()>> {
         let mut request = self.client.undo_append_request();
         convert::write_anchor(request.get().init_anchor(), anchor);
-        void(request.ask())
+        request.ask(void)
     }
 
     /// Файл, симлінк, спецфайл чи порожній каталог — за видом вузла.
-    pub fn remove(&self) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
-        void(self.client.remove_request().ask())
+    pub fn remove(&self) -> crate::Reply<VfsResult<()>> {
+        self.client.remove_request().ask(void)
     }
 
     /// Той самий вузол на новому місці.
@@ -338,32 +325,29 @@ impl Writer {
     }
 
     /// Шматок; виклик іде одразу, а кінчається, коли хост його забрав.
-    pub fn write(&self, chunk: &[u8]) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn write(&self, chunk: &[u8]) -> crate::Reply<VfsResult<()>> {
         self.sent.set(self.sent.get() + chunk.len() as u64);
         let mut write = self.sink.write_request();
         write.get().set_chunk(chunk);
-        let sent = write.ask();
-        async move { sent.await.map_err(rpc) }
+        write.ask(|sent| sent.map_err(rpc))
     }
 
     /// Дописано: атрибути хост ставить після закриття (PT-6.16).
-    pub fn finish(&self, attributes: &Attributes) -> impl Future<Output = VfsResult<Written>> + 'static + use<> {
+    pub fn finish(&self, attributes: &Attributes) -> crate::Reply<VfsResult<Written>> {
         let mut request = self.sink.end_request();
         convert::write_attributes(request.get().init_attributes(), attributes);
         request.get().set_count(self.sent.get());
-        let sent = request.ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             reply.get().and_then(|r| convert::read_written(r.get_result()?)).map_err(rpc)
-        }
+        })
     }
 
-    pub fn abort(&self) -> impl Future<Output = VfsResult<Written>> + 'static + use<> {
-        let sent = self.sink.abort_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn abort(&self) -> crate::Reply<VfsResult<Written>> {
+        self.sink.abort_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             reply.get().and_then(|r| convert::read_written(r.get_result()?)).map_err(rpc)
-        }
+        })
     }
 }
 
@@ -371,23 +355,26 @@ impl Writer {
     /// `data` цілком: перший шматок — не чекаючи відповіді запису `start`
     /// (PT-2.29), решта — після неї, коли приймач уже є і шматки йдуть по
     /// порядку; потім кінець. Причина відмови — з відповіді запису.
-    pub fn send_all(self, data: Vec<u8>, start: futures::future::LocalBoxFuture<'static, VfsResult<u64>>) -> impl Future<Output = VfsResult<()>> + 'static {
-        stream(self, data, start)
+    pub fn send_all(self, data: Vec<u8>, start: impl std::future::Future<Output = VfsResult<u64>> + 'static) -> crate::Reply<VfsResult<()>> {
+        let first = match data.chunks(CHUNK).next() {
+            Some(chunk) => self.write(chunk),
+            None => crate::Reply::ready(Ok(())),
+        };
+        first.then(move |first| async move { stream(self, data, start.await, first).await })
     }
 }
 
-/// `data` цілком у початий запис. Збій шматка — причина зі звіту `abort`;
-/// відмовлений запис ламає потік на першому шматку, і `abort` тоді приходить
-/// помилкою потоку, тож справжню причину несе відповідь запису.
-async fn stream(writer: Writer, data: Vec<u8>, start: futures::future::LocalBoxFuture<'static, VfsResult<u64>>) -> VfsResult<()> {
-    let mut chunks = data.chunks(64 * 1024);
-    let first = chunks.next().map(|chunk| writer.write(chunk));
-    start.await?;
-    let mut sent = match first {
-        Some(first) => first.await,
-        None => Ok(()),
-    };
-    for chunk in chunks {
+/// Шматок потоку запису.
+const CHUNK: usize = 64 * 1024;
+
+/// Решта `data` у початий запис після відповіді запису й першого шматка.
+/// Збій шматка — причина зі звіту `abort`; відмовлений запис ламає потік на
+/// першому шматку, і `abort` тоді приходить помилкою потоку, тож справжню
+/// причину несе відповідь запису.
+async fn stream(writer: Writer, data: Vec<u8>, started: VfsResult<u64>, first: VfsResult<()>) -> VfsResult<()> {
+    started?;
+    let mut sent = first;
+    for chunk in data.chunks(CHUNK).skip(1) {
         if sent.is_err() {
             break;
         }

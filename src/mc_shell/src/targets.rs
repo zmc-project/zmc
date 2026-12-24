@@ -25,13 +25,14 @@ pub(crate) enum Target {
     /// Екран за номером, поки він відкритий і активний: відповідь лягає в
     /// активний екран (SO-1.11).
     ActiveScreen(u64),
-    /// Вміст панелі за номером і покоління його переходів (EN-13): хоч би
-    /// на якому боці він тепер стояв.
-    Content(u64, u64),
-    /// Вміст панелі в каталозі: перечитування того самого каталогу адресата
+    /// «Панель без нового переходу» (EN-13, AO-1.1): вміст за номером і
+    /// покоління його переходів, хоч би на якому боці він тепер стояв.
+    /// Покоління збільшує лише перехід, а не перечитування.
+    Nav(u64, u64),
+    /// «Панель у каталозі»: перечитування того самого каталогу адресата
     /// не міняє (розміри каталогів, курсор на щойно створений, позначки
     /// операції).
-    ContentDir(u64, mc_vfs::VfsPath),
+    PanelIn(u64, mc_vfs::VfsPath),
     /// Зв'язок із сесією: покоління.
     Link(u64),
     /// Модалка за квитком: її ще не знято.
@@ -54,21 +55,22 @@ impl McShell {
         Target::ActiveScreen(self.active_screen())
     }
 
-    /// Адресат — вміст панелі `side` у його поточному переході.
-    pub(crate) fn content_target(&self, side: Side) -> Target {
+    /// Адресат — панель `side`, як вона йде зараз: поки на ній не почався
+    /// інший перехід (AO-1.1). Перечитування його не міняє.
+    pub(crate) fn nav_target(&self, side: Side) -> Target {
         let content = self.content(side);
-        Target::Content(content.id, content.nav)
+        Target::Nav(content.id, content.nav)
     }
 
     /// Адресат — вміст панелі `side`, поки він у тому самому каталозі.
-    pub(crate) fn content_dir_target(&self, side: Side) -> Target {
-        Target::ContentDir(self.content(side).id, self.list(side).cwd.clone())
+    pub(crate) fn panel_in_target(&self, side: Side) -> Target {
+        Target::PanelIn(self.content(side).id, self.list(side).cwd.clone())
     }
 
     /// Бік, на якому стоїть вміст-адресат, якщо адресат ще той самий.
     pub(crate) fn target_side(&self, target: &Target) -> Option<Side> {
         match target {
-            Target::Content(id, _) | Target::ContentDir(id, _) if self.still(target) => self.side_of(*id),
+            Target::Nav(id, _) | Target::PanelIn(id, _) if self.still(target) => self.side_of(*id),
             _ => None,
         }
     }
@@ -86,15 +88,16 @@ impl McShell {
         match target {
             Target::Screen(id) => self.screen_open(*id),
             Target::ActiveScreen(id) => self.screen_open(*id) && self.active_screen() == *id,
-            Target::ContentDir(id, dir) => self.side_of(*id).is_some_and(|side| self.list(side).cwd == *dir),
-            Target::Content(id, generation) => self.side_of(*id).is_some_and(|side| self.content(side).nav == *generation),
+            Target::PanelIn(id, dir) => self.side_of(*id).is_some_and(|side| self.list(side).cwd == *dir),
+            Target::Nav(id, generation) => self.side_of(*id).is_some_and(|side| self.content(side).nav == *generation),
             Target::Link(generation) => self.link.generation() == *generation,
             Target::Modal(ticket) => self.modals.is_open(*ticket),
             Target::Window => true,
             Target::Shell(screen, generation) => {
                 self.link.generation() == *generation
                     && match *screen {
-                        crate::runs::ShellScreen::Runs => true,
+                        // Runs закрито — адресата вже нема (R-260).
+                        crate::runs::ShellScreen::Runs => self.session.shell.runs_open(),
                         crate::runs::ShellScreen::Run(id) => self.session.shell.run_screen(id),
                         crate::runs::ShellScreen::Shell(id) => self.session.shell.shells.get(id).is_some(),
                     }

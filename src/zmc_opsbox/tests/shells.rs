@@ -1,4 +1,4 @@
-//! Shell в Opsbox через справжній `zmc-opsbox attach` (shell-layer SL-17.2):
+//! Shell в Opsbox через справжній `zmc-opsbox` (shell-layer SL-17.2):
 //! мітки, міст, історія сесії, прихована команда, набране наперед. Кожен
 //! сценарій — свій Opsbox зі своєю домівкою: `.bashrc` і `.inputrc` — частина
 //! сценарію.
@@ -9,7 +9,6 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use futures::StreamExt as _;
 use mc_session::shell::{CommandOutcome, HideOutcome, Refused, ShellEvent, ShellHandle, ShellSpec};
@@ -26,40 +25,33 @@ fn home(root: &Path, bashrc: &str, inputrc: Option<&str>) -> PathBuf {
     dir
 }
 
-/// `zmc-opsbox attach` прогону в `root` з домівкою `home`.
-fn attach(root: &Path, home: &Path) -> std::process::Child {
-    std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
-        .arg("attach")
+/// Вікно входить в Opsbox прогону в `root` з домівкою `home`.
+fn enter(root: &Path, home: &Path) -> common::Wire {
+    common::enter(std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
+        .arg("ensure")
         .env("HOME", home)
         .env("ZMC_TMPDIR", root.join("run"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env_remove("PROMPT_COMMAND")
-        .env_remove("HISTFILE")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap()
+        .env_remove("HISTFILE"), None)
 }
 
 /// Сесія в своєму Opsbox: тіло отримує хост і виконавця.
 fn with_host(bashrc: &str, inputrc: Option<&str>, body: impl AsyncFnOnce(mc_session::Host, PathBuf)) {
     let root = common::Scratch::new("shell");
     let home = home(root.path(), bashrc, inputrc);
-    let mut child = attach(root.path(), &home);
+    let mut child = enter(root.path(), &home);
     let executor = smol::LocalExecutor::new();
     smol::block_on(executor.run(async {
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+        let (connection, driver) = child.connection();
         executor.spawn(driver).detach();
         let camp = mc_session::CampLink::hello(connection, "").await.unwrap();
-        let taken = camp.take(mc_session::Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = camp.take(mc_session::Take::New, 1).await.unwrap();
         body(taken.host.clone(), home.clone()).await;
         taken.host.close().await.unwrap();
         drop(camp);
     }));
-    let _ = child.kill();
-    let _ = child.wait();
+    child.cut();
 }
 
 type Events = futures::channel::mpsc::UnboundedReceiver<ShellEvent>;
@@ -143,7 +135,7 @@ fn strip(line: &[u8]) -> String {
 
 /// Прокрутка Shell рядками без SGR.
 async fn scrollback(shell: &ShellHandle) -> Vec<String> {
-    let (lines, _) = shell.lines(0, 1000).await.unwrap();
+    let lines = shell.lines(0, 1000).await.unwrap().lines;
     lines.iter().map(|line| strip(line).trim_end().to_string()).collect()
 }
 
@@ -153,10 +145,12 @@ fn spec(dir: &Path) -> ShellSpec {
 
 /// Прихований `cd` у каталог `path`, як його шле панель (PT-3.25):
 /// `Panel.open` і конвеєром `hide` з його `Dir`, без очікування між ними.
-async fn hide(host: &mc_session::Host, shell: &ShellHandle, path: &Path) -> HideOutcome {
+fn hide(host: &mc_session::Host, shell: &ShellHandle, path: &Path) -> impl std::future::Future<Output = HideOutcome> + use<> {
+    // Запит іде в мить виклику (call-order CO-1.1): порядок `hide` і
+    // наступних викликів — порядок викликів, а не опитувань.
     let opened = host.panel().open(&mc_vfs::VfsPath::Local(path.to_path_buf()), true);
     let hidden = shell.hide(&opened.object);
-    futures::join!(opened.reply, hidden).1
+    async move { futures::join!(opened.reply, hidden).1 }
 }
 
 /// Простий `.bashrc`: запрошення без зайвого, історія сесії — як є.
@@ -166,7 +160,7 @@ const PLAIN: &str = "PS1='$ '\n";
 /// `finished` з кодом і межами й лягає в історію валізи вже розширеною;
 /// службова команда видна в прокрутці, але не в історії; прихований `cd`
 /// міняє каталог, не лишає рядків, не міняє `$?` і не лягає в історію;
-/// `cd x && true` дає запрошення з новим каталогом; Ctrl+D закриває Shell.
+/// `cd x && true` дає запрошення з новим каталогом; Ctl-d закриває Shell.
 #[test]
 fn команди_мостом_історія_і_прихований_cd() {
     with_host(PLAIN, None, async |host, home| {
@@ -243,7 +237,7 @@ fn команди_мостом_історія_і_прихований_cd() {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, mc_session::shell::ShellState::Free);
         assert_eq!(list[0].dir.canonicalize().unwrap(), dir.canonicalize().unwrap());
-        // Ctrl+D на порожньому Prompt закриває Shell.
+        // Ctl-d на порожньому Prompt закриває Shell.
         shell.eof().await;
         let exited = event_where(&mut events, 10_000, |e| matches!(e, ShellEvent::Exited(_))).await;
         assert!(matches!(exited, Some(ShellEvent::Exited(0))), "{exited:?}");
@@ -310,10 +304,10 @@ fn набране_наперед_доповнення_і_запити() {
         let list = host.shells().list().await.unwrap();
         assert_eq!((list[0].state, list[0].last.line.as_str(), list[0].last.finished), (mc_session::shell::ShellState::Busy, "sleep 2", None));
         // Зайнятий закривається лише силою.
-        assert!(shell.close(false).await, "зайнятий — без force не закривається");
+        assert!(shell.close(false).await.unwrap(), "зайнятий — без force не закривається");
         finished(&mut events).await;
         prompt(&mut events).await;
-        assert!(!shell.close(false).await);
+        assert!(!shell.close(false).await.unwrap());
         let exited = event_where(&mut events, 10_000, |e| matches!(e, ShellEvent::Exited(_))).await;
         assert!(exited.is_some(), "{exited:?}");
     });
@@ -439,7 +433,7 @@ fn рядковий_prompt_command_і_ls_у_колонки() {
                 None => panic!("ls не скінчився"),
             }
         }
-        let (lines, _) = run.lines(0, 50).await.unwrap();
+        let lines = run.lines(0, 50).await.unwrap().lines;
         let text: Vec<String> = lines.iter().map(|l| strip(l).trim_end().to_string()).filter(|l| !l.is_empty()).collect();
         assert!(text.len() < 12 && text.first().is_some_and(|l| l.matches("file-").count() > 1), "ls не в колонки: {text:?}");
     });
@@ -700,23 +694,23 @@ fn big_paste() -> Vec<u8> {
     out
 }
 
-/// PT-10.8 (PT-2.38, PT-2.39): Ctrl+C на `sleep 100` — `SIGINT`, код 130;
-/// програма в сирому режимі отримує Ctrl+C байтом 0x03; вставка, більша за
+/// PT-10.8 (PT-2.38, PT-2.39): Ctl-c на `sleep 100` — `SIGINT`, код 130;
+/// програма в сирому режимі отримує Ctl-c байтом 0x03; вставка, більша за
 /// буфер pty, програмі, що спершу спить, доходить цілою й по порядку; поки
-/// pty повний і запис потоку стоїть, Ctrl+C перериває програму.
+/// pty повний і запис потоку стоїть, Ctl-c перериває програму.
 #[test]
 fn ввід_потоком_і_ctrl_c() {
     with_host(PLAIN, None, async |host, home| {
         let (shell, _, mut events) = host.shells().open(&spec(&home)).await.unwrap();
         prompt(&mut events).await;
         let interrupt = || shell.signal(mc_session::run::Signal::Interrupt);
-        // Ctrl+C — сигнал.
+        // Ctl-c — сигнал.
         started(&shell, &mut events, "sleep 100").await;
         smol::Timer::after(std::time::Duration::from_millis(300)).await;
         interrupt().await;
         assert_eq!(finished_within(&mut events, 5_000).await, Some(130), "sleep не перервано");
         prompt(&mut events).await;
-        // Сирий режим: Ctrl+C — байт.
+        // Сирий режим: Ctl-c — байт.
         started(&shell, &mut events, "stty raw -echo; dd bs=1 count=1 2>/dev/null | od -An -tx1 > ~/raw.out; stty sane").await;
         smol::Timer::after(std::time::Duration::from_millis(500)).await;
         interrupt().await;
@@ -731,7 +725,7 @@ fn ввід_потоком_і_ctrl_c() {
         assert_eq!(code, Some(0));
         prompt(&mut events).await;
         assert!(std::fs::read(home.join("paste.out")).unwrap() == paste, "вставка не ціла");
-        // Pty повний, запис потоку стоїть — Ctrl+C не чекає за ним.
+        // Pty повний, запис потоку стоїть — Ctl-c не чекає за ним.
         started(&shell, &mut events, "sleep 100").await;
         let writes = futures::future::join_all(paste.chunks(4096).map(|chunk| shell.input(chunk)));
         let stuck = async {
@@ -740,7 +734,7 @@ fn ввід_потоком_і_ctrl_c() {
             finished_within(&mut events, 3_000).await
         };
         let (_, code) = futures::join!(writes, stuck);
-        assert_eq!(code, Some(130), "Ctrl+C чекав за потоком вводу");
+        assert_eq!(code, Some(130), "Ctl-c чекав за потоком вводу");
         prompt(&mut events).await;
     });
 }
@@ -792,6 +786,62 @@ fn рядок_без_команди_notrun() {
     });
 }
 
+/// R-28 (SL-4.2, SL-4.6): невдале розширення історії, `!!:p` і
+/// `histverify` у `.bashrc` — bash не виконує рядка й не дає мітки `C`;
+/// хід кінчається `notRun`, і Shell не висить.
+#[test]
+fn розширення_історії_без_виконання_не_вішає_shell() {
+    let bashrc = "PS1='$ '\nshopt -s histverify histreedit\n";
+    with_host(bashrc, None, async |host, home| {
+        let (shell, _, mut events) = host.shells().open(&spec(&home)).await.unwrap();
+        prompt(&mut events).await;
+        run(&shell, &mut events, "echo first", false).await;
+        for line in ["!nosuchevent", "!!:p"] {
+            let outcome = smol::future::or(async { Some(shell.command(line, false).await) }, async {
+                smol::Timer::after(std::time::Duration::from_secs(10)).await;
+                None
+            })
+            .await;
+            match outcome {
+                Some(CommandOutcome::NotRun { .. }) => {}
+                other => panic!("{line:?}: {other:?}"),
+            }
+        }
+        // `!!` з мосту при `histverify` людини виконується одразу.
+        let (code, ..) = run(&shell, &mut events, "!!", false).await;
+        assert_eq!(code, 0);
+    });
+}
+
+/// R-135 (SL-3.8): рядок, на якому bash чекає
+/// продовження (PS2), а перевірка повноти визнала повним, — хід без мітки;
+/// Ctl-c доходить до bash, і хід кінчається `notRun`, а Shell вільний.
+#[test]
+fn продовження_ps2_перериває_ctrl_c() {
+    with_host(PLAIN, None, async |host, home| {
+        let (shell, _, mut events) = host.shells().open(&spec(&home)).await.unwrap();
+        prompt(&mut events).await;
+        let line = "echo \"$(echo 'a\"b')\" \\";
+        let outcome = shell.command(line, false);
+        let interrupt = async {
+            smol::Timer::after(std::time::Duration::from_millis(500)).await;
+            shell.signal(mc_session::run::Signal::Interrupt).await;
+            smol::Timer::after(std::time::Duration::from_secs(15)).await;
+        };
+        match smol::future::or(async { Some(outcome.await) }, async {
+            interrupt.await;
+            None
+        })
+        .await
+        {
+            Some(CommandOutcome::NotRun { .. } | CommandOutcome::Started(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        let (code, ..) = run(&shell, &mut events, "echo free", false).await;
+        assert_eq!(code, 0);
+    });
+}
+
 /// R-15, R-16, R-99: `hide` і одразу `command` — команда виконується після
 /// нового запрошення; два `hide` поспіль — відповіді в порядку, кожна зі
 /// своїм каталогом, і подій `prompt` нема.
@@ -838,6 +888,16 @@ fn логічний_каталог() {
             HideOutcome::Done { entered: true, prompt } => assert_eq!(prompt.cwd, link),
             other => panic!("{other:?}"),
         }
+        // Той самий каталог під іншим ім'ям: ім'я — те, що просили, і
+        // «увійшов» — за текстом (PC-7.1, R-129); і назад.
+        match hide(&host, &shell, &real).await {
+            HideOutcome::Done { entered: true, prompt } => assert_eq!(prompt.cwd, real),
+            other => panic!("{other:?}"),
+        }
+        match hide(&host, &shell, &link).await {
+            HideOutcome::Done { entered: true, prompt } => assert_eq!(prompt.cwd, link),
+            other => panic!("{other:?}"),
+        }
         // Каталог, якого нема, не відкривається: `noDir`, bash на місці
         // (PT-3.24).
         assert!(matches!(hide(&host, &shell, &home.join("nowhere")).await, HideOutcome::Refused(Refused::NoDir)));
@@ -858,6 +918,22 @@ fn логічний_каталог() {
         assert_eq!(prompt(&mut events).await, gone, "видалений каталог — той самий логічний шлях");
         let list = host.shells().list().await.unwrap();
         assert_eq!(list[0].dir, gone);
+    });
+}
+
+/// PC-8, R-130, R-279: людина вимкнула `promptvars` — мітки тримаються,
+/// команда мостом має початок, кінець і нове запрошення.
+#[test]
+fn promptvars_вимкнено() {
+    with_host("PS1='$ '\nshopt -u promptvars\n", None, async |host, home| {
+        let (shell, _, mut events) = host.shells().open(&spec(&home)).await.unwrap();
+        prompt(&mut events).await;
+        assert!(cmd(&shell, "true", false).await);
+        finished(&mut events).await;
+        assert_eq!(prompt(&mut events).await, home);
+        assert!(cmd(&shell, "cd /", false).await);
+        finished(&mut events).await;
+        assert_eq!(prompt(&mut events).await, PathBuf::from("/"));
     });
 }
 
@@ -950,7 +1026,7 @@ fn мітка_перед_альтернативним_екраном() {
         assert_eq!(code, 0);
         // Між командами — рядок запрошення з командою, як між першими двома.
         assert_eq!((line, from3, to3), (to2 + (from2 - to1), to2 + (from2 - to1), to2 + (from2 - to1) + 1), "межі виводу після альтернативного екрана");
-        let (lines, _) = shell.lines(from3 as u32, 1).await.unwrap();
+        let lines = shell.lines(from3, 1).await.unwrap().lines;
         assert_eq!(lines.iter().map(|l| strip(l).trim_end().to_string()).collect::<Vec<_>>(), ["b"], "рядок виводу");
     });
 }
@@ -1039,31 +1115,24 @@ fn shell_не_стартував() {
 fn bash_нема() {
     let root = common::Scratch::new("shell");
     let home = home(root.path(), PLAIN, None);
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
-        .arg("attach")
+    let mut child = common::enter(std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
+        .arg("ensure")
         .env("HOME", &home)
         .env("PATH", "/nonexistent")
         .env("ZMC_TMPDIR", root.path().join("run"))
-        .env("XDG_STATE_HOME", root.path().join("state"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .env("XDG_STATE_HOME", root.path().join("state")), None);
     let executor = smol::LocalExecutor::new();
     smol::block_on(executor.run(async {
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+        let (connection, driver) = child.connection();
         executor.spawn(driver).detach();
         let camp = mc_session::CampLink::hello(connection, "").await.unwrap();
-        let taken = camp.take(mc_session::Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = camp.take(mc_session::Take::New, 1).await.unwrap();
         let opened = taken.host.shells().open(&spec(&home)).await;
         assert!(matches!(opened, Err(mc_vfs::VfsError::NotFound)), "{:?}", opened.map(|(_, id, _)| id));
         taken.host.close().await.unwrap();
         drop(camp);
     }));
-    let _ = child.kill();
-    let _ = child.wait();
+    child.cut();
 }
 
 /// R-106, PT-3.14: команда скінчилась без приймача (з'єднання обірвано) —
@@ -1075,26 +1144,18 @@ fn знімок_після_обриву() {
     let home = home(root.path(), PLAIN, None);
     let spawn = |resume: Option<u64>| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        if let Some(resume) = resume {
-            command.arg(resume.to_string());
-        }
+        command.arg("ensure");
         command
             .env("HOME", &home)
             .env("ZMC_TMPDIR", root.path().join("run"))
             .env("XDG_STATE_HOME", root.path().join("state"))
             .env_remove("PROMPT_COMMAND")
-            .env_remove("HISTFILE")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+            .env_remove("HISTFILE");
+        common::enter(&mut command, resume)
     };
     let executor = smol::LocalExecutor::new();
-    let connect = async |child: &mut std::process::Child| {
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+    let connect = async |child: &mut common::Wire| {
+        let (connection, driver) = child.connection();
         executor.spawn(driver).detach();
         mc_session::CampLink::hello(connection, "").await.unwrap()
     };
@@ -1102,7 +1163,7 @@ fn знімок_після_обриву() {
     let mut second = None;
     smol::block_on(executor.run(async {
         let camp = connect(&mut first).await;
-        let taken = camp.take(mc_session::Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = camp.take(mc_session::Take::New, 1).await.unwrap();
         let session = taken.id;
         let (shell, shell_id, mut events) = taken.host.shells().open(&spec(&home)).await.unwrap();
         prompt(&mut events).await;
@@ -1115,14 +1176,13 @@ fn знімок_після_обриву() {
         // Opsbox його взяв: дати дійти.
         smol::Timer::after(std::time::Duration::from_millis(300)).await;
         // Обрив посеред команди.
-        first.kill().unwrap();
-        first.wait().unwrap();
+        first.cut();
         drop((camp, taken.host, shell, events));
         smol::Timer::after(std::time::Duration::from_secs(3)).await;
         let mut child = spawn(Some(session));
         let camp = connect(&mut child).await;
         second = Some(child);
-        let taken = camp.take(mc_session::Take::Resume(session), 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = camp.take(mc_session::Take::Resume(session), 1).await.unwrap();
         let list = taken.host.shells().list().await.unwrap();
         assert_eq!((list[0].last.number, list[0].last.finished.map(|f| f.0)), (number, Some(0)));
         let (_shell, mut events) = taken.host.shells().get(shell_id).await.unwrap();
@@ -1133,10 +1193,9 @@ fn знімок_після_обриву() {
         );
         taken.host.close().await.unwrap();
     }));
-    let _ = first.kill();
-    if let Some(mut child) = second {
-        let _ = child.kill();
-        let _ = child.wait();
+    first.cut();
+    if let Some(child) = second {
+        child.cut();
     }
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -1230,7 +1289,35 @@ fn ввід_у_першу_мить_по_порядку() {
                 prompt(&mut events).await;
                 assert_in_order(&std::fs::read(home.join(&out)).unwrap(), &want, &format!("cat одразу після Shells.get, коло {round}.{again}"));
             }
-            shell.close(true).await;
+            shell.close(true).await.unwrap();
         }
+    });
+}
+
+/// R-33: Shell, закритий людиною ще до першого запрошення, — `exited`, а не
+/// невдалий старт: вікно йде звичайним шляхом закриття (PT-3.21).
+#[test]
+fn закритий_на_старті_shell_виходить() {
+    with_host("sleep 30\n", None, async |host, home| {
+        let (shell, _, mut events) = host.shells().open(&spec(&home)).await.unwrap();
+        // `.bashrc` ще спить: bash стартує.
+        let _ = next(&mut events, 500).await;
+        assert!(!shell.close(false).await.unwrap(), "Shell, що стартує, не зайнятий");
+        let end = event_where(&mut events, 10_000, |e| matches!(e, ShellEvent::Failed(_) | ShellEvent::Exited(_))).await;
+        assert!(matches!(end, Some(ShellEvent::Exited(_))), "{end:?}");
+    });
+}
+
+/// R-136: Shell у каталозі-симлінку стартує з логічним шляхом — перше
+/// запрошення несе його, а не ціль симлінка (PT-3.10).
+#[test]
+fn старт_у_логічному_каталозі() {
+    with_host(PLAIN, None, async |host, home| {
+        let real = home.join("real");
+        let link = home.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (_shell, _, mut events) = host.shells().open(&spec(&link)).await.unwrap();
+        assert_eq!(prompt(&mut events).await, link);
     });
 }

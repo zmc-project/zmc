@@ -29,6 +29,11 @@ pub(crate) struct DocLink {
     unreadable: Option<String>,
     /// Збережена версія, яку вже застосовано.
     saved: Option<clock::Global>,
+    /// «Не звіряти час зміни» наступним записом (`Save anyway?` → Yes, файл
+    /// щойно записало злиття): стан документа, а не редактора, що його
+    /// показує, — запис іде з будь-якого тіла екрана (screen-state SS-2.1,
+    /// R-10).
+    pub skip_mtime_check: bool,
     _edits: gpui::Subscription,
     _events: gpui::Task<()>,
 }
@@ -117,7 +122,7 @@ impl McShell {
         cx: &mut Context<Self>,
     ) -> gpui::Task<anyhow::Result<LoadedDoc>> {
         let (Some(host), Some(key)) = (self.quiet(), key) else {
-            return gpui::Task::ready(Err(anyhow::anyhow!(crate::link::NOT_READY)));
+            return gpui::Task::ready(Err(anyhow::anyhow!(self.link.absent_text())));
         };
         let open = host.open_document(key, fallback, size_limit);
         Self::load_opened(file, open, cx)
@@ -135,7 +140,7 @@ impl McShell {
         cx: &mut Context<Self>,
     ) -> gpui::Task<anyhow::Result<LoadedDoc>> {
         let (Some(host), Some(key)) = (self.quiet(), key) else {
-            return gpui::Task::ready(Err(anyhow::anyhow!(crate::link::NOT_READY)));
+            return gpui::Task::ready(Err(anyhow::anyhow!(self.link.absent_text())));
         };
         let open = host.open_document(key, fallback, size_limit);
         Self::load_opened_as(file, open, true, cx)
@@ -173,7 +178,7 @@ impl McShell {
                     LineBreaks::Unix | LineBreaks::Mac => language::LineEnding::Unix,
                 },
                 cr_breaks: state.line_breaks == LineBreaks::Mac,
-                charset: state.charset.as_deref().and_then(mc_editor::Charset::named),
+                charset: state.charset.as_deref().and_then(|name| mc_editor::Charset::named(name).ok().flatten()),
                 saved: state.saved.clone(),
             };
             let load = this.update(cx, |_, cx| {
@@ -202,8 +207,8 @@ impl McShell {
         let Some(file) = self.file_by_id(screen) else {
             return;
         };
-        let editor = file.editor().or(match file.view() {
-            Some(FileView::Source(state)) => Some(state.as_ref()),
+        let editor = file.editor().or(match file.shown_view() {
+            Some(FileView::Whole(state)) => Some(state.as_ref()),
             _ => None,
         });
         if editor.is_none() {
@@ -230,8 +235,8 @@ impl McShell {
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         let file = self.file_by_id(screen)?;
-        let editor = file.editor().or(match file.view() {
-            Some(FileView::Source(state)) => Some(state.as_ref()),
+        let editor = file.editor().or(match file.shown_view() {
+            Some(FileView::Whole(state)) => Some(state.as_ref()),
             _ => None,
         });
         let buffer = editor.and_then(|editor| editor.buffer_entity(cx))?;
@@ -260,7 +265,7 @@ impl McShell {
             }
         });
         mirror.set_source(std::rc::Rc::new(BufferSource { shell: cx.entity().downgrade(), cx: cx.to_async(), link: id }));
-        let link = DocLink { id, mirror, writable, shared: false, unreadable: None, saved: None, _edits: edits, _events: task };
+        let link = DocLink { id, mirror, writable, shared: false, unreadable: None, saved: None, skip_mtime_check: false, _edits: edits, _events: task };
         // Пункт екрана тримає `open` (SO-4.2): нова репліка того самого
         // пункту стару в Opsbox уже замінила.
         if let Some(file) = self.file_by_id_mut(screen) {
@@ -269,14 +274,14 @@ impl McShell {
         Some(id)
     }
 
-    /// Ctrl+Z (`EditUndo`): Undo історії документа активного редактора
+    /// Ctl-z (`EditUndo`): Undo історії документа активного редактора
     /// (DJ-3.1). Редактор без документа (переглядач різниць тощо) — своя
     /// історія Zed.
     pub(crate) fn edit_undo(&mut self, _: &EditUndo, window: &mut Window, cx: &mut Context<Self>) {
         self.undo_step(false, window, cx);
     }
 
-    /// Ctrl+Shift+Z (`EditRedo`).
+    /// Ctl-Z (`EditRedo`).
     pub(crate) fn edit_redo(&mut self, _: &EditRedo, window: &mut Window, cx: &mut Context<Self>) {
         self.undo_step(true, window, cx);
     }
@@ -398,12 +403,12 @@ impl McShell {
             LineBreaks::Windows => 2,
             LineBreaks::Mac => 3,
         };
-        let charset = charset.as_deref().and_then(mc_editor::Charset::named);
+        let charset = charset.as_deref().and_then(|name| mc_editor::Charset::named(name).ok().flatten());
         let Some(file) = self.doc_screen(id) else { return };
         if let Some(editor) = file.editor() {
             editor.take_format(charset.clone(), lb, cx);
         }
-        if let Some(FileView::Source(state)) = file.view() {
+        if let Some(FileView::Whole(state)) = file.view() {
             state.take_format(charset, lb, cx);
         }
     }

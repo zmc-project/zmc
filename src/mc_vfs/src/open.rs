@@ -387,59 +387,78 @@ pub async fn archive_index(file: &VfsPath) -> VfsResult<(Arc<Vec<crate::ArchiveE
     Ok((archive.index.clone(), archive.truncated.clone()))
 }
 
-/// Відкритий документ `file` (MD-10.1). Каталог панелі (`refresh`) бере
-/// документ, яким він є зараз: незмінений не розбирається вдруге, змінений
-/// — заново. Решта — stat, читання, запис і вирізання розділу — працює з
-/// тим знімком, який людина бачила в панелі (DR-171): інакше розділ «03
-/// VFS» тихо став би іншим шматком зміненого документа, а перевірка MD-9.2
-/// нічого б не помітила.
-pub(crate) async fn open_markdown(file: &VfsPath, refresh: bool) -> VfsResult<Arc<OpenMarkdown>> {
-    let current = if refresh { Some(Box::pin(crate::metadata(file, true)).await?) } else { None };
-    let wanted = current.as_ref().map(Stamp::of);
-    let accept = |obj: &Obj| matches!(obj, Obj::Markdown(m) if wanted.is_none_or(|stamp| m.stamp == stamp));
-    let build = || async {
-        let meta = match &current {
-            Some(meta) => meta.clone(),
-            None => Box::pin(crate::metadata(file, true)).await?,
-        };
-        let doc = Arc::new(Box::pin(crate::read_all(file)).await?);
-        let index = Arc::new(crate::markdown::index(&doc).map_err(|_| VfsError::Io("Document is not UTF-8".into()))?);
-        Ok(Obj::Markdown(Arc::new(OpenMarkdown { stamp: Stamp::of(&meta), meta, doc, index })))
-    };
+/// Документ, прочитаний із файла зараз: відбиток `meta` — узятий до
+/// читання, тож зміна посеред читання дасть відбиток, що не збігається з
+/// файлом, а не знімок чужих байтів під своїм відбитком.
+async fn read_markdown(file: &VfsPath, meta: Meta) -> VfsResult<Arc<OpenMarkdown>> {
+    let doc = Arc::new(Box::pin(crate::read_all(file)).await?);
+    let index = Arc::new(crate::markdown::index(&doc).map_err(|_| VfsError::Io("Document is not UTF-8".into()))?);
+    Ok(Arc::new(OpenMarkdown { stamp: Stamp::of(&meta), meta, doc, index }))
+}
+
+/// Знімок документа `file` у реєстрі; нема — документ, яким він є зараз
+/// (MD-10.1). Відбиток файла цей виклик не звіряє: знімок — те, що людина
+/// бачила в панелі, і stat, перегляд, правка й вирізання розділу працюють із
+/// ним (DR-171). Оновлює знімок лише панель (`markdown_shown`, SPEC
+/// section-write SW-2.1).
+pub(crate) async fn markdown_snapshot(file: &VfsPath) -> VfsResult<Arc<OpenMarkdown>> {
+    let accept = |obj: &Obj| matches!(obj, Obj::Markdown(_));
+    let build = || async { Ok(Obj::Markdown(read_markdown(file, Box::pin(crate::metadata(file, true)).await?).await?)) };
     match open_object(markdown_key(file), accept, build).await? {
         Obj::Markdown(doc) => Ok(doc),
         Obj::Archive(_) => Err(VfsError::Unsupported),
     }
 }
 
-/// Документ і індекс, які бачила людина, — лише якщо документ відтоді не
-/// змінився (MD-9.2). Знімка нема чи документ інший — `Document has
-/// changed`, і нічого не пишеться.
-pub(crate) async fn markdown_unchanged(file: &VfsPath) -> VfsResult<Arc<OpenMarkdown>> {
+/// Документ `file`, який зараз покаже панель: незмінений не розбирається
+/// вдруге, змінений — заново, і знімок реєстру стає ним (MD-10.1). Кличе
+/// лише каталог панелі (`read_dir_shown`).
+pub(crate) async fn markdown_shown(file: &VfsPath) -> VfsResult<Arc<OpenMarkdown>> {
     let meta = Box::pin(crate::metadata(file, true)).await?;
-    let known = registry().lock().ok().and_then(|registry| match registry.get(&markdown_key(file)) {
-        Some(State::Open { weak, .. }) => weak.upgrade(),
-        _ => None,
-    });
-    match known {
-        Some(Obj::Markdown(doc)) if doc.stamp == Stamp::of(&meta) => Ok(doc),
-        _ => Err(VfsError::Io("Document has changed".into())),
+    let wanted = Stamp::of(&meta);
+    let accept = |obj: &Obj| matches!(obj, Obj::Markdown(m) if m.stamp == wanted);
+    let build = || async { Ok(Obj::Markdown(read_markdown(file, meta.clone()).await?)) };
+    match open_object(markdown_key(file), accept, build).await? {
+        Obj::Markdown(doc) => Ok(doc),
+        Obj::Archive(_) => Err(VfsError::Unsupported),
     }
 }
 
-/// Знімок документа, який бачила людина (TS-7.2): з реєстру, а нема —
-/// щойно прочитаний. Його тримає той, хто писатиме документ (ціль розділу,
-/// `Joint`), тож LRU чи Free VFSs now до запису його не забирають.
-pub(crate) async fn markdown_snapshot(file: &VfsPath) -> VfsResult<Arc<OpenMarkdown>> {
-    let known = registry().lock().ok().and_then(|registry| match registry.get(&markdown_key(file)) {
-        Some(State::Open { weak, .. }) => weak.upgrade(),
+/// Знімок у реєстрі, не чіпаючи ні LRU, ні знімка.
+fn registered(file: &VfsPath) -> Option<Arc<OpenMarkdown>> {
+    let registry = registry().lock().ok()?;
+    match registry.get(&markdown_key(file)) {
+        Some(State::Open { weak: WeakObj::Markdown(doc), .. }) => doc.upgrade(),
         _ => None,
-    });
-    match known {
-        Some(Obj::Markdown(doc)) => Ok(doc),
-        _ => open_markdown(file, false).await,
     }
 }
+
+/// Документ і індекс, які бачила людина, — лише якщо документ відтоді не
+/// змінився (MD-9.2). Знімка нема чи документ інший — `Document has
+/// changed`, і нічого не пишеться. Для F6 і F8: їхні імена — з каталогу
+/// панелі, тобто зі знімка реєстру.
+pub(crate) async fn markdown_unchanged(file: &VfsPath) -> VfsResult<Arc<OpenMarkdown>> {
+    let meta = Box::pin(crate::metadata(file, true)).await?;
+    match registered(file) {
+        Some(doc) if doc.stamp == Stamp::of(&meta) => Ok(doc),
+        _ => Err(VfsError::Io(DOCUMENT_CHANGED.into())),
+    }
+}
+
+/// Документ для запису розділу (SPEC section-write SW-1.2): знімок
+/// реєстру — квитки писців узято з нього, — а нема (LRU, Free VFSs now,
+/// простій) — документ, прочитаний для цього запису. Прочитаний у реєстр не
+/// кладеться: знімок панелі лишається тим, що людина бачила.
+pub(crate) async fn markdown_current(file: &VfsPath) -> VfsResult<Arc<OpenMarkdown>> {
+    match registered(file) {
+        Some(doc) => Ok(doc),
+        None => read_markdown(file, Box::pin(crate::metadata(file, true)).await?).await,
+    }
+}
+
+/// Відмова запису документа, зміненого відтоді, як людина його бачила
+/// (MD-9.2).
+pub(crate) const DOCUMENT_CHANGED: &str = "Document has changed";
 
 impl OpenMarkdown {
     /// Документ на диску досі той, що в знімку (MD-9.2): інакше — `Document
@@ -449,7 +468,7 @@ impl OpenMarkdown {
         if Stamp::of(&meta) == self.stamp {
             Ok(())
         } else {
-            Err(VfsError::Io("Document has changed".into()))
+            Err(VfsError::Io(DOCUMENT_CHANGED.into()))
         }
     }
 }
@@ -566,9 +585,10 @@ pub fn free_archives() {
 }
 
 /// Звільняє архіви, що простояли `ARCHIVE_IDLE` на мить `now`, незакріплені
-/// й не зайняті. Документ Markdown простоєм не звільняється (EN-1.4): його
-/// знімок не відбудовується зворотним записом, і звільнений дав би хибне
-/// «Document has changed».
+/// й не зайняті. Документ Markdown простоєм не звільняється (EN-1.4): простій
+/// звільняє диск і пам'ять копій архівів, а знімок документа — лише байти
+/// документа, яких LRU і так тримає не більше восьми; запису розділу знімок
+/// не потрібен (квиток писця, SPEC section-write SW-1.2).
 pub(crate) fn sweep_idle(now: Instant) {
     let held = held();
     if let Ok(mut registry) = registry().lock() {
@@ -769,8 +789,8 @@ mod tests {
         assert!(!is_open(&file));
     }
 
-    /// EN-1.4: документ Markdown простоєм не звільняється — зворотний запис
-    /// копії розділу через 6 хв без панелі не каже «Document has changed».
+    /// EN-1.4: документ Markdown простоєм не звільняється, і зворотний запис
+    /// копії розділу через 6 хв без панелі пише за своїм квитком.
     #[test]
     fn документ_простоєм_не_звільняється() {
         let _serial = IDLE_TESTS.lock().unwrap_or_else(|err| err.into_inner());
@@ -782,7 +802,8 @@ mod tests {
         let names = crate::block_on(crate::read_dir(&root)).unwrap();
         sweep_idle(Instant::now() + ARCHIVE_IDLE * 2);
         let section = VfsPath::Markdown { file: Box::new(file), inner: names[0].name.to_string_lossy().into_owned() };
-        crate::block_on(crate::write_all(&section, "новий\n".as_bytes().to_vec())).unwrap();
+        let seen = Stamp::of(&names[0].meta);
+        crate::block_on(crate::write_all(&section, "новий\n".as_bytes().to_vec(), Some(seen))).unwrap();
         assert!(std::fs::read_to_string(&doc).unwrap().contains("новий"));
     }
 

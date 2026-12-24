@@ -105,10 +105,7 @@ where
 impl McShell {
     fn text_viewer_by_id(&mut self, id: u64) -> Option<&mut Viewer> {
         self.all_screens_mut().find_map(|screen| match screen {
-            Screen::File(file) => match file.view_mut() {
-                Some(FileView::Text(viewer)) if viewer.id == id => Some(&mut **viewer),
-                _ => None,
-            },
+            Screen::File(file) => file.view_mut().and_then(FileView::viewer_mut).filter(|viewer| viewer.id == id),
             _ => None,
         })
     }
@@ -146,7 +143,7 @@ impl McShell {
                 let Some(origin) = file.view_origin() else {
                     continue;
                 };
-                let Some(FileView::Text(viewer)) = file.view_mut() else {
+                let Some(viewer) = file.view_mut().and_then(FileView::viewer_mut) else {
                     continue;
                 };
                 viewer.prefetch();
@@ -204,7 +201,7 @@ impl McShell {
     /// Екран з переглядачем `id`.
     fn viewer_screen_mut(&mut self, id: u64) -> Option<&mut crate::open::FileScreen> {
         self.all_screens_mut().find_map(|screen| match screen {
-            Screen::File(file) if matches!(file.view(), Some(FileView::Text(viewer)) if viewer.id == id) => Some(&mut **file),
+            Screen::File(file) if file.view().and_then(FileView::viewer).is_some_and(|viewer| viewer.id == id) => Some(&mut **file),
             _ => None,
         })
     }
@@ -213,12 +210,12 @@ impl McShell {
     /// знаходження `origin` конвеєром, без очікування.
     fn viewer_file(&mut self, id: u64, origin: &ViewOrigin, host: &mc_session::Session) -> Option<(ViewFile, u64)> {
         let next = self.session.viewer_link.generation + 1;
-        let screen = self.viewer_screen_mut(id)?;
-        if let Some(source) = screen.source.as_ref().filter(|source| source.viewer == id) {
+        let view = self.viewer_screen_mut(id)?.view_mut()?;
+        if let Some(source) = view.text_source().filter(|source| source.viewer == id) {
             return Some((source.file.clone(), source.generation));
         }
         let file = origin.find(host).object;
-        screen.source = Some(ViewSource { viewer: id, file: file.clone(), generation: next });
+        view.set_text_source(ViewSource { viewer: id, file: file.clone(), generation: next });
         self.session.viewer_link.generation = next;
         Some((file, next))
     }
@@ -249,14 +246,15 @@ impl McShell {
         let Some(screen) = self.viewer_screen_mut(id) else {
             return false;
         };
-        if screen.source.as_ref().is_none_or(|source| source.viewer != id || source.generation != generation) {
+        if screen.view().and_then(FileView::text_source).is_none_or(|source| source.viewer != id || source.generation != generation) {
             return false;
         }
         let Some((file, probe)) = refound else {
             return true;
         };
         let filter = screen.filter.is_some();
-        if let Some(FileView::Text(viewer)) = screen.view_mut() {
+        let Some(view) = screen.view_mut() else { return false };
+        if let Some(viewer) = view.viewer_mut() {
             if filter {
                 // Вивід фільтра росте: розмір кажуть події команди, а файл,
                 // ще порожній, — не файл без розміру.
@@ -266,7 +264,7 @@ impl McShell {
                 viewer.reload(probe.size, probe.head, probe.whole);
             }
         }
-        screen.source = Some(ViewSource { viewer: id, file, generation: next });
+        view.set_text_source(ViewSource { viewer: id, file, generation: next });
         self.session.viewer_link.generation = next;
         self.session.viewer_link.failed.retain(|(viewer, _)| *viewer != id);
         self.viewer_resume(id);
@@ -354,6 +352,39 @@ impl McShell {
         cx.notify();
     }
 
+    /// Перехід у показаному, чим би воно показувалось: «Goto» (F5) і рядок із
+    /// запиту на відкриття (збіг Find, посилання, `zmc-cmd`).
+    pub(crate) fn viewer_goto(&mut self, goto: crate::goto::Goto, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::goto::Goto;
+        if let Some(view) = self.active_markdown().cloned() {
+            view.update(cx, |view, cx| view.goto(goto, window, cx));
+            return;
+        }
+        // Вигляд вікна (FS-4.12, R-223): рядок — переходом вікна, відсоток і
+        // зміщення — переходом поза вікно; нове вікно стає верхом на початок
+        // рядка, у якому лежить ціль, як `mcview_bol`.
+        if self.active_text_viewer().is_none() {
+            let Some(size) = self.file().and_then(crate::views::FileScreen::win).map(|win| win.size) else {
+                // Вигляд над буфером (SS-2.7, R-87).
+                self.buffer_goto(goto, window, cx);
+                return;
+            };
+            match goto {
+                Goto::Percent(value) => self.window_goto_offset(size * value.min(100) / 100, None, window, cx),
+                Goto::Offset(value) => self.window_goto_offset(value.min(size), None, window, cx),
+                Goto::Line(_) => self.window_goto(goto, window, cx),
+                Goto::FromEnd(_) => {}
+            }
+            return;
+        }
+        match goto {
+            Goto::Percent(value) => self.viewer_step(move |viewer| viewer.goto_percent(value), cx),
+            Goto::Offset(value) => self.viewer_step(move |viewer| viewer.goto_offset_line(value), cx),
+            Goto::Line(value) => self.viewer_goto_line(value, cx),
+            Goto::FromEnd(_) => {}
+        }
+    }
+
     /// «Goto»: рядок рахує Opsbox на файлі переглядача, відсоток і зміщення
     /// — сам переглядач.
     pub(crate) fn viewer_goto_line(&mut self, line: u64, cx: &mut Context<Self>) {
@@ -366,14 +397,26 @@ impl McShell {
         };
         let shown = origin.shown();
         self.call_result(self.screen_target(), crate::call::Call::action().wait(),
-            move |host| on_view_file(Some(host), origin, file, move |file| file.line_offset(line)),
-            move |this, (offset, refound), cx| {
+            // Збій — частина відповіді: розбір нижче.
+            move |host| crate::call::in_reply(on_view_file(Some(host), origin, file, move |file| file.line_offset(line))),
+            move |this, asked, cx| {
+                let (offset, refound) = asked.value();
                 if !this.viewer_current(id, generation, refound) {
                     return;
                 }
                 match offset {
+                    // Opsbox рахує рядки за FO-3.3 (і самотній `\r`), а простий
+                    // переглядач рве лише на `\n` (I-18.3b): ціль — початок
+                    // показаного рядка, що її містить, а не місце після `\r`
+                    // посеред нього (R-221).
                     Ok(offset) if this.active_text_viewer().is_some_and(|viewer| viewer.id == id) => {
-                        this.viewer_step(move |viewer| viewer.goto_offset(offset), cx);
+                        this.viewer_step(
+                            move |viewer| {
+                                let start = viewer.line_start_of(offset);
+                                viewer.goto_offset(start);
+                            },
+                            cx,
+                        );
                     }
                     Ok(_) => {}
                     Err(err) => this.viewer_read_error("Goto", &shown, err, cx),

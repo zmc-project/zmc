@@ -12,7 +12,6 @@ use gpui::{
 
 /// Колір знака і тла клітинки — для виділення справжньою інверсією (B-082).
 pub type Colors = (Hsla, Hsla);
-use mc_text::char_width;
 
 /// Штрих виходить із клітинки ліворуч, праворуч, угору, вниз.
 const LEFT: u8 = 1;
@@ -57,6 +56,29 @@ pub struct Grid {
     /// Кольори клітинок: хто намалював знак чи тло; штрихи рамки кольорів
     /// не міняють.
     colors: Vec<Option<Colors>>,
+    /// Знаки нульової ширини, приєднані до знака клітинки (комбінувальні,
+    /// з'єднувачі, селектори): клітинка тримає кластер, тож текст сітки —
+    /// двійник екрана й для імен у NFD (I-4.25, R-127).
+    tails: Vec<Option<Box<str>>>,
+    /// Чиє протягування без Sht у клітинці (B-189, I-4.17e). Заливка поверх
+    /// (діалог) знімає.
+    own: Vec<DragOwner>,
+}
+
+/// Чиє протягування без Sht у клітинці.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DragOwner {
+    /// Вікна: протягування — виділення вікна, клік — на відпусканні.
+    #[default]
+    Window,
+    /// Елемента з власним жестом (термінал, Markdown; DR-455): натискання
+    /// йде йому одразу — програма в терміналі може забрати мишу, а Markdown
+    /// виділяє сам.
+    Gesture,
+    /// Елемента з власним виділенням (редактор, переглядач, поле вводу,
+    /// Prompt) і міткою: жест розпізнає вікно, клік — на відпусканні,
+    /// протягування — виділення елемента від точки до точки.
+    Select(u64),
 }
 
 impl Grid {
@@ -66,6 +88,35 @@ impl Grid {
             rows,
             cells: vec![Cell::Blank; cols * rows],
             colors: vec![None; cols * rows],
+            tails: vec![None; cols * rows],
+            own: vec![DragOwner::Window; cols * rows],
+        }
+    }
+
+    /// Чиє протягування без Sht у клітинці.
+    pub fn drag_owner(&self, row: usize, col: usize) -> DragOwner {
+        if row < self.rows && col < self.cols { self.own[row * self.cols + col] } else { DragOwner::Window }
+    }
+
+    /// Колонки, між якими в рядку `row` тягнеться суцільно той самий
+    /// власник, що в `col` (включно): поле вводу — від краю до краю.
+    pub fn owner_span(&self, row: usize, col: usize) -> (usize, usize) {
+        let owner = self.drag_owner(row, col);
+        let (mut left, mut right) = (col, col);
+        while left > 0 && self.drag_owner(row, left - 1) == owner {
+            left -= 1;
+        }
+        while right + 1 < self.cols && self.drag_owner(row, right + 1) == owner {
+            right += 1;
+        }
+        (left, right)
+    }
+
+    fn set_own(&mut self, top: isize, left: isize, bottom: isize, right: isize, own: DragOwner) {
+        for row in top.max(0)..=bottom.min(self.rows as isize - 1) {
+            for col in left.max(0)..=right.min(self.cols as isize - 1) {
+                self.own[row as usize * self.cols + col as usize] = own;
+            }
         }
     }
 
@@ -96,14 +147,32 @@ impl Grid {
                 && col > 0
             {
                 self.cells[index - 1] = Cell::Blank;
+                self.tails[index - 1] = None;
             }
             self.cells[index] = cell;
+            self.tails[index] = None;
+        }
+    }
+
+    /// Хвіст кластера клітинки: знаки нульової ширини після її знака.
+    pub fn tail(&self, row: usize, col: usize) -> &str {
+        if row < self.rows && col < self.cols { self.tails[row * self.cols + col].as_deref().unwrap_or_default() } else { "" }
+    }
+
+    /// Знак нульової ширини — до кластера клітинки `row`/`col`.
+    fn join(&mut self, row: isize, col: isize, ch: char) {
+        if row >= 0 && col >= 0 && (row as usize) < self.rows && (col as usize) < self.cols {
+            let index = row as usize * self.cols + col as usize;
+            let mut tail = self.tails[index].take().map(String::from).unwrap_or_default();
+            tail.push(ch);
+            self.tails[index] = Some(tail.into_boxed_str());
         }
     }
 
     fn add_line(&mut self, row: isize, col: isize, mask: u8) {
         if row >= 0 && col >= 0 && (row as usize) < self.rows && (col as usize) < self.cols {
             let index = row as usize * self.cols + col as usize;
+            self.tails[index] = None;
             self.cells[index] = match self.cells[index] {
                 Cell::Line(old) => Cell::Line(old | mask),
                 _ => Cell::Line(mask),
@@ -117,17 +186,21 @@ impl Grid {
             self.paint(row, col + c as isize, colors);
         }
         let mut used = 0usize;
-        for ch in text.chars() {
-            let w = char_width(ch);
-            if w == 0 {
-                continue;
-            }
+        // Клітинки — одним правилом (`column::cells`, Н4): знак і знаки
+        // нульової ширини після нього — одна клітинка.
+        for (cell, w) in mc_text::column::cells(text) {
+            let mut chars = cell.chars();
+            let Some(ch) = chars.next() else { continue };
+            let at = col + used as isize;
             if used + w > max_cols {
                 break;
             }
-            self.set(row, col + used as isize, Cell::Char(ch));
+            self.set(row, at, Cell::Char(ch));
+            for tail in chars {
+                self.join(row, at, tail);
+            }
             if w == 2 {
-                self.set(row, col + used as isize + 1, Cell::Wide);
+                self.set(row, at + 1, Cell::Wide);
             }
             used += w;
         }
@@ -168,6 +241,7 @@ impl Grid {
     }
 
     pub fn clear(&mut self, top: isize, left: isize, bottom: isize, right: isize, colors: Option<Colors>) {
+        self.set_own(top, left, bottom, right, DragOwner::Window);
         for row in top..=bottom {
             for col in left..=right {
                 self.set(row, col, Cell::Blank);
@@ -218,7 +292,10 @@ impl Grid {
             let mut line = String::new();
             for col in first..=last {
                 match self.get(row, col) {
-                    Cell::Char(ch) => line.push(ch),
+                    Cell::Char(ch) => {
+                        line.push(ch);
+                        line.push_str(self.tail(row, col));
+                    }
                     Cell::Wide => {}
                     Cell::Blank | Cell::Line(_) => line.push(' '),
                 }
@@ -231,14 +308,19 @@ impl Grid {
     /// Рядок `row` від колонки `first` до `last` включно так, як його видно:
     /// лінії — гліфами псевдографіки, друга половина широкого — нічим.
     pub fn row_text(&self, row: usize, first: usize, last: usize) -> String {
-        (first..=last)
-            .filter_map(|col| match self.get(row, col) {
-                Cell::Blank => Some(' '),
-                Cell::Char(ch) => Some(ch),
-                Cell::Wide => None,
-                Cell::Line(mask) => Some(glyph(mask)),
-            })
-            .collect()
+        let mut out = String::new();
+        for col in first..=last {
+            match self.get(row, col) {
+                Cell::Blank => out.push(' '),
+                Cell::Char(ch) => {
+                    out.push(ch);
+                    out.push_str(self.tail(row, col));
+                }
+                Cell::Wide => {}
+                Cell::Line(mask) => out.push(glyph(mask)),
+            }
+        }
+        out
     }
 
     /// Знімок для звірки з MC: лінії подаються гліфами псевдографіки.
@@ -249,7 +331,10 @@ impl Grid {
             for col in 0..self.cols {
                 match self.get(row, col) {
                     Cell::Blank => line.push(' '),
-                    Cell::Char(ch) => line.push(ch),
+                    Cell::Char(ch) => {
+                        line.push(ch);
+                        line.push_str(self.tail(row, col));
+                    }
                     Cell::Wide => {}
                     Cell::Line(mask) => line.push(glyph(mask)),
                 }
@@ -297,6 +382,23 @@ enum Op {
     Text(Bounds<Pixels>, String, Option<Colors>),
     Stroke(Bounds<Pixels>),
     Fill(Bounds<Pixels>, Option<Colors>),
+    /// Рядки чужого елемента (тіло редактора Zed): заливка бокса, далі
+    /// рядок за рядком із кроком `pitch` (grid-twin GT-1.2).
+    Lines(Bounds<Pixels>, Vec<String>, Pixels, Colors),
+    /// Клітинки термінала: рядок, колонка, знак, ширина, кольори; бокс
+    /// заливається кольорами тла термінала (GT-1.1).
+    Cells(Bounds<Pixels>, Vec<RecordedCell>, Colors),
+    /// Елемент із власним протягуванням без Sht (`Grid::drag_owner`).
+    Own(Bounds<Pixels>, DragOwner),
+}
+
+/// Клітинка термінала для сітки: рядок і колонка від кута елемента.
+pub struct RecordedCell {
+    pub row: usize,
+    pub column: usize,
+    pub text: String,
+    pub width: usize,
+    pub colors: Colors,
 }
 
 /// Записи поточного кадру і зведена сітка попереднього.
@@ -351,6 +453,14 @@ impl ScreenRecorder {
         (y - self.origin.y) / self.line_height
     }
 
+    fn fill(&self, grid: &mut Grid, b: &Bounds<Pixels>, colors: Option<Colors>) {
+        let left = self.col_of(b.origin.x).round() as isize;
+        let right = self.col_of(b.origin.x + b.size.width).round() as isize - 1;
+        let top = self.row_of(b.origin.y).round() as isize;
+        let bottom = self.row_of(b.origin.y + b.size.height).round() as isize - 1;
+        grid.clear(top, left, bottom, right, colors);
+    }
+
     fn build(&mut self) {
         let mut grid = Grid::new(self.cols, self.rows);
         // Півпікселя всередину, щоб край штриха на межі клітинок не зачепив
@@ -376,12 +486,29 @@ impl ScreenRecorder {
                         grid.put_vline(first_col, first_row, last_row);
                     }
                 }
-                Op::Fill(b, colors) => {
+                Op::Fill(b, colors) => self.fill(&mut grid, b, *colors),
+                Op::Lines(b, lines, pitch, colors) => {
+                    self.fill(&mut grid, b, Some(*colors));
+                    let col = self.col_of(b.origin.x).round() as isize;
+                    let max = (b.size.width / self.cell_width).round().max(0.) as usize;
+                    for (i, line) in lines.iter().enumerate() {
+                        let row = self.row_of(b.origin.y + *pitch * i as f32).round() as isize;
+                        grid.put_text(row, col, line, max, Some(*colors));
+                    }
+                }
+                Op::Own(b, owner) => {
                     let left = self.col_of(b.origin.x).round() as isize;
                     let right = self.col_of(b.origin.x + b.size.width).round() as isize - 1;
                     let top = self.row_of(b.origin.y).round() as isize;
                     let bottom = self.row_of(b.origin.y + b.size.height).round() as isize - 1;
-                    grid.clear(top, left, bottom, right, *colors);
+                    grid.set_own(top, left, bottom, right, *owner);
+                }
+                Op::Cells(b, cells, colors) => {
+                    self.fill(&mut grid, b, Some(*colors));
+                    let (col, row) = (self.col_of(b.origin.x).round() as isize, self.row_of(b.origin.y).round() as isize);
+                    for cell in cells {
+                        grid.put_text(row + cell.row as isize, col + cell.column as isize, &cell.text, cell.width, Some(cell.colors));
+                    }
                 }
             }
         }
@@ -419,6 +546,71 @@ pub fn record_stroke() -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Супутник чужого текстового елемента (тіло редактора Zed): його видимі
+/// рядки з кроком `pitch` — у сітку, щоб виділення брало видимий текст
+/// (I-4.25, GT-1.2).
+/// `lines` дає зсув тексту від лівого краю елемента й рядки — у prepaint,
+/// де вікно змінне (гуттер Zed міряється лише так).
+pub fn record_lines(lines: impl FnOnce(&mut Window, &mut App) -> (Pixels, Vec<String>) + 'static, pitch: Pixels, colors: Colors) -> impl IntoElement {
+    canvas(
+        move |mut bounds, window: &mut Window, cx: &mut App| {
+            let (shift, lines) = lines(window, cx);
+            push(cx, Op::Fill(bounds, Some(colors)));
+            bounds.origin.x += shift;
+            bounds.size.width = (bounds.size.width - shift).max(Pixels::ZERO);
+            push(cx, Op::Lines(bounds, lines, pitch, colors));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Супутник рядків термінала поза його екраном (strip, Runs): клітинки з
+/// кольорами — у сітку (I-4.25, GT-1.1).
+pub fn record_cells(cells: Vec<RecordedCell>, colors: Colors) -> impl IntoElement {
+    canvas(
+        move |bounds, _: &mut Window, cx: &mut App| push(cx, Op::Cells(bounds, cells, colors)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Супутник елемента з власним жестом миші без Sht — термінала й Markdown
+/// (B-189, DR-455): натискання йде йому одразу, протягування не стає
+/// виділенням вікна. Ставиться після записів тексту елемента: його
+/// заливка знімає позначку.
+pub fn record_own_drag() -> impl IntoElement {
+    record_owner(DragOwner::Gesture)
+}
+
+/// Супутник елемента з власним виділенням — редактора, переглядача, поля
+/// вводу, Prompt (I-4.17e, DR-455): клік і протягування розрізняє вікно, а
+/// протягування стає виділенням елемента з міткою `tag`.
+pub fn record_drag_select(tag: u64) -> impl IntoElement {
+    record_owner(DragOwner::Select(tag))
+}
+
+/// Супутник накладки, що забирає мишу в усього під собою (меню, діалог,
+/// заглушка очікування, O-1.1): протягування під нею — виділення вікна, а
+/// не жест чи виділення елемента під накладкою.
+pub fn record_window_drag() -> impl IntoElement {
+    record_owner(DragOwner::Window)
+}
+
+fn record_owner(owner: DragOwner) -> impl IntoElement {
+    canvas(move |bounds, _: &mut Window, cx: &mut App| push(cx, Op::Own(bounds, owner)), |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }
 
 /// Супутник суцільної заливки, що ховає все під собою (тло діалогу, тінь).
@@ -484,6 +676,42 @@ pub fn end_frame() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-127: ім'я в NFD — у тексті сітки з діакритикою, як на екрані.
+    #[test]
+    fn кластер_у_клітинці() {
+        let mut grid = Grid::new(10, 1);
+        grid.put_text(0, 0, "и\u{306}ж", 10, None);
+        assert_eq!(grid.row_text(0, 0, 1), "и\u{306}ж");
+        assert_eq!(grid.selected_text(CellRect { top: 0, left: 0, bottom: 0, right: 9 }, (0, 0), (0, 1)), "и\u{306}ж");
+        grid.put_text(0, 0, "a", 1, None);
+        assert_eq!(grid.row_text(0, 0, 0), "a", "новий знак скидає хвіст");
+    }
+
+    /// R-73 (grid-twin GT-1.1, GT-1.2): рядки редактора з кроком і
+    /// клітинки термінала потрапляють у сітку з кольорами, тож виділення
+    /// бере видимий текст.
+    #[test]
+    fn рядки_й_клітинки_чужих_елементів_у_сітці() {
+        use gpui::{Hsla, bounds, point, px, size};
+        let (fg, bg) = (Hsla::white(), Hsla::black());
+        let red = (Hsla::red(), Hsla::black());
+        let mut recorder = ScreenRecorder { cell_width: px(10.), line_height: px(20.), cols: 10, rows: 4, ..Default::default() };
+        // Рядки редактора з кроком 21 px: третій (42 px) — рядок сітки 2.
+        recorder.ops.push(Op::Lines(bounds(point(px(20.), px(0.)), size(px(80.), px(60.))), vec!["ab".into(), "".into(), "cd".into()], px(21.), (fg, bg)));
+        recorder.ops.push(Op::Cells(
+            bounds(point(px(0.), px(20.)), size(px(100.), px(20.))),
+            vec![RecordedCell { row: 0, column: 1, text: "漢".into(), width: 2, colors: red }],
+            (fg, bg),
+        ));
+        recorder.build();
+        let grid = &recorder.grid;
+        assert_eq!(grid.row_text(0, 2, 3), "ab");
+        assert_eq!(grid.row_text(2, 2, 3), "cd");
+        assert_eq!(grid.row_text(1, 1, 2), "漢");
+        assert_eq!(grid.colors(1, 1), Some(red));
+        assert_eq!(grid.colors(1, 5), Some((fg, bg)), "тло термінала — кольори за замовчуванням");
+    }
 
     fn framed() -> Grid {
         // ┌──┬──┐

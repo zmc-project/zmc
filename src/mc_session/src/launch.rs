@@ -2,7 +2,6 @@
 
 use crate::asked::Ask as _;
 use crate::Deliver as _;
-use std::future::Future;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -22,6 +21,31 @@ pub enum FilterEvent {
     Grew(u64),
     /// Команда скінчилась: stderr і причина кінця (PT-6.10).
     Finished { stderr: String, end: FilterEnd },
+}
+
+/// Канал подій команди фільтрованого перегляду: живе, доки живе дзеркало,
+/// і переходить на кожне нове з'єднання. Кінець команди в ньому один:
+/// знімок для нового приймача (PT-3.14) несе кінець для вікна, яке його не
+/// бачило, а вікно, що кінець уже отримало, вдруге його не бачить (R-189).
+#[derive(Clone)]
+pub struct FilterEvents {
+    tx: mpsc::UnboundedSender<FilterEvent>,
+    ended: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl From<mpsc::UnboundedSender<FilterEvent>> for FilterEvents {
+    fn from(tx: mpsc::UnboundedSender<FilterEvent>) -> Self {
+        Self { tx, ended: std::rc::Rc::default() }
+    }
+}
+
+impl FilterEvents {
+    fn deliver(&self, event: FilterEvent) {
+        if matches!(event, FilterEvent::Finished { .. }) && self.ended.replace(true) {
+            return;
+        }
+        self.tx.deliver(event);
+    }
 }
 
 /// Чому скінчилась команда фільтрованого перегляду (PT-6.10).
@@ -54,9 +78,8 @@ impl Filter {
 
     /// Команда зупиняється, файл виводу й копії — геть. Результат — черзі
     /// звільнень (PT-5.1): помилку транспорту вона відрізняє.
-    pub fn forget(&self) -> impl Future<Output = capnp::Result<()>> + 'static + use<> {
-        let sent = self.client.forget_request().ask();
-        async move { sent.await.map(drop) }
+    pub fn forget(&self) -> crate::Reply<capnp::Result<()>> {
+        self.client.forget_request().ask(|reply| reply.map(drop))
     }
 }
 
@@ -79,7 +102,7 @@ pub struct FilterMirror(std::rc::Rc<FilterInner>);
 
 pub(crate) struct FilterInner {
     id: u64,
-    events: mpsc::UnboundedSender<FilterEvent>,
+    events: FilterEvents,
     forgotten: std::cell::Cell<bool>,
     session: crate::Session,
     /// Об'єкт команди і спроба з'єднання сесії, якою він прийшов (PT-5.13):
@@ -88,7 +111,7 @@ pub(crate) struct FilterInner {
 }
 
 impl FilterMirror {
-    pub(crate) fn new(id: u64, filter: Filter, link: u64, events: mpsc::UnboundedSender<FilterEvent>, session: crate::Session) -> Self {
+    pub(crate) fn new(id: u64, filter: Filter, link: u64, events: FilterEvents, session: crate::Session) -> Self {
         Self(std::rc::Rc::new(FilterInner { id, events, forgotten: std::cell::Cell::new(false), session, filter: std::cell::RefCell::new((filter, link)) }))
     }
 
@@ -134,11 +157,11 @@ impl FilterMirror {
     /// Нове з'єднання (спроба `attempt`): команда — за номером у той самий
     /// канал, і її об'єкт цього з'єднання стає об'єктом дзеркала одразу,
     /// конвеєром; знімок (розмір, кінець) Opsbox шле першим.
-    pub(crate) fn attach(&self, attempt: u64) -> futures::future::LocalBoxFuture<'static, ()> {
+    pub(crate) fn attach(&self, attempt: u64) -> crate::Reply<()> {
         let Found { object, reply } = self.0.session.link_host().viewer().attach_filter(self.0.id, self.0.events.clone());
         *self.0.filter.borrow_mut() = (object, attempt);
-        Box::pin(async move {
-            if let Err(err) = reply.await {
+        reply.map(|reply| {
+            if let Err(err) = reply {
                 log::warn!("filtered view: {err}");
             }
         })
@@ -147,46 +170,13 @@ impl FilterMirror {
 
 impl Launch {
     /// Тип файла для правил `mc.ext.ini`.
-    pub fn describe_file(&self, path: &Path) -> impl Future<Output = VfsResult<String>> + 'static + use<> {
+    pub fn describe_file(&self, path: &Path) -> crate::Reply<VfsResult<String>> {
         let mut request = self.client.describe_file_request();
         request.get().set_path(path.as_os_str().as_bytes());
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), convert::text)
-        }
-    }
-
-    /// Програма з аргументами в каталозі `cwd`: код виходу (`None` — убита
-    /// сигналом) і stderr.
-    pub fn run(
-        &self,
-        program: &Path,
-        args: &[String],
-        env: &[(String, String)],
-        cwd: &Path,
-    ) -> impl Future<Output = VfsResult<(Option<i32>, Vec<u8>)>> + 'static + use<> {
-        let mut request = self.client.run_request();
-        {
-            let mut params = request.get();
-            params.set_program(program.as_os_str().as_bytes());
-            let mut list = params.reborrow().init_args(args.len() as u32);
-            for (index, arg) in args.iter().enumerate() {
-                list.set(index as u32, arg.as_bytes());
-            }
-            let mut list = params.reborrow().init_env(env.len() as u32);
-            for (index, (name, value)) in env.iter().enumerate() {
-                let mut var = list.reborrow().get(index as u32);
-                var.set_name(name.as_str());
-                var.set_value(value.as_str());
-            }
-            params.set_cwd(cwd.as_os_str().as_bytes());
-        }
-        async move {
-            let reply = request.long().await.map_err(rpc)?;
-            crate::host::take(reply.get().and_then(|r| r.get_result()), |captured| {
-                Ok((captured.get_has_code().then(|| captured.get_code()), captured.get_stderr()?.to_vec()))
-            })
-        }
+        })
     }
 
 }
@@ -196,43 +186,35 @@ impl Viewer {
     /// конвеєром; відповідь — її номер у сесії. Події — у `events`; копії
     /// вікна `copies` переходять до команди. Не запустилась — кожен метод
     /// об'єкта відповідає тією самою помилкою (PT-2.30).
-    pub fn run_filtered(&self, command: &str, cwd: &Path, copies: &[mc_proto::opsbox_capnp::copy::Client], events: mpsc::UnboundedSender<FilterEvent>) -> Found<Filter, u64> {
+    pub fn run_filtered(&self, command: &str, cwd: &Path, copies: &[mc_proto::opsbox_capnp::copy::Client], events: impl Into<FilterEvents>) -> Found<Filter, u64> {
         let mut request = self.client.run_filtered_request();
         request.get().set_command(command);
         request.get().set_cwd(cwd.as_os_str().as_bytes());
-        request.get().set_sink(capnp_rpc::new_client(Sink(events)));
+        request.get().set_sink(capnp_rpc::new_client(Sink(events.into())));
         {
             let mut list = request.get().init_copies(copies.len() as u32);
             for (index, copy) in copies.iter().enumerate() {
                 list.set(index as u32, copy.client.hook.add_ref());
             }
         }
-        let (pipeline, promise) = request.ask_with();
-        let object = Filter { client: pipeline.get_filter() };
-        Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err(rpc)?;
-                crate::host::take(reply.get().and_then(|r| r.get_result()), |started| Ok(started.get_id()))
-            }),
-        }
+        let (pipeline, reply) = request.ask_with(|reply| {
+            let reply = reply.map_err(rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), |started| Ok(started.get_id()))
+        });
+        Found { object: Filter { client: pipeline.get_filter() }, reply }
     }
 
     /// Команда `id` — новому приймачеві в канал `events` (після обриву):
     /// знаходження, об'єкт — одразу.
-    pub fn attach_filter(&self, id: u64, events: mpsc::UnboundedSender<FilterEvent>) -> Found<Filter> {
+    pub fn attach_filter(&self, id: u64, events: impl Into<FilterEvents>) -> Found<Filter> {
         let mut request = self.client.attach_filter_request();
         request.get().set_id(id);
-        request.get().set_sink(capnp_rpc::new_client(Sink(events)));
-        let (pipeline, promise) = request.ask_with();
-        let object = Filter { client: pipeline.get_filter() };
-        Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err(rpc)?;
-                crate::host::take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
-            }),
-        }
+        request.get().set_sink(capnp_rpc::new_client(Sink(events.into())));
+        let (pipeline, reply) = request.ask_with(|reply| {
+            let reply = reply.map_err(rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
+        });
+        Found { object: Filter { client: pipeline.get_filter() }, reply }
     }
 
     /// Команда `id` за номером — конвеєром, без очікування (PT-5.13): для
@@ -245,7 +227,7 @@ impl Viewer {
     }
 }
 
-struct Sink(mpsc::UnboundedSender<FilterEvent>);
+struct Sink(FilterEvents);
 
 impl filter_sink::Server for Sink {
     async fn grew(self: capnp::capability::Rc<Self>, params: filter_sink::GrewParams, _: filter_sink::GrewResults) -> Result<(), capnp::Error> {

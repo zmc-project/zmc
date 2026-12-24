@@ -15,15 +15,19 @@ pub struct Log {
     size: u64,
     /// Два порожні рядки поспіль — в один (SH-9.3).
     last_empty: bool,
-    /// Межа розміру (SH-4.8): Run, що пише без кінця (`tail -f`), інакше
-    /// займав би `/tmp` — часто tmpfs, тобто пам'ять машини.
+    /// Межа розміру одного запису (SH-4.8): запис пишеться на кінці Run, і
+    /// вивід понад бюджет лишає хвіст на половину бюджету, щоб один запис не
+    /// займав `/tmp` — часто tmpfs, тобто пам'ять машини (R-162).
     limit: u64,
+    /// Рядків, відрізаних з голови межею: номер рядка, дописаного `push`, —
+    /// `pushed() - cut` (знімок скінченого Run, DR-431).
+    cut: u64,
 }
 
 impl Log {
     pub fn create(path: PathBuf, limit: u64) -> std::io::Result<Self> {
         let file = mc_paths::scratch::create(&path)?;
-        Ok(Self { path, file: Some(file), offsets: Vec::new(), size: 0, last_empty: false, limit })
+        Ok(Self { path, file: Some(file), offsets: Vec::new(), size: 0, last_empty: false, limit, cut: 0 })
     }
 
     pub fn len(&self) -> usize {
@@ -32,6 +36,16 @@ impl Log {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Скільки рядків дописано за весь запис, разом із відрізаними.
+    pub fn pushed(&self) -> u64 {
+        self.cut + self.offsets.len() as u64
+    }
+
+    /// Скільки рядків відрізано з голови.
+    pub fn cut(&self) -> u64 {
+        self.cut
     }
 
     /// Дописати рядок (без `\n`).
@@ -69,6 +83,7 @@ impl Log {
         let Ok(file) = copied else { return };
         self.file = Some(file);
         self.offsets.drain(..keep_from);
+        self.cut += keep_from as u64;
         for offset in &mut self.offsets {
             *offset -= base;
         }

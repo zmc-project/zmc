@@ -7,7 +7,7 @@
 /// в Runs не потрапили, — драйвер доповнення `driver` і цикл запитів, з якого bash
 /// уже не виходить.
 pub fn parent_rcfile(valise: &ValiseShell, state: &std::path::Path, driver: &[&std::path::Path], tmp: &std::path::Path) -> String {
-    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let quote = |p: &std::path::Path| mc_paths::shell::quote(&p.display().to_string());
     let shellrc = match valise.shellrc {
         Some(path) => format!("[ -f {0} ] && . {0}\n", quote(path)),
         None => String::new(),
@@ -32,7 +32,7 @@ pub fn parent_rcfile(valise: &ValiseShell, state: &std::path::Path, driver: &[&s
 /// Вкладений bash у Run (SH-6.6): те саме, що в Parent, — `~/.bashrc`, `shellrc`
 /// і історія валізи з хуком своїх рядків (P-11.4).
 pub fn nested_rcfile(valise: &ValiseShell) -> String {
-    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let quote = |p: &std::path::Path| mc_paths::shell::quote(&p.display().to_string());
     let shellrc = match valise.shellrc {
         Some(path) => format!("[ -f {0} ] && . {0}\n", quote(path)),
         None => String::new(),
@@ -50,16 +50,23 @@ pub fn nested_rcfile(valise: &ValiseShell) -> String {
 /// `~/.bashrc` і `shellrc` валізи, без рядків історії валізи; далі частина
 /// ZMC, яку вони не перекриють, — мітки й міст (`zmc-shell.bash`), зі
 /// службовим каталогом Shell і шляхом драйвера доповнення.
-pub fn shell_rcfile(shellrc: Option<&std::path::Path>, histfile: &std::path::Path, dir: &std::path::Path, complete: &std::path::Path, shell: &std::path::Path) -> String {
-    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+/// `mark_key` — ключ міток OSC 133 цього Shell (R-10): змінна bash без
+/// `export`, тож програми в Shell її не бачать.
+///
+/// `cmd_dir` — каталог `zmc-cmd` версії: після `.bashrc` і `shellrc` (вони
+/// можуть поставити `PATH` цілком) — попереду тим самим правилом `PATH`, що
+/// й у Run і lscode (`SH_PREPEND`, RE-6.1, host-rule HR-1.1, R-55).
+pub fn shell_rcfile(shellrc: Option<&std::path::Path>, histfile: &std::path::Path, dir: &std::path::Path, complete: &std::path::Path, shell: &std::path::Path, mark_key: &str, cmd_dir: Option<&std::path::Path>) -> String {
+    let quote = |p: &std::path::Path| mc_paths::shell::quote(&p.display().to_string());
     let shellrc = match shellrc {
         Some(path) => format!("[ -f {0} ] && . {0}\n", quote(path)),
         None => String::new(),
     };
+    let path_rule = format!("{}zmc_path {}; unset -f zmc_path\n", mc_paths::searchpath::SH_PREPEND, cmd_dir.map(quote).unwrap_or_default());
     format!(
         "HISTFILE={history}\nexport GPG_TTY=$(tty)\n\
-         [ -f ~/.bashrc ] && . ~/.bashrc\n{shellrc}\
-         __zmc_dir={dir}\n__zmc_complete_bash={complete}\n. {shell}\n",
+         [ -f ~/.bashrc ] && . ~/.bashrc\n{shellrc}{path_rule}\
+         __zmc_dir={dir}\n__zmc_complete_bash={complete}\n__zmc_mark={mark_key}\n. {shell}\n",
         history = quote(histfile),
         dir = quote(dir),
         complete = quote(complete),
@@ -85,12 +92,12 @@ pub struct ValiseShell<'a> {
 /// останній запис інший — номером чи текстом: з `HISTCONTROL=erasedups`
 /// номер нової команди буває не більшим за збережений.
 fn history_hook(histfile: &std::path::Path, own: &std::path::Path) -> String {
-    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let quote = |p: &std::path::Path| mc_paths::shell::quote(&p.display().to_string());
     format!("HISTFILE={}; shopt -s histappend\n{}", quote(histfile), history_function(own))
 }
 
 fn history_function(own: &std::path::Path) -> String {
-    let quote = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let quote = |p: &std::path::Path| mc_paths::shell::quote(&p.display().to_string());
     format!(
         "__zmc_sub_own={own}; __zmc_sub_hist_seen= __zmc_sub_hist_text= __zmc_sub_ran=\n\
          __zmc_sub_hist() {{\n\
@@ -109,11 +116,14 @@ fn history_function(own: &std::path::Path) -> String {
 }
 
 /// Історія з файлу, який пише хук: рядки `#<час>` (`HISTTIMEFORMAT`)
-/// пропускаються.
+/// пропускаються. Текст людини читається з утратою: байт не в UTF-8 (ім'я
+/// файла в старому кодуванні) псує лише свій знак, а не всю історію
+/// (bigjob user-text, R-103).
 pub fn read_history(history: &std::path::Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(history) else {
+    let Ok(bytes) = std::fs::read(history) else {
         return Vec::new();
     };
+    let text = String::from_utf8_lossy(&bytes);
     text.lines()
         .filter(|line| {
             !line.is_empty()

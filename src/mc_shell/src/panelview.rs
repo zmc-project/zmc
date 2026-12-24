@@ -21,6 +21,9 @@ use gpui::StyledImage as _;
 
 use super::*;
 
+/// Рядків GPUI в одному клацанні колеса (`SCROLL_LINES`).
+const WHEEL_CLICK: f32 = 3.;
+
 pub(crate) const SIZE_COLUMN: usize = 7;
 
 pub(crate) const MTIME_COLUMN: usize = 12;
@@ -290,29 +293,35 @@ fn overlay(canvas: &mut [char], at: usize, text: &str) {
     }
 }
 
+/// Рядок у знакомісцях (`McShell::text`), коли самої оболонки під рукою нема:
+/// під час розкладки.
+pub(crate) fn text_element(metrics: &mc_text::TextMetrics, s: String, style: Style, width: Option<usize>) -> AnyElement {
+    // Три речі, без яких розкладка в знакомісцях не тримається:
+    // `flex_none` — флекс не має права стискати комірку, інакше текст у ній
+    // переноситься; `whitespace_nowrap` — перенесення заборонене й тоді,
+    // коли рядок на частку пікселя ширший за комірку; `overflow_hidden` —
+    // цей надлишок обрізається, а не вилазить на сусіда.
+    let mut el = div()
+        .flex_none()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .font(metrics.font.clone())
+        .text_size(metrics.font_size)
+        .line_height(metrics.line_height)
+        .text_color(style.fg)
+        .bg(style.bg);
+    // Без явної ширини — ширина самого тексту в знакомісцях, а не
+    // природна ширина гліфів: інакше сусідні шматки накопичують зсув.
+    let cols = width.unwrap_or_else(|| mc_text::display_width(&s));
+    el = el.w(metrics.width_of(cols));
+    el.child(s.clone())
+        .child(mc_widget::screen::record_text(s, (style.fg, style.bg)))
+        .into_any_element()
+}
+
 impl McShell {
     pub(crate) fn text(&self, s: String, style: Style, width: Option<usize>) -> AnyElement {
-        // Три речі, без яких розкладка в знакомісцях не тримається:
-        // `flex_none` — флекс не має права стискати комірку, інакше текст у ній
-        // переноситься; `whitespace_nowrap` — перенесення заборонене й тоді,
-        // коли рядок на частку пікселя ширший за комірку; `overflow_hidden` —
-        // цей надлишок обрізається, а не вилазить на сусіда.
-        let mut el = div()
-            .flex_none()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .font(self.metrics.font.clone())
-            .text_size(self.metrics.font_size)
-            .line_height(self.metrics.line_height)
-            .text_color(style.fg)
-            .bg(style.bg);
-        // Без явної ширини — ширина самого тексту в знакомісцях, а не
-        // природна ширина гліфів: інакше сусідні шматки накопичують зсув.
-        let cols = width.unwrap_or_else(|| mc_text::display_width(&s));
-        el = el.w(self.metrics.width_of(cols));
-        el.child(s.clone())
-            .child(mc_widget::screen::record_text(s, (style.fg, style.bg)))
-            .into_any_element()
+        text_element(&self.metrics, s, style, width)
     }
 
     /// Клік мишею (V-7.1, V-7.2). Клік по неактивній панелі спершу робить її
@@ -324,7 +333,7 @@ impl McShell {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        self.active = side;
+        self.set_active(side, cx);
         self.active_list_mut().move_to(index);
         match event.button {
             MouseButton::Right => {
@@ -426,7 +435,7 @@ impl McShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    this.active = side;
+                    this.set_active(side, cx);
                     action(this, window, cx);
                 }),
             )
@@ -545,7 +554,7 @@ impl McShell {
                 element = element.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        this.active = side;
+                        this.set_active(side, cx);
                         this.list_mut(side).set_sort_field(sort);
                         cx.notify();
                     }),
@@ -567,7 +576,7 @@ impl McShell {
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.active = side;
+                            this.set_active(side, cx);
                             let field = this.list(side).sort.field;
                             this.list_mut(side).set_sort_field(field);
                             cx.notify();
@@ -597,8 +606,11 @@ impl McShell {
             Field::Nuid => entry.uid.to_string(),
             Field::Ngid => entry.gid.to_string(),
             // На сервері — імена з сервера (B-084).
-            Field::Owner => entry.user.clone().unwrap_or_else(|| self.host_facts().user_name(entry.uid)),
-            Field::Group => entry.group.clone().unwrap_or_else(|| self.host_facts().group_name(entry.gid)),
+            // Без імені від провайдера: таблиці машини Opsbox — лише там, де
+            // номери ті самі (`same_ids`, TR-4.1); на сервері й в архіві —
+            // число (R-230).
+            Field::Owner => self.owner_names(&entry.path(), entry.uid, entry.gid, entry.user.as_ref(), None).0,
+            Field::Group => self.owner_names(&entry.path(), entry.uid, entry.gid, None, entry.group.as_ref()).1,
             Field::Name | Field::Unsorted | Field::Version | Field::Extension => entry.listed_name(),
             Field::Size => size_column(entry, width),
             Field::BSize => mc_panel::size_brief_column(entry, width),
@@ -661,8 +673,21 @@ impl McShell {
     ) -> AnyElement {
         let list = self.list(side);
         let Some(entry) = list.entries().get(index) else {
+            // Порожнє місце за останнім записом: клік робить панель активною,
+            // курсор не рухається (`MOUSE_AFTER_LAST_FILE`, `panel.c:4066`, R-61).
             let width: usize = cells.iter().map(Cell::width).sum();
-            return self.text(" ".repeat(width), self.theme.panel, Some(width));
+            let blank = self.text(" ".repeat(width), self.theme.panel, Some(width));
+            let activate = move |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if this.active != side && this.mode(side) == crate::navigation::PanelMode::Listing {
+                    this.set_active(side, cx);
+                    cx.notify();
+                }
+            };
+            return div()
+                .on_mouse_down(MouseButton::Left, cx.listener(activate))
+                .on_mouse_down(MouseButton::Right, cx.listener(activate))
+                .child(blank)
+                .into_any_element();
         };
         let is_cursor = index == list.cursor && side == self.active;
         let is_marked = list.is_marked(index);
@@ -698,8 +723,15 @@ impl McShell {
                     && this.active == side
                     && this.list(side).cursor != index
                 {
-                    this.active_list_mut().move_to(index);
-                    this.active_list_mut().set_mark(paint);
+                    // Увесь проміжок, через який миша проскочила, — та сама
+                    // фарба, як `mark_if_marking` MC (R-81).
+                    let list = this.active_list_mut();
+                    let from = list.cursor;
+                    let path: Vec<usize> = if index > from { (from + 1..=index).collect() } else { (index..from).rev().collect() };
+                    for row in path {
+                        list.move_to(row);
+                        list.set_mark(paint);
+                    }
                     cx.notify();
                 }
             }));
@@ -745,7 +777,7 @@ impl McShell {
 
     /// Колонка імені (`format_file`, `panel.c:722`): довше за колонку ім'я
     /// додає свій надлишок до `max_shift`. Без зсуву — як завжди, тильдою
-    /// посередині; зі зсувом (`content_shift`, Alt+( і Alt+)) — з того
+    /// посередині; зі зсувом (`content_shift`, Alt-( і Alt-)) — з того
     /// знака, обрізане справа, а сховане з боків позначене `{` і `}`
     /// (`filename-scroll-left-char`, `-right-char` скіна MC) на краях поля.
     fn name_text(&self, list: &mc_panel::FileList, entry: &mc_panel::FileEntry, field: Field, width: usize, just: Just) -> String {
@@ -901,6 +933,52 @@ impl McShell {
         })
     }
 
+    /// Режим Quick view: своя коробка з заголовком ` Quick view ` по центру
+    /// (I-10.16d), усередині — початок файла під курсором активної панелі
+    /// чи картинка (R-208).
+    fn render_quick_view_panel(&self, side: Side, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let columns = self.panel_columns(side, window);
+        let inner = columns.saturating_sub(2);
+        let rows = self.panel_rect(side, window).3.saturating_sub(2);
+        let m = &self.metrics;
+        let mut body = div().flex().flex_col().flex_1().min_h_0().overflow_hidden().pl(m.cell_width).pr(m.cell_width);
+        match self.quick_view(rows, inner, cx) {
+            crate::navigation::QuickView::Image(image) => {
+                body = body.child(div().flex_1().min_h_0().child(gpui::img(image).size_full().object_fit(gpui::ObjectFit::Contain)));
+            }
+            crate::navigation::QuickView::Lines(lines) => {
+                for line in lines.into_iter().take(rows) {
+                    body = body.child(self.plain_row(line, inner));
+                }
+            }
+        }
+        let title = " Quick view ".to_string();
+        let column = columns.saturating_sub(mc_text::display_width(&title)) / 2;
+        let panel = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .bg(self.theme.panel.bg)
+            .child(mc_widget::screen::record_fill(Some((self.theme.panel.fg, self.theme.panel.bg))))
+            .child(self.border_row(columns).child(self.caption(title, self.theme.panel, column)))
+            .child(body)
+            .child(self.border_row(columns));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(self.panel_width(side, window))
+            .child(panel)
+            .child(self.vertical_stroke(0, self.stroke_offset().1, self.stroke_offset_bottom()))
+            .child(self.vertical_stroke(columns - 1, self.stroke_offset().1, self.stroke_offset_bottom()))
+            .into_any_element()
+    }
+
     /// Режим Info (`info_box`, `info_show_info`): своя коробка без
     /// mini-status і вільного місця; заголовок ` Information ` по центру
     /// верхньої рамки, у рядку 1 — назва й версія, у рядку 2 — роздільник,
@@ -912,7 +990,11 @@ impl McShell {
         let padded = |row: AnyElement| div().pl(m.cell_width).pr(m.cell_width).child(row);
         let version = format!("  ZMC {}", env!("CARGO_PKG_VERSION"));
         let mut lines = div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
-        for line in self.info_lines(usize::MAX, inner, cx) {
+        // Рядків під дані — висота коробки без рамок, рядка версії й
+        // роздільника (I-10.12): `truncate` ріже тут, а не обрізання
+        // контейнером, тож сітка екрана не пише рядків, яких не видно (R-294).
+        let rows = self.panel_rect(side, window).3.saturating_sub(4);
+        for line in self.info_lines(rows, inner, cx) {
             lines = lines.child(padded(self.plain_row(line, inner)));
         }
         let title = " Information ".to_string();
@@ -977,23 +1059,10 @@ impl McShell {
                 }
             }
             PanelMode::Info => return self.render_info_panel(side, window, cx),
-            PanelMode::QuickView => match self.quick_view(rows, inner, cx) {
-                // Картинку — саму, вписану в панель зі збереженням пропорцій,
-                // як на екрані перегляду картинок.
-                crate::navigation::QuickView::Image(image) => {
-                    items = items.child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(gpui::img(image).size_full().object_fit(gpui::ObjectFit::Contain)),
-                    );
-                }
-                crate::navigation::QuickView::Lines(lines) => {
-                    for line in lines {
-                        items = items.child(self.plain_row(line, inner));
-                    }
-                }
-            },
+            // Власна коробка, як у MC (`display.c:340`): заголовок по центру,
+            // без кнопок рамки, роздільника, mini-status і вільного місця
+            // прихованого списку (R-208).
+            PanelMode::QuickView => return self.render_quick_view_panel(side, window, cx),
         }
 
         // Рамка-рядок над mini-status; по центру — підсумок позначених.
@@ -1030,8 +1099,14 @@ impl McShell {
         // всю ширину панелі (без відступу), щоб рамка-рядок під нею була
         // такою самою, як верхня й нижня; відступ під список — власний,
         // усередині `list_stack`, тому колонки роздільників зсунуті на 1.
+        // Без mini-status (`show_mini_status`) — ні лінії над ним, ні його
+        // рядка: два рядки йдуть списку, як рахує `panel_list_rows` (R-207).
+        let mini = self.conf.config().panel.mini_status;
         let mut content = div().relative().flex().flex_col().flex_1().min_h_0();
-        content = content.child(list_stack).child(separator);
+        content = content.child(list_stack);
+        if mini {
+            content = content.child(separator);
+        }
         if listing {
             // Від верхнього краю верхньої горизонталі до нижнього краю лінії
             // над mini-status: вертикаль перекриває обидві горизонталі на всю
@@ -1068,31 +1143,53 @@ impl McShell {
                 if lines == 0. || this.active != side {
                     return;
                 }
-                let up = lines > 0.;
+                // Крок — на кожне набране клацання колеса (3 рядки GPUI), як
+                // одна подія колеса в MC; дрібні події тачпада складаються, а
+                // не дають кожна по кроку (R-78).
+                this.panel_wheel += lines / WHEEL_CLICK;
+                let steps = this.panel_wheel.trunc();
+                this.panel_wheel -= steps;
+                if steps == 0. {
+                    return;
+                }
+                let up = steps > 0.;
                 let (items, rows, scroll) = this.step_params(window);
                 let pages = this.conf.config().panel.mouse_move_pages;
                 let list = this.active_list_mut();
-                let more = if up { list.top > 0 } else { list.top + items < list.entries().len() };
-                if pages && more {
-                    list.page(!up, items);
-                } else {
-                    list.step(!up, items, rows, scroll);
+                for _ in 0..steps.abs() as usize {
+                    let more = if up { list.top > 0 } else { list.top + items < list.entries().len() };
+                    if pages && more {
+                        list.page(!up, items);
+                    } else {
+                        list.step(!up, items, rows, scroll);
+                    }
                 }
                 cx.notify();
             }))
             // Верхня рамка: «назад по історії», шлях, а праворуч — індикатор
             // прихованих, список історії і «вперед».
             .child(self.border_row(columns))
-            .child(content)
-            .child(
-                div()
-                    .pl(m.cell_width)
-                    .pr(m.cell_width)
-                    .child(self.mini_status(side, inner)),
-            );
+            .child(content);
+        if mini {
+            panel = panel.child(div().pl(m.cell_width).pr(m.cell_width).child(self.mini_status(side, inner)));
+        }
+        let mut panel = panel;
 
         // Нижня рамка: вільне місце справа.
         let mut bottom = self.border_row(columns);
+        // Без mini-status — у нижній рамці розмір позначених (кольором
+        // позначених, з колонки 2) чи, без позначок, розмір поточного
+        // звичайного файла (з колонки 4), як `show_dir` MC (`panel.c:1276`,
+        // R-152): інакше людина не бачила б ні того, ні того.
+        if !mini {
+            let list = self.list(side);
+            let (bytes, count) = list.marked_totals();
+            if count > 0 {
+                bottom = bottom.child(self.caption(format!(" {} ", mc_panel::size_sep(bytes)), self.theme.marked, 2));
+            } else if let Some(entry) = list.selected().filter(|entry| !entry.is_parent && entry.mode & libc::S_IFMT == libc::S_IFREG) {
+                bottom = bottom.child(self.caption(format!(" {} ", mc_panel::size_sep(entry.size)), self.theme.panel, 4));
+            }
+        }
         if let Some(free) = self
             .free_space_caption(side)
             .filter(|_| self.conf.config().layout.free_space)

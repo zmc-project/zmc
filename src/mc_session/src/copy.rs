@@ -157,7 +157,7 @@ impl PultCopy {
         self.dir.borrow().is_none()
     }
 
-    pub(crate) fn belongs_to(&self, session: &crate::Session) -> bool {
+    pub fn belongs_to(&self, session: &crate::Session) -> bool {
         self.session.ptr_eq(&session.downgrade())
     }
 }

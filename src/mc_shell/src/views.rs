@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 
 use gpui::StyledImage as _;
 
-use crate::markdown_view::MarkdownView;
+use crate::markdown::MarkdownView;
 
 use mc_vfs::VfsPath;
 
 use super::*;
 
-pub(crate) use crate::open::{AfterSave, FileMode, FileScreen, FileView, GotoBy};
+pub(crate) use crate::open::{FileMode, FileScreen, FileView, GotoBy};
 
 /// Формати, які малює GPUI (`gpui::ImageFormat`).
 const IMAGES: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff"];
@@ -58,10 +58,6 @@ pub(crate) fn image_format(path: &Path) -> Option<gpui::ImageFormat> {
 /// Найбільша картинка, що показується картинкою (P-6.2); більша — простим
 /// переглядачем.
 pub(crate) const IMAGE_MAX: u64 = 64 * 1024 * 1024;
-
-/// Найбільший Markdown, що рендериться (колишній `SOURCE_VIEW_MAX`, SPEC
-/// instant-open FO-5.1): більший — вигляд вікна, як текст.
-pub(crate) const MARKDOWN_RENDER_MAX: u64 = 1024 * 1024;
 
 /// Текст для вигляду вікна (FO-5.1): розмір відомий, у перших 8 КіБ нема
 /// нуль-байта й поламаного UTF-8; порогу розміру нема. Файл без розміру
@@ -114,50 +110,31 @@ impl McShell {
 
     /// Вигляд активного файла в режимі перегляду.
     pub(crate) fn active_view(&self) -> Option<&FileView> {
-        self.file()
-            .filter(|f| f.mode() == FileMode::View)
-            .and_then(|f| f.view())
+        self.file().and_then(FileScreen::shown_view)
     }
 
     pub(crate) fn active_view_mut(&mut self) -> Option<&mut FileView> {
-        self.file_mut()
-            .filter(|f| f.mode() == FileMode::View)
-            .and_then(|f| f.view_mut())
+        self.file_mut().and_then(FileScreen::shown_view_mut)
     }
 
     pub(crate) fn active_source(&self) -> Option<&mc_editor::McEditor> {
-        match self.active_view() {
-            Some(FileView::Source(state)) => Some(state),
-            _ => None,
-        }
+        self.active_view().and_then(FileView::source)
     }
 
     pub(crate) fn active_source_mut(&mut self) -> Option<&mut mc_editor::McEditor> {
-        match self.active_view_mut() {
-            Some(FileView::Source(state)) => Some(state),
-            _ => None,
-        }
+        self.active_view_mut().and_then(FileView::source_mut)
     }
 
     pub(crate) fn active_text_viewer(&self) -> Option<&mc_viewer::Viewer> {
-        match self.active_view() {
-            Some(FileView::Text(viewer)) => Some(viewer),
-            _ => None,
-        }
+        self.active_view().and_then(FileView::viewer)
     }
 
     pub(crate) fn active_text_viewer_mut(&mut self) -> Option<&mut mc_viewer::Viewer> {
-        match self.active_view_mut() {
-            Some(FileView::Text(viewer)) => Some(viewer),
-            _ => None,
-        }
+        self.active_view_mut().and_then(FileView::viewer_mut)
     }
 
-    pub(crate) fn active_markdown(&self) -> Option<&MarkdownView> {
-        match self.active_view() {
-            Some(FileView::Markdown(view)) => Some(view),
-            _ => None,
-        }
+    pub(crate) fn active_markdown(&self) -> Option<&gpui::Entity<MarkdownView>> {
+        self.active_view().and_then(FileView::markdown)
     }
 
     /// Активний екран — файл у режимі перегляду.
@@ -198,33 +175,51 @@ impl McShell {
     /// а не позицію того, що згори. Пише позицію пункт екрана (PT-5.11):
     /// закриття — `Entry.close`, такт стану вікна — `Entry.savePos`.
     pub(crate) fn screen_position(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<mc_textfile::FilePos> {
-        let file = self.file_by_id(id)?;
-        file.named()?;
-        // Рядок простого переглядача — 0, «невідомий» (так пише й переглядач
-        // MC).
-        let (mut top, mut offset) = file.body().and_then(|body| body.top(window, cx))?;
-        // Вікно файла (FO-3.5, FO-4.7): зміщення верху — у файлі; рядок —
-        // відомий лише з `base`, інакше «невідомий».
-        if let Some(win) = file.window.as_deref()
-            && let Some(crate::open::Body::Source(state) | crate::open::Body::Editor(state)) = file.body()
-        {
-            let ((row, col), _) = state.visible_points(cx);
-            offset = win.offset_of(row, col as usize);
-            top = win.base.map(|base| (base + u64::from(row)) as u32);
-        } else if let Some(crate::open::Body::Source(state) | crate::open::Body::Editor(state)) = file.body() {
-            // Зміщення у файлі, а не в буфері (FO-3.5): `\r` і сторінка.
-            offset = state.file_offset_of(offset as usize, cx);
-        }
-        let (line, column) = match file.editor() {
-            // Колонка — знакомісце, як `curs_col` у `filepos` MC (B-125).
-            Some(editor) => {
-                let (row, column) = editor.caret_screen(cx);
-                (i64::from(row) + 1, column.get() as i64)
-            }
+        self.file_by_id(id)?.named()?;
+        let (top, offset) = self.screen_top(id, window, cx)?;
+        // Каретка — місцем у файлі через перекладач екрана: на першому етапі
+        // F4 рядок файла, а не вікна; поки `base` невідомий — «невідомий»
+        // рядок (FS-1.4, R-122). Колонка — знакомісце, як `curs_col` у
+        // `filepos` MC (B-125).
+        // Колонка — знакомісце з табуляцією редактора, тим самим правилом, яким
+        // її читає `place_caret_screen` (SS-1.3, R-49).
+        let tab = self.file_by_id(id).and_then(|file| file.editor()).map_or(8, |editor| editor.tab_size(cx));
+        let (line, column) = match self.caret_place(id, mc_textfile::place::ColumnUnit::Screen(tab), cx) {
+            Some(crate::open::Placed::At(place)) => match place.column {
+                mc_textfile::place::FileColumn::Screen(column) => (place.line as i64 + 1, column as i64),
+                _ => (place.line as i64 + 1, 0),
+            },
+            Some(crate::open::Placed::Unknown) => (0, 0),
             None => (top.map_or(0, |top| i64::from(top) + 1), 0),
         };
-        let bookmarks = file.editor().map(|editor| editor.bookmark_lines(cx)).unwrap_or_default();
+        let file = self.file_by_id(id)?;
+        // Закладки — редактора документа (у нього вони свої, рядками файла);
+        // інакше — екрана: вигляд вікна, перший етап і перегляд їх не
+        // затирають (FS-1.5, SS-1.1, R-08, R-46).
+        let bookmarks = match (file.doc(), file.editor()) {
+            (Some(_), Some(editor)) => editor.bookmark_lines(cx),
+            _ => file.saved_bookmarks.clone(),
+        };
         Some(mc_textfile::FilePos { line, column, offset, bookmarks })
+    }
+
+    /// Що згори на екрані `id`: рядок файла, коли він відомий, і зміщення у
+    /// файлі. Рядок простого переглядача — «невідомий» (так пише й переглядач
+    /// MC).
+    pub(crate) fn screen_top(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<(Option<u32>, u64)> {
+        let shown = self.file_by_id(id)?.shown()?;
+        let (top, offset) = shown.top(window, cx)?;
+        Some(match shown {
+            // Вікно файла (FO-3.5, FO-4.7): зміщення верху — у файлі; рядок —
+            // відомий лише з `base`, інакше «невідомий».
+            crate::open::Shown::Source(state, Some(win)) | crate::open::Shown::Editor(state, Some(win)) => {
+                let ((row, col), _) = state.visible_points(cx);
+                (win.base.map(|base| (base + u64::from(row)) as u32), win.offset_of(row, col as usize))
+            }
+            // Зміщення у файлі, а не в буфері (FO-3.5): `\r` і сторінка.
+            crate::open::Shown::Source(state, None) | crate::open::Shown::Editor(state, None) => (top, state.file_offset_of(offset as usize, cx)),
+            _ => (top, offset),
+        })
     }
 
     /// Позиція екрана `id`, що лишається відкритим (такт стану вікна, S-2.3),
@@ -236,12 +231,26 @@ impl McShell {
         let Some(path) = self.file_by_id(id).and_then(|file| file.named().cloned()) else {
             return;
         };
+        // Екран без пункту позиції не пише — і кеша не чіпає (R-267).
+        if self.file_by_id(id).is_none_or(|file| file.entry_key().is_none()) {
+            return;
+        }
         // Та сама позиція вже в базі.
         if !self.link.position_unsaved(&path, &pos) {
             return;
         }
         if let Some(save) = self.file_by_id(id).and_then(|file| file.save_position(&pos)) {
             cx.spawn(async move |_, _| save.await).detach();
+        }
+    }
+
+    /// Позицію екрана `id` пише закриття пункту: кеш такту — і про неї,
+    /// інакше такт, що бачить ту саму позицію знову, її не пошле (R-267).
+    pub(crate) fn position_closed(&mut self, id: u64, pos: Option<&mc_textfile::FilePos>) {
+        if let (Some(path), Some(pos)) = (self.file_by_id(id).and_then(|file| file.named().cloned()), pos)
+            && self.file_by_id(id).is_some_and(|file| file.entry_key().is_some())
+        {
+            self.link.position_unsaved(&path, pos);
         }
     }
 
@@ -262,7 +271,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// FileNext / FilePrev (Ctrl+F / Ctrl+B, `mcview_load_next_prev`):
+    /// FileNext / FilePrev (Ctl-f / Ctl-b, `mcview_load_next_prev`):
     /// сусідній файл активної панелі по колу, каталоги минаючи; курсор панелі
     /// йде за ним. Поточний файл закривається (змінений — з питанням), на
     /// його місці — сусідній у перегляді.
@@ -291,10 +300,9 @@ impl McShell {
         // Сусідній файл — шлях запису панелі, де б вона не стояла (B-123).
         let path = list.entries()[index].path();
         self.active_list_mut().move_to(index);
-        if let Some(file) = self.file_mut() {
-            file.after_save = Some(AfterSave::View(path));
-        }
-        self.close_active(window, cx);
+        // Сусідній файл — у крок закриття, а не в екран заздалегідь: закриття,
+        // що вже чекає запису, лишається своїм (SPEC save-end SE-3.1, R-202).
+        self.close_active_then(Some(path), window, cx);
     }
 
     // --- Перегляд ------------------------------------------------------------
@@ -303,44 +311,63 @@ impl McShell {
     /// `false` — екран інший.
     pub(crate) fn view_scroll(
         &mut self,
-        how: crate::markdown_view::MarkdownScroll,
+        how: crate::markdown::MarkdownScroll,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use crate::markdown_view::MarkdownScroll;
-        if self.markdown_scroll(how, cx) {
+        use crate::markdown::MarkdownScroll;
+        use crate::scrolling::Shift;
+        if self.markdown_scroll(how, window, cx) {
             return true;
         }
         // Вікно файла: числа рядка стану просить перша дія людини (FO-2.6).
         let id = self.active_screen();
-        if let Some(win) = self.file().and_then(|file| file.window.as_deref()) {
-            // Ctrl+Home / Ctrl+End — на початок і кінець файла через вікно
+        if let Some(win) = self.file().and_then(FileScreen::win) {
+            // Ctl-Home / Ctl-End — на початок і кінець файла через вікно
             // (FO-4.2, FO-4.5).
-            let jump = match how {
-                MarkdownScroll::Top if win.start > 0 => Some(0),
-                MarkdownScroll::Bottom if win.end() < win.size => Some(win.size),
-                _ => None,
+            let jump = matches!(how, MarkdownScroll::Top) && win.start > 0;
+            let to_end = matches!(how, MarkdownScroll::Bottom);
+            // Пошук — від верху видимого; низ файла — від його кінця
+            // (`mcview_movement_fixups`, FS-4.3, R-72).
+            let size = win.size;
+            let from = match how {
+                MarkdownScroll::Bottom => size,
+                _ => 0,
             };
+            if let Some(win) = self.file_mut().and_then(FileScreen::win_mut) {
+                win.search_from = from;
+            }
             self.window_base(id, cx);
             self.window_lines(id, cx);
-            if let Some(pos) = jump {
-                self.window_jump(pos, window, cx);
+            if jump {
+                self.aim_screen(id, crate::open::Aim::Edge { bottom: false, size: None }, false, window, cx);
+                return true;
+            }
+            // Ctl-End — з новим розміром файла (FS-4.10, R-76).
+            if to_end {
+                self.window_to_end(window, cx);
                 return true;
             }
         }
         let found = crate::editsearch::found_style(&self.theme);
-        let Some(state) = self.active_source_mut() else {
+        let paces = crate::scrolling::paces(cx);
+        let Some(state) = self.active_source() else {
             return false;
         };
+        let rows = state.page_rows(cx) as usize;
         match how {
-            MarkdownScroll::Lines(n) => state.scroll_lines(n as f64, window, cx),
+            MarkdownScroll::Lines(n) => self.text_shift(Shift::Rows(n as i64, paces.line), window, cx),
             MarkdownScroll::Pages(n) => {
-                let page = (state.page_rows(cx) - 1.).max(1.);
-                state.scroll_lines(page * n as f64, window, cx)
+                let page = if n.abs() < 1. { rows / 2 } else { rows.saturating_sub(1) };
+                let shift = self.hand.page(n > 0., page.max(1), rows, &paces);
+                self.text_shift(shift, window, cx);
             }
             MarkdownScroll::Top => state.scroll_edge(false, window, cx),
             MarkdownScroll::Bottom => state.scroll_edge(true, window, cx),
         }
+        let Some(state) = self.active_source_mut() else {
+            return false;
+        };
         // `mcview_movement_fixups`: пошук — від першого видимого рядка, End —
         // від кінця файла; знайдене гасне.
         state.view_search_start = match how {
@@ -351,6 +378,17 @@ impl McShell {
             }
         };
         state.show_found(None, found, cx);
+        // Вигляд вікна: верх видимого — зміщенням у файлі (FS-4.3).
+        if !matches!(how, MarkdownScroll::Bottom)
+            && let Some(file) = self.file()
+            && let (Some(win), Some(state)) = (file.win(), file.window_editor())
+        {
+            let ((row, col), _) = state.visible_points(cx);
+            let from = win.offset_of(row, col as usize);
+            if let Some(win) = self.file_mut().and_then(FileScreen::win_mut) {
+                win.search_from = from;
+            }
+        }
         cx.notify();
         true
     }
@@ -365,26 +403,56 @@ impl McShell {
         true
     }
 
-    /// Ctrl+W у переглядачі-редакторі: перенос рядків лише для нього.
+    /// Ctl-w у переглядачі-редакторі: перенос рядків лише для нього.
     pub(crate) fn source_wrap(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.active_source_mut() else {
             return false;
         };
         state.view_wrap = !state.view_wrap;
         state.set_wrap(state.view_wrap, cx);
+        self.wrapping_notice(cx);
         cx.notify();
         true
     }
 
+    /// Перенос активного екрана, що почався, довший за секунду — видно
+    /// блоком очікування, доки не скінчиться (FO-9.3, FS-5.5, R-279).
+    /// Ширина поля змінилась (розмір вікна, смуга номерів): перенос почнеться
+    /// з наступним кадром, і блок «Wrapping lines» — тоді ж (FO-9.3, R-68).
+    pub(crate) fn wrapping_notice_next_frame(&mut self, cx: &mut Context<Self>) {
+        self.with_window(|_, window, cx| cx.on_next_frame(window, |this, _, cx| this.wrapping_notice(cx)), cx);
+    }
+
+    pub(crate) fn wrapping_notice(&mut self, cx: &mut Context<Self>) {
+        let id = self.active_screen();
+        let Some(file) = self.file_by_id(id) else { return };
+        let Some(state) = file.shown().and_then(|shown| shown.editor()) else { return };
+        let wait = state.wrap_done(cx);
+        let notice = self.wait_notice("Wrapping lines", cx);
+        let task = cx.spawn(async move |this, cx| {
+            wait.await;
+            this.update(cx, |this, cx| {
+                if let Some(file) = this.file_by_id_mut(id) {
+                    file.wrapping = None;
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(file) = self.file_by_id_mut(id) {
+            file.wrapping = Some((notice, task));
+        }
+    }
+
     /// Рядок стану переглядача-редактора — як у `mc_viewer`: шлях, рядок і
     /// скільки прочитано.
-    pub(crate) fn render_source(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_source(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = self.active_source() else {
             return div().into_any_element();
         };
         let columns = self.metrics.columns_in(window.viewport_size().width);
         let status = state.status(window, cx);
-        let right = match self.file().and_then(|file| file.window.as_deref()) {
+        let right = match self.file().and_then(FileScreen::win) {
             // Вікно файла (FO-4.4): відсоток — за байтами, відомий одразу;
             // рядок і рядків — коли Opsbox їх порахував, а до того зміщення
             // верху й розмір у КіБ, як у `mc_viewer`.
@@ -398,12 +466,7 @@ impl McShell {
                 }
             }
             None => {
-                // Вигляд з тексту репліки (FO-8.2): номери — файла, тобто
-                // репліки, а не шматка, що в нього лежить.
-                let (top_line, lines) = match self.file().and_then(|file| Some((file.view_stage.as_ref()?.replica_row()?, file.editor()?))) {
-                    Some((from_row, editor)) => (status.top_line + from_row, editor.line_count(cx)),
-                    None => (status.top_line, status.lines),
-                };
+                let (top_line, lines) = (status.top_line, status.lines);
                 let percent = if lines <= 1 {
                     100
                 } else {
@@ -420,8 +483,8 @@ impl McShell {
         // свій буфер без правок (SPEC instant-open FO-8.2, FO-2.7).
         let modified = match self.file() {
             Some(file) if file.editor().is_some() => file.modified(cx),
-            Some(file) => match file.window.as_deref() {
-                Some(win) => win.modified,
+            Some(file) => match file.win() {
+                Some(win) => win.text.modified(),
                 None => status.modified,
             },
             None => status.modified,
@@ -432,8 +495,9 @@ impl McShell {
         let modified_at = status.modified.then(|| mc_text::display_width(&name) + 1);
         let name = if status.modified { format!("{name} M") } else { name };
         let line = format!("{}{right}", pad_right(&name, columns.saturating_sub(right.len())));
-        let editor_line = self.metrics.line_height.round();
-        let rows = self.editor_rows(window);
+        let line_height = self.metrics.line_height;
+        let rows = self.file_rows(window);
+        state.set_row_pixels(crate::scrolling::row_pixels(&self.metrics));
         div()
             .size_full()
             .flex()
@@ -448,7 +512,7 @@ impl McShell {
             .child(
                 div()
                     .relative()
-                    .h(editor_line * rows as f32)
+                    .h(line_height * rows as f32)
                     .overflow_hidden()
                     // Каретки в переглядачі нема: клік віддає фокус
                     // редактору Zed, а він малює курсор, — фокус одразу
@@ -472,10 +536,47 @@ impl McShell {
                             });
                         }
                     }))
-                    // Перенос у переглядачі — по словах, без гачків (DR-061).
-                    .child(state.editor.clone()),
+                    // Перенос у переглядачі — по словах, без гачків (DR-061);
+                    // гачок ↩ — лише на шві межі шматка (FO-9.6, B-190).
+                    .child(self.text_wheel(cx))
+                    .child(state.editor.clone())
+                    .child(self.record_editor_body(&state.editor, rows, columns, line_height))
+                    // Протягування без Sht — виділення вигляду (B-189): жест розпізнає вікно, клік
+                    // — на відпусканні, протягування — блок без руху каретки (I-4.17e).
+                    .child(mc_widget::screen::record_drag_select(crate::selection::SelectTarget::Viewer.tag()))
+                    .child(self.seam_hooks(state.chunk_seams(rows, window, cx), line_height, columns)),
             )
             .into_any_element()
+    }
+
+    /// Гачок ↩ одразу за текстом рядка, обірваного межею шматка (FO-9.6,
+    /// B-190): рядок файла триває на наступному рядку екрана. Тонка лінія,
+    /// як гачки редактора (DR-051), — не знак.
+    fn seam_hooks(&self, seams: mc_editor::Seams, line: gpui::Pixels, columns: usize) -> AnyElement {
+        let metrics = self.metrics.clone();
+        let mut color = self.theme.panel.fg;
+        color.a = 0.5;
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let cell = metrics.cell_width;
+                let t = metrics.line_thickness;
+                for &(row, column) in &seams.rows {
+                    let at = column as f32 - seams.left;
+                    if at < 0. || at >= columns as f32 {
+                        continue;
+                    }
+                    let top = bounds.origin.y + line * (row as f32 - seams.offset);
+                    let x = bounds.origin.x + cell * at;
+                    crate::screens::paint_hook(window, &metrics, x, top, cell, line, t, false, color);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
     }
 
     /// Картинка — вписана в екран під рядком стану.

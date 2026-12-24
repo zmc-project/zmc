@@ -1,6 +1,6 @@
 [package]
 name = "zmc_opsbox"
-version = "0.19.0"
+version = "0.21.0"
 edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
@@ -10,9 +10,11 @@ workspace = true
 name = "zmc-opsbox"
 path = "src/main.rs"
 [dependencies]
+mc_paths.workspace = true
 anyhow.workspace = true
 mc_opsbox.workspace = true
 mc_proto.workspace = true
+mc_vfs.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 mc_agent.workspace = true
@@ -21,9 +23,9 @@ capnp.workspace = true
 capnp-rpc.workspace = true
 futures.workspace = true
 mc_session.workspace = true
-mc_vfs.workspace = true
 mc_fileops.workspace = true
 mc_viewer.workspace = true
+mc_markdown.workspace = true
 mc_textfile.workspace = true
 clock.workspace = true
 text.workspace = true

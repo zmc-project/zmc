@@ -239,6 +239,7 @@ impl node::Server for Refused {
         undo_append: UndoAppendParams, UndoAppendResults;
         remove: RemoveParams, RemoveResults;
         info: InfoParams, InfoResults;
+        is_sparse: IsSparseParams, IsSparseResults;
     }
 
     refused_found! {
@@ -292,6 +293,9 @@ impl view_file::Server for Refused {
         line_of: LineOfParams, LineOfResults;
         search: SearchParams, SearchResults;
         probe: ProbeParams, ProbeResults;
+        lines: LinesParams, LinesResults;
+        window: WindowParams, WindowResults;
+        markdown: MarkdownParams, MarkdownResults;
     }
 }
 

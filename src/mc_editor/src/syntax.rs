@@ -176,7 +176,7 @@ fn reparse_on_new_languages(registry: &Arc<LanguageRegistry>, cx: &mut App) {
 }
 
 /// Таблиці підсвітки мов будуються за темою реєстру, а реєстр бере її
-/// лише при відкритті файла: без цього після Ctrl+S «вимкнути, увімкнути»
+/// лише при відкритті файла: без цього після Ctl-s «вимкнути, увімкнути»
 /// мови лишались би з порожньою темою, доки не відкриється ще щось.
 pub fn theme_changed(cx: &mut App) {
     let languages = languages(cx);
@@ -318,10 +318,14 @@ async fn prepare_inner(buffer: Entity<Buffer>, path: &Path, first_line: &str, te
         let too_big = languages.size_limit.is_some_and(|limit| size > limit);
         // Вкладені мови (код у markdown) беруться з того самого реєстру.
         buffer.read(cx).set_language_registry(registry.clone());
+        // Вибрана вручну мова понад поріг — теж лише для шматка: повного
+        // розбору там нема назавжди (FO-10.4, R-88).
         if let Some(name) = forced {
-            return Some((registry.clone(), registry.language_for_name(&name).map(Result::ok).boxed(), false));
+            if too_big {
+                buffer.update(cx, |buffer, cx| buffer.set_language(None, cx));
+            }
+            return Some((registry.clone(), registry.language_for_name(&name).map(Result::ok).boxed(), too_big));
         }
-        // Мову, вибрану вручну, поріг не зупиняє — лише впізнану за файлом.
         // Мови за файлом нема (чи файл завеликий) — і вибрана раніше вручну
         // знімається: «автоматично» тут означає «без мови» (codeReview260929
         // WGF #84, 261006-1100 WGF #36).

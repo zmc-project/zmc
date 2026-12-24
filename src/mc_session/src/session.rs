@@ -7,7 +7,6 @@
 use crate::asked::Ask as _;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::rc::{Rc, Weak};
 
 use futures::channel::mpsc;
@@ -54,6 +53,9 @@ pub enum SessionEvent {
     /// Своя сесія переприв'язалась на новому з'єднанні (SPEC transitions
     /// TS-12.2, крок 6): вікно перечитує панелі.
     Rebound,
+    /// Run, який вікно знає, змінився без вікна, поки з'єднання не було
+    /// (S-2.4, shown SH-5.1, R-112): позначка `•`.
+    RunChanged(u64),
 }
 
 /// Фаза сесії відносно з'єднання (SPEC transitions TS-12.1).
@@ -98,6 +100,13 @@ pub type ShellStarted = (ShellMirror, u64, mpsc::UnboundedReceiver<ShellEvent>);
 /// (PT-2.17, крок 4).
 /// Запуск Run тримає свої копії, доки не знайде Run (PT-4.11): знайшовши,
 /// вважає їх переданими; не знайшовши, відпускає їх чергою звільнень.
+/// Запуски, що чекали й скінчились на перезапуску Opsbox (`restored`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restarted {
+    pub runs: usize,
+    pub shells: usize,
+}
+
 enum Pending {
     Run { key: crate::RequestKey, events: mpsc::UnboundedSender<RunEvent>, copies: Vec<crate::CopyGuard>, reply: futures::channel::oneshot::Sender<VfsResult<(RunHandle, u64, bool)>> },
     Shell { key: crate::RequestKey, events: mpsc::UnboundedSender<ShellEvent>, reply: futures::channel::oneshot::Sender<VfsResult<(ShellHandle, u64)>> },
@@ -280,19 +289,45 @@ impl Session {
         }
     }
 
+    /// Факти нового з'єднання тієї самої сесії (Resumed): Opsbox той самий
+    /// процес, тож змінні Parent shell, уже відомі, лишаються, доки не
+    /// прийде свіже середовище (`refresh_host_env` після `Rebound`,
+    /// host-rule HR-4.1, R-34).
+    pub fn set_host_info_resumed(&self, mut info: crate::HostInfo) {
+        if self.0.env.get() == HostEnv::Known
+            && let Some(old) = self.0.facts.borrow().as_ref()
+        {
+            info.env = old.env.clone();
+        }
+        *self.0.facts.borrow_mut() = Some(info);
+        self.0.facts_rev.set(self.0.facts_rev.get() + 1);
+    }
+
+    /// Середовище Parent shell — спитати наново одразу (після повернення):
+    /// до відповіді діє попереднє.
+    pub fn refresh_host_env(&self) {
+        if self.runner().is_none() || self.0.env.get() == HostEnv::Asking {
+            return;
+        }
+        let asked = self.host_env();
+        self.spawner().spawn(Box::pin(async move {
+            let _ = asked.await;
+        }));
+    }
+
     /// Середовище хоста — змінні Parent shell (SPEC §43.4): у факти лише на
     /// успіх (PT-4.7). Помилка — як є: `NotStarted` з причиною Pult показує;
     /// до успіху в фактах середовище Opsbox, і наступна потреба `$X` питає
     /// знову (`want_host_env`).
-    pub fn host_env(&self) -> LocalBoxFuture<'static, VfsResult<()>> {
+    pub fn host_env(&self) -> crate::Reply<VfsResult<()>> {
         let Some(runner) = self.runner() else {
-            return Box::pin(async { Err(mc_vfs::VfsError::Protocol("the session is not ready yet".into())) });
+            return crate::Reply::ready(Err(mc_vfs::VfsError::Protocol("the session is not ready yet".into())));
         };
+        let before = self.0.env.get();
         self.0.env.set(HostEnv::Asking);
         let asked = runner.environment();
         let weak = self.downgrade();
-        Box::pin(async move {
-            let result = asked.await;
+        asked.map(move |result| {
             let Some(this) = Session::upgrade(&weak) else { return result.map(drop) };
             match result {
                 Ok(vars) => {
@@ -303,8 +338,9 @@ impl Session {
                     this.0.env.set(HostEnv::Known);
                     Ok(())
                 }
+                // Попереднє відоме середовище лишається відомим (R-34).
                 Err(err) => {
-                    this.0.env.set(HostEnv::Unknown);
+                    this.0.env.set(if before == HostEnv::Known { HostEnv::Known } else { HostEnv::Unknown });
                     Err(err)
                 }
             }
@@ -416,14 +452,6 @@ impl Session {
                 mirror.handle = this.link_host().runner_into(mirror.log_limit, mirror.events.clone());
                 mirror.handle.clone()
             });
-            if let Some(calls) = this.0.commands.borrow().clone() {
-                let registered = this.link_host().set_command_sink_into(calls);
-                work.push(Box::pin(async move {
-                    if let Err(err) = registered.await {
-                        log::warn!("command socket: {err}");
-                    }
-                }));
-            }
             if let Some(runner) = runner {
                 work.extend(this.live_runs().iter().map(|run| Box::pin(run.rebind(&runner, &this, attempt)) as LocalBoxFuture<'static, ()>));
             }
@@ -435,7 +463,7 @@ impl Session {
                     this.0.events.deliver(SessionEvent::Spawn(op.attach()));
                 }
             }
-            work.extend(this.live_filters().iter().map(|filter| filter.attach(attempt)));
+            work.extend(this.live_filters().iter().map(|filter| Box::pin(filter.attach(attempt)) as LocalBoxFuture<'static, ()>));
             futures::future::join_all(work).await;
             if !this.still(attempt) {
                 return;
@@ -451,6 +479,17 @@ impl Session {
             this.bound();
             for (seq, release) in this.queued_releases() {
                 this.0.events.deliver(SessionEvent::Spawn(this.send_release_quiet(seq, release)));
+            }
+            // Приймач команд — лише тепер: Opsbox, отримавши його, одразу
+            // переказує виклики, що чекали за обрив (PT-7.2), а виконати їх
+            // вікно може лише з прив'язаною сесією.
+            if let Some(calls) = this.0.commands.borrow().clone() {
+                let registered = this.link_host().set_command_sink_into(calls);
+                this.0.events.deliver(SessionEvent::Spawn(Box::pin(async move {
+                    if let Err(err) = registered.await {
+                        log::warn!("command socket: {err}");
+                    }
+                })));
             }
             let binders: Vec<Binder> = this.0.binders.borrow().clone();
             for binder in &binders {
@@ -493,8 +532,8 @@ impl Session {
     /// `Session.state` разом. Запуск, що чекає, знаходить свій об'єкт за
     /// ключем; не знайшовши — помилка «не дійшло». Невідоме — нові дзеркала
     /// подіями вікну. Список, що не прийшов (обрив), — звірка наступного
-    /// повернення.
-    fn reconcile(&self, known_ops: Vec<crate::OpMirror>) -> LocalBoxFuture<'static, ()> {
+    /// повернення. `true` — список Shells прийшов, і він порожній.
+    fn reconcile(&self, known_ops: Vec<crate::OpMirror>) -> LocalBoxFuture<'static, bool> {
         let runner = self.runner();
         let runs = runner.as_ref().map(RunnerHandle::list);
         let shells = self.link_host().shells().clone();
@@ -516,10 +555,12 @@ impl Session {
             if let (Some(runner), Some(Ok(infos))) = (runner, runs) {
                 work.push(this.adopt_runs(runner, infos));
             }
+            let no_shells = matches!(&shell_list, Ok(infos) if infos.is_empty());
             if let Ok(infos) = shell_list {
                 work.push(this.adopt_shells(shells, infos));
             }
             futures::future::join_all(work).await;
+            no_shells
         })
     }
 
@@ -539,6 +580,11 @@ impl Session {
         let mut work: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
         for info in infos {
             if self.0.runs.borrow().get(&info.id).and_then(Weak::upgrade).is_some() {
+                // Позначку Opsbox знято, коли він віддав список: відомому Run
+                // вона доходить подією, а не губиться (R-112).
+                if info.changed {
+                    self.0.events.deliver(SessionEvent::RunChanged(info.id));
+                }
                 continue;
             }
             let mine = info.key.is_some().then(|| waiting.iter().position(|pending| pending.key() == info.key)).flatten();
@@ -557,8 +603,12 @@ impl Session {
                         Err(mc_vfs::VfsError::NotFound) => {
                             let _ = reply.send(Err(mc_vfs::VfsError::Lost(RUN_NOT_REACHED.into())));
                         }
-                        // Обрив — наступне повернення звірить знову.
-                        Err(_) => this.0.pending.borrow_mut().push(Pending::Run { key, events, copies, reply }),
+                        // Обрив — наступне повернення звірить знову; відмова
+                        // Opsbox — кінець запуску з причиною (CE-1.2).
+                        Err(mc_vfs::VfsError::Lost(_)) => this.0.pending.borrow_mut().push(Pending::Run { key, events, copies, reply }),
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
                     }
                 }));
                 continue;
@@ -605,7 +655,10 @@ impl Session {
                         Err(mc_vfs::VfsError::NotFound) => {
                             let _ = reply.send(Err(mc_vfs::VfsError::Lost(crate::shell::SHELL_NOT_REACHED.into())));
                         }
-                        Err(_) => this.0.pending.borrow_mut().push(Pending::Shell { key, events, reply }),
+                        Err(mc_vfs::VfsError::Lost(_)) => this.0.pending.borrow_mut().push(Pending::Shell { key, events, reply }),
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
                     }
                 }));
                 continue;
@@ -635,8 +688,17 @@ impl Session {
     /// Opsbox перезапускався (`Restored`, PT-2.21): процесів сесії нема.
     /// Запуски, що чекають, закінчуються з причиною, дзеркала Shells
     /// отримують `Ended` з тією самою причиною.
-    pub fn restored(&self) {
-        for pending in std::mem::take(&mut *self.0.pending.borrow_mut()) {
+    /// Скільки запусків, що чекали, скінчено — Run і Shell окремо (CE-4.5):
+    /// їхні відповіді вікно, що вже взяло нову сесію, не побачить, тож
+    /// причину показує воно саме.
+    pub fn restored(&self) -> Restarted {
+        let pending = std::mem::take(&mut *self.0.pending.borrow_mut());
+        let mut failed = Restarted::default();
+        for pending in pending {
+            match pending {
+                Pending::Run { .. } => failed.runs += 1,
+                Pending::Shell { .. } => failed.shells += 1,
+            }
             pending.fail(RESTARTED);
         }
         for shell in self.live_shells() {
@@ -644,6 +706,7 @@ impl Session {
         }
         // Операцій сесії в Opsbox уже нема: забувати нічого.
         self.0.forgetting.borrow_mut().clear();
+        failed
     }
 
     fn live_ops(&self) -> Vec<crate::OpMirror> {
@@ -730,7 +793,7 @@ impl Session {
 
     /// `Session.held`: пункти з екраном, команди фільтрованого перегляду й
     /// копії, які тримає вікно (§0.4, п. 6).
-    fn held(&self, docs: &[crate::document::DocMirror], filters: &[crate::launch::FilterMirror]) -> impl Future<Output = ()> + 'static + use<> {
+    fn held(&self, docs: &[crate::document::DocMirror], filters: &[crate::launch::FilterMirror]) -> crate::Reply<()> {
         let copies = self.live_copies();
         let mut request = self.link_host().session().held_request();
         {
@@ -749,12 +812,7 @@ impl Session {
         }
         // Відповідь — після звірки реплік потоком документів: підключати
         // дзеркала можна лише після неї (TS-12.2, крок 3).
-        let sent = request.ask();
-        async move {
-            if let Err(err) = sent.await {
-                log::warn!("held: {err}");
-            }
-        }
+        request.ask(crate::host::fire("held"))
     }
 
     /// Звільнення в черзі зараз: номер і саме звільнення.
@@ -803,7 +861,7 @@ impl Session {
         Box::pin(async move {
             let result = sent.await;
             if let Err(err) = &result
-                && err.kind == capnp::ErrorKind::Disconnected
+                && crate::is_lost(err)
             {
                 return false;
             }
@@ -828,8 +886,8 @@ impl Session {
         let entry = object.clone();
         crate::Found {
             object,
-            reply: Box::pin(async move {
-                let (number, existed) = reply.await?;
+            reply: reply.map(move |reply| {
+                let (number, existed) = reply?;
                 Ok(match (!existed).then(|| this.claim_with(number, Some((entry, link)))).flatten() {
                     Some(key) => crate::document::Added::Fresh(key),
                     None => crate::document::Added::Existing(number),
@@ -841,12 +899,11 @@ impl Session {
     /// F4 одним очікуванням (PT-5.9): `Documents.add` і конвеєром `open` на
     /// його пункті. Відповідь — пункт і, окремо, відкриття: відмову
     /// `TooLarge` Pult показує питанням, а пункт лишається.
-    pub fn add_and_open(&self, place: &mc_vfs::DocPlace, fallback: &str, size_limit: u64) -> LocalBoxFuture<'static, VfsResult<(crate::document::Added, VfsResult<OpenedDocument>)>> {
+    pub fn add_and_open(&self, place: &mc_vfs::DocPlace, fallback: &str, size_limit: u64) -> crate::Reply<VfsResult<(crate::document::Added, VfsResult<OpenedDocument>)>> {
         let crate::Found { object, reply } = self.add_entry(place, crate::document::EntryHow::Edit);
         let opened = object.open(fallback, size_limit);
         let this = self.clone();
-        Box::pin(async move {
-            let (added, opened) = futures::join!(reply, opened);
+        reply.join(opened).map(move |(added, opened)| {
             let added = added?;
             let number = match &added {
                 crate::document::Added::Fresh(key) => key.number(),
@@ -858,20 +915,28 @@ impl Session {
 
     /// F4 у два етапи (SPEC instant-open FO-7.1): `Documents.add`, конвеєром
     /// `view` для першого етапу й `open` для репліки. Перша відповідь — пункт і
-    /// файл для вікна; друга — документ, коли текст дійде.
+    /// файл для вікна; друга — документ, коли текст дійде. `line` — рядок
+    /// позиції запиту (з одиниці): його зміщення — третя відповідь, теж
+    /// конвеєром на файлі перегляду, до першого вікна (FO-7.1, SPEC
+    /// file-screen-query FQ-5.1).
     #[allow(clippy::type_complexity)]
     pub fn add_view_and_open(
         &self,
         place: &mc_vfs::DocPlace,
         fallback: &str,
         size_limit: u64,
-    ) -> (LocalBoxFuture<'static, VfsResult<(crate::document::Added, VfsResult<ViewedFile>)>>, LocalBoxFuture<'static, VfsResult<OpenedDocument>>) {
+        line: Option<u64>,
+    ) -> (
+        crate::Reply<VfsResult<(crate::document::Added, VfsResult<ViewedFile>)>>,
+        crate::Reply<VfsResult<OpenedDocument>>,
+        Option<crate::Reply<VfsResult<u64>>>,
+    ) {
         let crate::Found { object, reply } = self.add_entry(place, crate::document::EntryHow::Edit);
         let crate::Found { object: file, reply: viewed } = object.view();
+        let line_offset = line.map(|line| file.line_offset(line));
         let opened = object.open(fallback, size_limit);
         let (number_tx, number_rx) = futures::channel::oneshot::channel::<u64>();
-        let first = Box::pin(async move {
-            let (added, viewed) = futures::join!(reply, viewed);
+        let first = reply.join(viewed).map(move |(added, viewed)| {
             let added = added?;
             let number = match &added {
                 crate::document::Added::Fresh(key) => key.number(),
@@ -881,23 +946,20 @@ impl Session {
             Ok((added, viewed.map(|viewed| (file, viewed))))
         });
         let this = self.clone();
-        let second = Box::pin(async move {
-            let opened = opened.await?;
+        let second = opened.then(move |opened| async move {
+            let opened = opened?;
             let number = number_rx.await.map_err(|_| mc_vfs::VfsError::Lost("the entry is gone".into()))?;
             Ok(this.mirror_of(number, opened))
         });
-        (first, second)
+        (first, second, line_offset)
     }
 
     /// F3 одним очікуванням (PT-5.10): `Documents.add` і конвеєром `view` на
     /// його пункті.
-    pub fn add_and_view(&self, place: &mc_vfs::DocPlace, how: crate::document::EntryHow) -> LocalBoxFuture<'static, VfsResult<(crate::document::Added, VfsResult<ViewedFile>)>> {
+    pub fn add_and_view(&self, place: &mc_vfs::DocPlace, how: crate::document::EntryHow) -> crate::Reply<VfsResult<(crate::document::Added, VfsResult<ViewedFile>)>> {
         let crate::Found { object, reply } = self.add_entry(place, how);
         let crate::Found { object: file, reply: viewed } = object.view();
-        Box::pin(async move {
-            let (added, viewed) = futures::join!(reply, viewed);
-            Ok((added?, viewed.map(|viewed| (file, viewed))))
-        })
+        reply.join(viewed).map(move |(added, viewed)| Ok((added?, viewed.map(|viewed| (file, viewed)))))
     }
 
     /// Ключ наявного пункту `entry` (SO-4.5): `None` — живий ключ уже є,
@@ -941,21 +1003,21 @@ impl Session {
     /// Відкрити буфер пункту ключа `key` (PT-5.9): дзеркало репліки, стан
     /// відкриття й канал подій. Файл, більший за `size_limit` (0 — без
     /// межі), — `TooLarge`.
-    pub fn open_document(&self, key: &crate::document::EntryKey, fallback: &str, size_limit: u64) -> LocalBoxFuture<'static, VfsResult<OpenedDocument>> {
+    pub fn open_document(&self, key: &crate::document::EntryKey, fallback: &str, size_limit: u64) -> crate::Reply<VfsResult<OpenedDocument>> {
         let entry = key.number();
         let opened = self.entry_object(entry, key.object_ref()).open(fallback, size_limit);
         let this = self.clone();
-        Box::pin(async move { Ok(this.mirror_of(entry, opened.await?)) })
+        opened.map(move |opened| Ok(this.mirror_of(entry, opened?)))
     }
 
     /// Список відкритих файлів сесії (EK-3.5).
-    pub fn list_entries(&self) -> LocalBoxFuture<'static, VfsResult<Vec<crate::document::EntryInfo>>> {
-        Box::pin(self.documents().list())
+    pub fn list_entries(&self) -> crate::Reply<VfsResult<Vec<crate::document::EntryInfo>>> {
+        self.documents().list()
     }
 
     /// Пункти, незбережене яких пропаде, якщо закрити сесію (EK-4.3).
-    pub fn closing_entries(&self) -> LocalBoxFuture<'static, VfsResult<Vec<crate::document::EntryInfo>>> {
-        Box::pin(self.documents().closing())
+    pub fn closing_entries(&self) -> crate::Reply<VfsResult<Vec<crate::document::EntryInfo>>> {
+        self.documents().closing()
     }
 
     /// Інший показ пункту `entry` — чергою звільнень (PT-5.1), де останнє
@@ -980,7 +1042,8 @@ impl Session {
     /// Підхоплена сесія (PickedUp, EN-8.3): дзеркала Runs, Shells і операцій
     /// — зі списків Opsbox, подіями (тим самим шляхом, що крок 4
     /// переприв'язки, PT-3.18).
-    pub fn adopt(&self) -> LocalBoxFuture<'static, ()> {
+    /// `true` — Shells у сесії нема жодного (піднята з диска, SL-14.1).
+    pub fn adopt(&self) -> LocalBoxFuture<'static, bool> {
         self.reconcile(Vec::new())
     }
 
@@ -990,6 +1053,15 @@ impl Session {
         let handle = self.host().runner_into(log_limit, events.clone());
         *self.0.runner.borrow_mut() = Some(RunnerMirror { log_limit, events, handle });
         received
+    }
+
+    /// Новий бюджет виводу Runs (SH-4.8, R-87): Opsbox — одразу, а
+    /// перепідключення бере його ж.
+    pub fn set_log_limit(&self, log_limit: u64) -> Option<crate::Reply<()>> {
+        let mut runner = self.0.runner.borrow_mut();
+        let mirror = runner.as_mut()?;
+        mirror.log_limit = log_limit;
+        Some(mirror.handle.set_log_limit(log_limit))
     }
 
     /// Поточний Runner; `None` — Runner ще не запущено.
@@ -1003,20 +1075,24 @@ impl Session {
     /// стартував — копії його; відмова (копія не цієї сесії — `notFound` від
     /// Opsbox, PT-2.35) чи невдалий старт — запобіжники відпускають копії
     /// кожен у свою сесію; обрив — копії тримає запуск, що чекає.
-    pub fn run(&self, spec: &crate::run::RunSpec, copies: Vec<crate::CopyGuard>) -> LocalBoxFuture<'static, VfsResult<RunStarted>> {
+    pub fn run(&self, spec: &crate::run::RunSpec, copies: Vec<crate::CopyGuard>) -> crate::Reply<VfsResult<RunStarted>> {
         let Some(runner) = self.runner() else {
-            return Box::pin(async { Err(mc_vfs::VfsError::Protocol("the session is not ready yet".into())) });
+            return crate::Reply::ready(Err(mc_vfs::VfsError::Protocol("the session is not ready yet".into())));
         };
         if self.id().is_none() {
-            return Box::pin(async { Err(mc_vfs::VfsError::Lost(RUN_NOT_REACHED.into())) });
+            return crate::Reply::ready(Err(mc_vfs::VfsError::Lost(RUN_NOT_REACHED.into())));
         }
         let key = crate::next_key();
         let (events, received) = mpsc::unbounded();
         let objects: Vec<_> = copies.iter().map(crate::CopyGuard::hand_over).collect();
         let started = runner.run_into(key, spec, &objects, events.clone());
-        let this = self.clone();
-        Box::pin(async move {
-            let (handle, id, keep) = match started.await {
+        // Сесію запуск тримає слабко (RH-1.7, R-60): покинута вікном сесія
+        // падає разом зі своїми запусками, що чекають, і запуск кінчається
+        // «did not reach», хоч би яким шляхом вікно її покинуло.
+        let weak = self.downgrade();
+        let lost = || mc_vfs::VfsError::Lost(RUN_NOT_REACHED.into());
+        started.then(move |started| async move {
+            let (handle, id, keep) = match started {
                 Ok(started) => {
                     copies.into_iter().for_each(crate::CopyGuard::handed);
                     started
@@ -1025,11 +1101,12 @@ impl Session {
                 // `Runner.list` на поверненні знайде Run за ключем.
                 Err(mc_vfs::VfsError::Lost(_)) => {
                     let (reply, answer) = futures::channel::oneshot::channel();
-                    this.0.pending.borrow_mut().push(Pending::Run { key, events: events.clone(), copies, reply });
-                    answer.await.unwrap_or_else(|_| Err(mc_vfs::VfsError::Lost(RUN_NOT_REACHED.into())))?
+                    Session::upgrade(&weak).ok_or_else(lost)?.0.pending.borrow_mut().push(Pending::Run { key, events: events.clone(), copies, reply });
+                    answer.await.unwrap_or_else(|_| Err(lost()))?
                 }
                 Err(err) => return Err(err),
             };
+            let this = Session::upgrade(&weak).ok_or_else(lost)?;
             let mirror = RunMirror::new(id, handle, events, this.spawner());
             this.0.runs.borrow_mut().insert(id, mirror.downgrade());
             Ok((mirror, id, keep, received))
@@ -1039,24 +1116,27 @@ impl Session {
     /// Відкрити Shell (shell-layer SL-12.2): дзеркало в реєстрі сесії
     /// (PT-3.18), номер, канал подій. Обрив посеред виклику — відкриття, що
     /// чекає, як запуск Run (PT-2.17, крок 4).
-    pub fn open_shell(&self, spec: &crate::shell::ShellSpec) -> LocalBoxFuture<'static, VfsResult<ShellStarted>> {
+    pub fn open_shell(&self, spec: &crate::shell::ShellSpec) -> crate::Reply<VfsResult<ShellStarted>> {
         if self.id().is_none() {
-            return Box::pin(async { Err(mc_vfs::VfsError::Lost(crate::shell::SHELL_NOT_REACHED.into())) });
+            return crate::Reply::ready(Err(mc_vfs::VfsError::Lost(crate::shell::SHELL_NOT_REACHED.into())));
         }
         let key = crate::next_key();
         let (events, received) = mpsc::unbounded();
         let opened = self.host().shells().open_keyed(key, spec, events.clone());
-        let this = self.clone();
-        Box::pin(async move {
-            let (handle, id) = match opened.await {
+        // Сесію відкриття тримає слабко, як запуск Run (RH-1.7, R-60).
+        let weak = self.downgrade();
+        let lost = || mc_vfs::VfsError::Lost(crate::shell::SHELL_NOT_REACHED.into());
+        opened.then(move |opened| async move {
+            let (handle, id) = match opened {
                 Ok(opened) => opened,
                 Err(mc_vfs::VfsError::Lost(_)) => {
                     let (reply, answer) = futures::channel::oneshot::channel();
-                    this.0.pending.borrow_mut().push(Pending::Shell { key, events: events.clone(), reply });
-                    answer.await.unwrap_or_else(|_| Err(mc_vfs::VfsError::Lost(crate::shell::SHELL_NOT_REACHED.into())))?
+                    Session::upgrade(&weak).ok_or_else(lost)?.0.pending.borrow_mut().push(Pending::Shell { key, events: events.clone(), reply });
+                    answer.await.unwrap_or_else(|_| Err(lost()))?
                 }
                 Err(err) => return Err(err),
             };
+            let this = Session::upgrade(&weak).ok_or_else(lost)?;
             let mirror = ShellMirror::new(id, handle, events, this.spawner());
             this.0.shells.borrow_mut().insert(id, mirror.downgrade());
             Ok((mirror, id, received))
@@ -1064,28 +1144,28 @@ impl Session {
     }
 
     /// Shells сесії в Opsbox (SL-14.1).
-    pub fn shells_list(&self) -> LocalBoxFuture<'static, VfsResult<Vec<ShellInfo>>> {
-        Box::pin(self.host().shells().list())
+    pub fn shells_list(&self) -> crate::Reply<VfsResult<Vec<ShellInfo>>> {
+        self.host().shells().list()
     }
 
     /// Тимчасовий файл на хості — копія вікна (EN-4.4).
-    pub fn temp_copy(&self, name: &std::ffi::OsStr, data: &[u8], executable: bool) -> LocalBoxFuture<'static, VfsResult<crate::CopyGuard>> {
+    pub fn temp_copy(&self, name: &std::ffi::OsStr, data: &[u8], executable: bool) -> crate::Reply<VfsResult<crate::CopyGuard>> {
         let link = self.0.attempt.get();
         let made = self.files().temp_file(name, data, executable);
         let this = self.clone();
-        Box::pin(async move {
-            let (info, copy) = made.await?;
+        made.map(move |made| {
+            let (info, copy) = made?;
             Ok(crate::CopyGuard::new(info, copy, link, &this))
         })
     }
 
     /// Місце — у локальну копію на хості, копія вікна з політикою `policy`.
-    pub fn local_copy(&self, path: &mc_vfs::VfsPath, policy: crate::host::CopyPolicy) -> LocalBoxFuture<'static, VfsResult<crate::CopyGuard>> {
+    pub fn local_copy(&self, path: &mc_vfs::VfsPath, policy: crate::host::CopyPolicy) -> crate::Reply<VfsResult<crate::CopyGuard>> {
         let link = self.0.attempt.get();
         let made = self.files().local_copy(path, policy);
         let this = self.clone();
-        Box::pin(async move {
-            let (info, copy) = made.await?;
+        made.map(move |made| {
+            let (info, copy) = made?;
             Ok(crate::CopyGuard::new(info, copy, link, &this))
         })
     }
@@ -1107,18 +1187,18 @@ impl Session {
     /// востаннє записано, Opsbox не переписує — `Changed`, а вузол, мертвий
     /// після переприв'язки, — `Lost`. З `force` — запис за шляхом, як Save.
     /// Записаний вузол стає вузлом копії.
-    pub fn put_back(&self, copy: &Rc<crate::PultCopy>, bytes: Vec<u8>, force: bool) -> LocalBoxFuture<'static, VfsResult<()>> {
+    pub fn put_back(&self, copy: &Rc<crate::PultCopy>, bytes: Vec<u8>, force: bool) -> crate::Reply<VfsResult<()>> {
         if !copy.belongs_to(self) {
-            return Box::pin(async { Err(mc_vfs::VfsError::Protocol("the copy belongs to another session".into())) });
+            return crate::Reply::ready(Err(mc_vfs::VfsError::Protocol("the copy belongs to another session".into())));
         }
         let crate::Found { object: writer, reply } = match force {
             false => copy.node().rewrite(mc_vfs::WriteMode::Replace, true, false, true),
             true => self.files().write(copy.place(), mc_vfs::WriteMode::Replace, true, false, None),
         };
         let copy = copy.clone();
-        Box::pin(async move {
-            let node = writer.node().clone();
-            writer.send_all(bytes, reply).await?;
+        let node = writer.node().clone();
+        writer.send_all(bytes, reply).map(move |sent| {
+            sent?;
             copy.set_node(node);
             Ok(())
         })
@@ -1141,19 +1221,26 @@ impl Session {
     /// вікна `copies` переходять до команди, як у `run` (PT-6.26):
     /// запобіжники живуть до відповіді, і відмова чи помилка відпускає копії
     /// кожну в її сесію. Вивід не відкрився — команду забуто, помилка.
-    pub fn run_filtered(&self, command: &str, cwd: &std::path::Path, copies: Vec<crate::CopyGuard>) -> LocalBoxFuture<'static, VfsResult<crate::launch::Filtered>> {
+    pub fn run_filtered(&self, command: &str, cwd: &std::path::Path, copies: Vec<crate::CopyGuard>) -> crate::Reply<VfsResult<crate::launch::Filtered>> {
         let link = self.0.attempt.get();
         let (events, received) = mpsc::unbounded();
+        let events = crate::launch::FilterEvents::from(events);
         let objects: Vec<_> = copies.iter().map(crate::CopyGuard::hand_over).collect();
         let crate::Found { object: filter, reply: started } = self.viewer().run_filtered(command, cwd, &objects, events.clone());
         let crate::Found { object: output, reply: probe } = filter.output();
         let this = self.clone();
-        Box::pin(async move {
-            let id = started.await?;
+        started.then(move |started| async move {
+            let id = started?;
             copies.into_iter().for_each(crate::CopyGuard::handed);
             let mirror = crate::launch::FilterMirror::new(id, filter, link, events, this.clone());
             this.0.filters.borrow_mut().push(mirror.downgrade());
-            match probe.await {
+            // Кинуте майбутнє (Esc на заглушці, R-176) кидає й дзеркало до
+            // передачі вікну: команду в Opsbox тоді забуто, а не лишено до
+            // кінця сесії.
+            let guard = ForgetUnclaimed(Some(mirror.clone()));
+            let probe = probe.await;
+            std::mem::forget(guard);
+            match probe {
                 Ok(probe) => Ok(crate::launch::Filtered { mirror, output, probe, events: received }),
                 Err(err) => {
                     mirror.forget();
@@ -1176,7 +1263,7 @@ impl Session {
     /// Keep (EN-4.5): Opsbox не відрізняє Keep від обриву, а команда
     /// фільтрованого перегляду поза `busy` писала б у tmpfs до кінця сесії —
     /// тож вікно забуває свої команди, поки з'єднання ще живе.
-    pub fn forget_filters(&self) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn forget_filters(&self) -> crate::Reply<()> {
         let forgets: Vec<_> = self
             .live_filters()
             .iter()
@@ -1185,9 +1272,7 @@ impl Session {
                 filter.object().forget()
             })
             .collect();
-        async move {
-            futures::future::join_all(forgets).await;
-        }
+        crate::Reply::all(forgets).map(drop)
     }
 
     /// Переглядач команди закрито — чергою звільнень (PT-5.1, PT-5.13).
@@ -1199,7 +1284,7 @@ impl Session {
 
     /// Приймач команд сесії: виклики — у каналі, що переживає з'єднання;
     /// шлях сокета — першим майбутнім. Раз на сесію.
-    pub fn command_calls(&self) -> (impl Future<Output = VfsResult<std::path::PathBuf>> + 'static + use<>, mpsc::UnboundedReceiver<crate::commands::Call>) {
+    pub fn command_calls(&self) -> (crate::Reply<VfsResult<std::path::PathBuf>>, mpsc::UnboundedReceiver<crate::commands::Call>) {
         let (calls, received) = crate::commands::Calls::new();
         *self.0.commands.borrow_mut() = Some(calls.clone());
         (self.host().set_command_sink_into(calls), received)
@@ -1227,7 +1312,7 @@ impl Session {
 
     /// З'єднання скінчилось (чи вікно сесію відпустило): виклики відмовляють
     /// до наступного `bind`, номер спроби — новий, тож продовження
-    /// переприв'язки, що йде, нічого не роблять (TS-12.1, TS-12.5).
+    /// переприв'язки, що йде, нічого не роблять (TS-12.1, TS-12.4).
     pub fn unbind(&self) {
         self.next_attempt();
         *self.0.phase.borrow_mut() = Phase::Unbound;
@@ -1306,21 +1391,33 @@ impl Session {
         self.host().valise().clone()
     }
 
-    pub fn session_state(&self) -> impl Future<Output = VfsResult<crate::SessionState>> + 'static + use<> {
+    pub fn session_state(&self) -> crate::Reply<VfsResult<crate::SessionState>> {
         self.host().session_state()
     }
 
-    /// Точка повернення — і під час переприв'язки (Keep, TS-12.5).
-    pub fn set_return_point(&self, text: &str) -> impl Future<Output = ()> + 'static + use<> {
+    /// Точка повернення — і під час переприв'язки (Keep, TS-12.4).
+    pub fn set_return_point(&self, text: &str) -> crate::Reply<()> {
         self.link_host().set_return_point(text)
     }
 
     /// Закрити свою сесію на `Session` (PT-5.14) — і під час переприв'язки:
     /// відповідь — коли Opsbox її справді закрив.
-    pub fn close(&self) -> impl Future<Output = VfsResult<crate::SessionClose>> + 'static + use<> {
+    pub fn close(&self) -> crate::Reply<VfsResult<crate::SessionClose>> {
         self.link_host().close()
     }
 
+}
+
+/// Дзеркало команди фільтрованого перегляду, яке ще не дійшло до вікна:
+/// кинуте разом із майбутнім — команду забуто (R-176).
+struct ForgetUnclaimed(Option<crate::launch::FilterMirror>);
+
+impl Drop for ForgetUnclaimed {
+    fn drop(&mut self) {
+        if let Some(mirror) = self.0.take() {
+            mirror.forget();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1336,7 +1433,7 @@ mod tests {
         session.0.releases.borrow().iter().filter_map(|queued| if let Release::Copy { id, .. } = &queued.release { Some(*id) } else { None }).collect()
     }
 
-    /// SPEC transitions TS-12.1, TS-12.5: обрив чи відпускання під час
+    /// SPEC transitions TS-12.1, TS-12.4: обрив чи відпускання під час
     /// `Rebinding` — продовження старої спроби нічого не роблять: ні `Bound`,
     /// ні `Rebound`.
     #[test]
@@ -1372,7 +1469,7 @@ mod tests {
         let (events, _) = mpsc::unbounded();
         let (reply, shell) = futures::channel::oneshot::channel();
         session.0.pending.borrow_mut().push(Pending::Shell { key: crate::next_key(), events, reply });
-        session.restored();
+        assert_eq!(session.restored(), Restarted { runs: 1, shells: 1 });
         assert!(matches!(futures::executor::block_on(answer).unwrap(), Err(mc_vfs::VfsError::Lost(ref reason)) if reason == RESTARTED));
         assert!(matches!(futures::executor::block_on(shell).unwrap(), Err(mc_vfs::VfsError::Lost(ref reason)) if reason == RESTARTED));
         assert!(session.0.pending.borrow().is_empty());
@@ -1417,7 +1514,7 @@ mod tests {
         assert!(!session.0.releases.borrow().iter().any(|queued| matches!(queued.release, Release::Entry { entry: 7, .. })), "ключ старої сесії не шле новій");
     }
 
-    /// SPEC transitions TS-3.6, PT-4.11: запобіжник, що гасне без запуску,
+    /// SPEC §48 TS-3.2, PT-4.11: запобіжник, що гасне без запуску,
     /// відпускає копію у свою сесію, навіть якщо запуск ішов в іншій; копію,
     /// яку взяв власник, — ні. Після обриву `release` іде на копії, знайденій
     /// за номером, а не на capability старого з'єднання (PT-5.13).

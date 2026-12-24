@@ -155,8 +155,10 @@ pub fn complement(ranges: &[Range<usize>], scope: Range<usize>) -> Vec<Range<usi
 
 /// Правки для вставки вертикального блоку `pieces` з колонки `col` рядка
 /// `row` (`edit_insert_column_of_text`): короткий рядок доповнюється
-/// пробілами до колонки; вставка в кінець рядка — ще й до ширини блоку;
-/// рядків бракує — дописуються. Позиції — в координатах `text` до правок.
+/// пробілами до колонки; шматок, за яким у рядку ще є текст, — до ширини
+/// блоку, і останній теж, а вставка в кінець рядка — ні
+/// (`edit_append_spaces_at_eol`, R-227); рядків бракує — дописуються.
+/// Позиції — в координатах `text` до правок.
 pub fn column_insert(
     text: &str,
     row: usize,
@@ -180,7 +182,7 @@ pub fn column_insert(
                     Err(end) => (line.len(), " ".repeat(col - end)),
                 };
                 insert.push_str(piece);
-                if at == line.len() && i + 1 < pieces.len() {
+                if at < line.len() {
                     pad_to_width(&mut insert);
                 }
                 edits.push((start + at..start + at, insert));
@@ -200,7 +202,26 @@ pub fn column_insert(
 
 #[cfg(test)]
 mod tests {
+    // Зріз з одного діапазону — навмисно: функції беруть набір діапазонів.
+    #![allow(clippy::single_range_in_vec_init)]
     use super::*;
+
+    /// R-227, дані MC (`edit_insert_column_of_text.c`): посеред рядка
+    /// шматок доповнюється до ширини, у кінці рядка — ні.
+    #[test]
+    fn колонка_доповнюється_як_у_mc() {
+        let apply = |text: &str, col: usize| {
+            let mut out = text.to_string();
+            let mut edits = column_insert(text, 0, col, &["111".to_string(), "2".to_string()], 3, 8);
+            edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+            for (range, insert) in edits {
+                out.replace_range(range, &insert);
+            }
+            out
+        };
+        assert_eq!(apply("aa\nbb\n", 1), "a111a\nb2  b\n");
+        assert_eq!(apply("aa\nbb\n", 2), "aa111\nbb2\n");
+    }
 
     #[test]
     fn вертикальний_блок_по_колонках() {

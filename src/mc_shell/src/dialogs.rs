@@ -2,31 +2,46 @@
 
 use super::*;
 
-/// Вихід чи переїзд, що йде (OP-4.5): відповідь на «Still running», екрани,
-/// які ще чекають рішення людини, і переїзд після закриття сесії. Переїзд
-/// переживає питання «Still running»; знімається на Cancel у ньому, на
-/// скасуванні в будь-якому екрані виходу і після самого переїзду чи виходу.
-#[derive(Default)]
+/// Де можна підтримати ZMC (I-7.10); та сама адреса — у README і `.github/FUNDING.yml`.
+const SUPPORT_URL: &str = "https://www.patreon.com/mustafirus";
+
+/// Вихід чи переїзд, що йде (OP-4.5): питання про те, що пропаде, і
+/// переїзд після закриття сесії. Знімається на Cancel, на скасуванні кроку
+/// і після самого переїзду чи виходу.
 pub(crate) struct Quitting {
+    /// Номер виходу (archReview261124 Н7): продовження кроку звіряють його,
+    /// тож відповідь, що прийшла для скасованого чи заміненого виходу, нічого
+    /// не робить.
+    token: u64,
+    /// Очікування кроків належать виходу: скасований вихід кидає їх разом із
+    /// собою, і пізня відповідь не має куди прийти.
+    tasks: Vec<gpui::Task<()>>,
     pub(crate) relocation: Option<crate::valises::Relocation>,
-    /// Відповідь на «Still running» (`Some(true)` — Keep) чи «нічого не
-    /// працює» (`Some(false)`); `None` — ще не питали.
-    keep: Option<bool>,
-    /// Пункти, незбережене яких пропаде, уже отримали екрани (bigjob
-    /// screen-cache EK-4.3).
-    gathered: bool,
-    /// Номери екранів виходу, по черзі.
-    remaining: Vec<u64>,
-    /// Список уже складено.
-    started: bool,
     /// Змінені копії робочого столу пишуться на місце: вихід чекає.
     flushing: bool,
+    /// Мітка невдач справ вікна на початку виходу (quit-debts QD-2.1):
+    /// справа, що не вдалась відтоді, скасовує вихід.
+    debts_mark: u64,
 }
 
+/// Скільки файлів питання виходу називає поіменно.
+const QUIT_LIST: usize = 10;
+
+/// Скільки вихід чекає справ вікна (quit-debts QD-2.1).
+const DEBTS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Номер виходу.
+static QUIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Quitting {
+    fn new(relocation: Option<crate::valises::Relocation>, debts_mark: u64) -> Self {
+        let token = QUIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        Self { token, tasks: Vec::new(), relocation, flushing: false, debts_mark }
+    }
+
     /// Переїзд: спершу закриття сесії, як вихід (P-13.4).
-    pub(crate) fn relocate(relocation: crate::valises::Relocation) -> Self {
-        Self { relocation: Some(relocation), ..Self::default() }
+    pub(crate) fn relocate(relocation: crate::valises::Relocation, debts_mark: u64) -> Self {
+        Self::new(Some(relocation), debts_mark)
     }
 }
 
@@ -38,19 +53,6 @@ pub(crate) const FILE_HISTORY: &str = "Viewed/edited files history";
 const FILTER_INCOMPLETE: &str = " (output incomplete)";
 
 impl McShell {
-    // Пункти меню Options відкривають конф-файли в редакторі (DR-055).
-    pub(crate) fn options_panel(&mut self, _: &OptionsPanel, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_conf("panels.conf", window, cx);
-    }
-
-    pub(crate) fn options_confirm(&mut self, _: &OptionsConfirm, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_conf("confirmation.conf", window, cx);
-    }
-
-    pub(crate) fn options_editor(&mut self, _: &OptionsEditor, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_conf("editor.conf", window, cx);
-    }
-
     /// `view_file_cmd`: «View file», ім'я під курсором.
     pub(crate) fn view_file(&mut self, _: &ViewFile, _w: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.list(self.active).selected() else {
@@ -58,7 +60,7 @@ impl McShell {
         };
         self.modals.show(crate::input_dialog::InputDialog::new("View file", "Filename:".into(), self.history_input(entry.display_name(), 40, "mc.fm.view-file"), |this, value, window, cx| {
             if value.is_empty() { return; }
-            match this.resolve_screen_path(&value) { Ok(path) => this.open_file(crate::open::OpenRequest::new(path, crate::open::Open::Text(Box::new(|_| {}))), window, cx), Err(bad) => { this.modals.error(bad.to_string()); } }
+            match this.resolve_screen_path(&value) { Ok(path) => this.open_file(crate::open::OpenRequest::new(path, crate::open::Open::Raw), window, cx), Err(bad) => { this.modals.error(bad.to_string()); } }
         }).boxed());
         cx.notify();
     }
@@ -80,8 +82,9 @@ impl McShell {
         cx.notify();
     }
 
-    /// `edit_symlink_cmd` (Ctrl+X Ctrl+S): ціль читає Opsbox.
-    pub(crate) fn edit_symlink(&mut self, _: &EditSymlink, _w: &mut Window, cx: &mut Context<Self>) {
+    /// `edit_symlink_cmd`: Alt-F4 на символьному посиланні (DR-520); ціль
+    /// читає Opsbox.
+    pub(crate) fn edit_symlink(&mut self, cx: &mut Context<Self>) {
         if !self.fs_allowed(crate::fsop::FsCommand::EditSymlink, None, cx) {
             return;
         }
@@ -89,20 +92,24 @@ impl McShell {
             return;
         };
         let name = entry.display_name();
-        let is_link = matches!(entry.kind, mc_panel::EntryKind::Symlink);
         let path = entry.path();
-        self.call_result(self.content_dir_target(self.active), crate::call::Call::action().wait(),
+        // Посилання — справжнім шляхом запису, а не іменем для показу: ім'я
+        // не в UTF-8 лишається тим самим (stored-path SP-2.1, R-39).
+        let link = path.clone();
+        self.call_result(self.panel_in_target(self.active), crate::call::Call::action().wait(),
             move |host| async move { host.files().read_link(&path).await },
             move |this, target, cx| {
-                this.modals.show(match target {
-                    Ok(target) if is_link => {
-                        let old = target.to_string_lossy().into_owned();
-                        crate::input_dialog::InputDialog::new("Edit symlink", format!("Symlink '{}' points to:", mc_text::truncate_middle(&name, 32)), this.history_input(old.clone(), 40, "mc.fm.edit-link"), move |this, value, _, cx| {
-                            this.edit_symlink_done(name, old, value, cx);
-                        }).boxed()
-                    }
-                    _ => crate::messages::error(format!("'{name}' is not a symbolic link")),
+                // Посилання не прочиталось (зникло, обрив) — сам збій (CE-1.1).
+                let target = target.or(|err| {
+                    this.modals.error(format!("Cannot read the symbolic link\n{err}"));
+                    crate::call::Handled::Shown
                 });
+                if let Some(target) = target {
+                    let old = target.to_string_lossy().into_owned();
+                    this.modals.show(crate::input_dialog::InputDialog::new("Edit symlink", format!("Symlink '{}' points to:", mc_text::truncate_middle(&name, 32)), this.history_input(old.clone(), 40, "mc.fm.edit-link"), move |this, value, _, cx| {
+                        this.edit_symlink_done(link, old, value, cx);
+                    }).boxed());
+                }
                 cx.notify();
             },
             cx,
@@ -113,13 +120,18 @@ impl McShell {
     /// нове посилання поруч під тимчасовим іменем і `rename` на місце
     /// старого — посилання не зникає ні на мить, а при помилці лишається
     /// старе.
-    pub(crate) fn edit_symlink_done(&mut self, name: String, old: String, value: String, cx: &mut Context<Self>) {
+    pub(crate) fn edit_symlink_done(&mut self, link: mc_vfs::VfsPath, old: String, value: String, cx: &mut Context<Self>) {
         if value.is_empty() || value == old {
             return;
         }
-        let cwd = self.list(self.active).cwd.clone();
-        let link = cwd.join(&name);
-        let temp = cwd.join(format!(".{name}.zmc-tmp"));
+        // Тимчасове посилання — поруч із самим посиланням (R-70), ім'ям з
+        // байтів його імені (R-39).
+        let Some(leaf) = link.file_name() else { return };
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(&leaf);
+        temp_name.push(".zmc-tmp");
+        let Some(temp) = link.parent().map(|dir| dir.join(&temp_name)) else { return };
+        let name = leaf.to_string_lossy().into_owned();
         self.call_result(self.link_target(), crate::call::Call::action().wait(),
             // Посилання і `rename` на його вузлі — конвеєром, одним
             // очікуванням (bigjob opsbox-protocol PT-6.17). Тимчасове ім'я,
@@ -139,19 +151,20 @@ impl McShell {
                     (created, moved) = futures::join!(made.reply, renamed.reply);
                 }
                 if let Err(err) = created {
-                    return Some(format!("Cannot edit symlink\n{value}\n{err}"));
+                    return Err(format!("Cannot edit symlink\n{value}\n{err}"));
                 }
                 if let Err(err) = moved {
                     // Прибирається саме створене посилання — на його вузлі.
                     let _ = made.object.remove().await;
-                    return Some(format!("Edit symlink, unable to replace\n{name}\n{err}"));
+                    return Err(format!("Edit symlink, unable to replace\n{name}\n{err}"));
                 }
-                None
+                Ok(())
             },
-            |this, error, cx| {
-                if let Some(body) = error {
+            |this, edited, cx| {
+                let _ = edited.or(|body| {
                     this.modals.error(body);
-                }
+                    crate::call::Handled::Shown
+                });
                 this.refresh_both(cx);
             },
             cx,
@@ -182,12 +195,8 @@ impl McShell {
         self.call_result_in(self.link_target(), crate::call::Call::action().wait(),
             move |session| session.run_filtered(&command, &cwd, copies),
             move |this, started, window, cx| {
-                let mc_session::launch::Filtered { mirror, output, probe, mut events } = match started {
-                    Ok(started) => started,
-                    Err(err) => {
-                        this.modals.error(err.to_string());
-                        return;
-                    }
+                let Some(mc_session::launch::Filtered { mirror, output, probe, mut events }) = started.or_report(this, cx) else {
+                    return;
                 };
                 // Файл, що росте: розмір кажуть події Opsbox, а ще порожній
                 // вивід — не файл без розміру.
@@ -252,10 +261,7 @@ impl McShell {
     /// Переглядач виводу команди `id` — поки його екран відкритий.
     fn filter_view(&mut self, id: u64) -> Option<&mut mc_viewer::Viewer> {
         self.all_screens_mut().find_map(|screen| match screen {
-            Screen::File(file) if file.filter.as_ref().is_some_and(|filter| filter.id() == id) => match file.view_mut() {
-                Some(crate::views::FileView::Text(viewer)) => Some(&mut **viewer),
-                _ => None,
-            },
+            Screen::File(file) if file.filter.as_ref().is_some_and(|filter| filter.id() == id) => file.view_mut().and_then(crate::views::FileView::viewer_mut),
             _ => None,
         })
     }
@@ -303,8 +309,9 @@ impl McShell {
         self.launch_operation(crate::operations::OpLaunch::Compare { cancel: cancel.clone(), progress: events }, cx);
         let compare_dirs = dirs.clone();
         self.call_result(self.link_target(), crate::call::Call::action(),
-            move |host| async move { host.operations().compare(&compare_dirs.0, &compare_dirs.1, &contents, cancel, progress).await },
-            move |this, outcome, _| match outcome {
+            // Збій порівняння — сам вид відповіді (`Compared::Failed`).
+            move |host| async move { crate::call::in_reply(host.operations().compare(&compare_dirs.0, &compare_dirs.1, &contents, cancel, progress)).await },
+            move |this, outcome, _| match outcome.value() {
                 mc_fileops::Compared::Done(differ) => {
                     if (this.list(active).cwd.clone(), this.list(other).cwd.clone()) == dirs {
                         let (left, right) = compared.settle(&differ.into_iter().collect());
@@ -321,17 +328,9 @@ impl McShell {
         );
     }
 
-    pub(crate) fn options_config(&mut self, _: &OptionsConfig, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_conf("configuration.conf", window, cx);
-    }
-
     pub(crate) fn sort_order(&mut self, action: &Sort, _w: &mut Window, cx: &mut Context<Self>) {
         self.open_checks(crate::options::ChecksKind::Sort, action.side.unwrap_or(self.active));
         cx.notify();
-    }
-
-    pub(crate) fn options_layout(&mut self, _: &OptionsLayout, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_conf("layout.conf", window, cx);
     }
 
     /// Esc, якого не взяв діалог (EN-12): меню, швидкий пошук.
@@ -372,15 +371,7 @@ impl McShell {
         match layer {
             L::Menu => !m.control && !m.alt && self.menu_hotkey(&keystroke.key, window, cx),
             L::Modal => {
-                // Вставка, як її робить термінал під MC: Shift+Insert чи
-                // Ctrl+Shift+V. На панелях без діалогу вставка — команда
-                // `ClipboardPaste`: там можуть бути файли. Файли з буфера —
-                // шляхами цього табору, як у Main log (codeReview261011 R-03).
-                if mc_termview::is_paste_key(keystroke) && self.paste_target().is_some() {
-                    self.paste_clipboard_text(false, cx);
-                    return true;
-                }
-                // Alt+H у полі діалогу з історією — список історії (B-019).
+                // Alt-h у полі діалогу з історією — список історії (B-019).
                 if keystroke.key == "h" && m.alt && !m.control && !m.shift && self.field_history_list(window, cx) {
                     return true;
                 }
@@ -392,24 +383,40 @@ impl McShell {
             L::QuickSearch => self.quick_search_key(keystroke),
             // SH-11.3: на Run screen клавіші йдуть програмі, крім тих, що
             // забрав keymap.
-            L::Run(id) => self.run_screen_key(id, keystroke, cx),
+            L::Run(id) => self.run_screen_key(id, keystroke),
             // Screen Shell (SL-5.10): клавіші — програмі, крім тих, що забрав
-            // keymap; над вільним Shell Prompt стоїть вище в стеку.
-            L::Shell(id) => self.shell_screen_key(id, keystroke, cx),
+            // keymap. Над вільним Shell стоїть Prompt: клавіша, від якої він
+            // відмовився, нічого не робить — вільний bash повз Prompt нічого
+            // не отримує (SL-3.8), і колом через набране наперед вона не
+            // вертається (SPEC prompt-commitment PC-3.1, R-55).
+            L::Shell(id) if self.prompt_at() == Some(crate::shelllayer::PromptAt::Shell(id)) => true,
+            L::Shell(id) => self.shell_screen_key(id, keystroke),
             // Питання програми на місці Prompt (SH-8.8).
             L::Question => self.prompt.answer_key(keystroke),
             // Main log: прокрутка, далі — Prompt.
             L::Runs => self.main_log_key(keystroke, window, cx),
+            // Питання програми володіє клавішами набору (PC-2.1): чого не
+            // взяла відповідь, того не бере й схований рядок під нею.
+            L::Prompt if self.input_layer().question() => false,
             L::Prompt => {
-                // Esc прибирає вставку кількох рядків (SH-7.8).
-                if self.prompt.escape_paste(keystroke) {
+                // Esc скасовує доповнення, що рахується (SH-7.4), і прибирає
+                // вставку кількох рядків (SH-7.8).
+                if self.prompt.escape_completion(keystroke) || self.prompt.escape_paste(keystroke) {
                     return true;
                 }
-                // Ctrl+D на порожньому Prompt закриває бекенд (SL-5.9):
+                // Ctl-d на порожньому Prompt закриває бекенд (SL-5.9):
                 // Shell виходить сам, Parent закриває Runs; посеред рядка —
                 // стирання знака.
                 if self.prompt.is_empty() && is_ctrl_d(keystroke) {
                     self.prompt_eof(cx);
+                    return true;
+                }
+                // Ctl-c дійшов до Prompt — бекенд вільний, сигнал нікому
+                // (DR-451), а копіювати нічого: позначене взяла б команда
+                // `ClipboardCopy` розділу `[prompt]` (MK-2.5). Рядок
+                // відкинуто, як у bash.
+                if is_ctrl_c(keystroke) {
+                    self.prompt.interrupt();
                     return true;
                 }
                 // Набір у Prompt — його розбір (I-15.3).
@@ -420,47 +427,46 @@ impl McShell {
         }
     }
 
-    /// Куди йде вставка з буфера обміну: поле з фокусом у діалозі, а без
-    /// діалогу на панелях — командний рядок.
-    pub(crate) fn paste_target(&mut self) -> Option<&mut Input> {
-        // Куди — вирішує шар введення (OP-6.6), а не своя перевірка екранів.
-        let layer = self.input_layer();
-        match layer.top() {
-            crate::input::InputLayer::Menu => return None,
-            crate::input::InputLayer::Modal => {}
-            // Питання програми на місці Prompt — вставка у відповідь, а не в
-            // Prompt, звідки Enter виконав би пароль як команду
-            // (codeReview261009 #4).
-            _ if layer.question() => return Some(self.prompt.answer_mut()),
-            // Prompt — під Panels і в Main log (№14).
-            _ if layer.prompt() => return Some(self.prompt.line_mut()),
-            _ => return None,
-        }
-        let ticket = self.modals.top_ticket()?;
-        self.dialog_field(ticket)
-    }
-
-    /// Вставляє текст у [`Self::paste_target`]. `false` — вставляти нікуди.
+    /// Текст — у ціль вставки (`paste_target`, MK-2.3): з буфера обміну
+    /// текстом і PRIMARY середньою кнопкою. `false` — вставляти нікуди.
     pub(crate) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        // Відповідь — один рядок: пароль із менеджера паролів часто несе
-        // перевід рядка в кінці.
-        let text = if self.input_layer().question() { text.lines().next().unwrap_or_default() } else { text };
-        let Some(input) = self.paste_target() else {
-            return false;
-        };
-        input.paste(text);
+        let layer = self.input_layer();
+        match self.paste_target() {
+            crate::clipboard::PasteTarget::Terminal(crate::runs::ShellScreen::Run(id)) => self.run_screen_paste(id, text, cx),
+            crate::clipboard::PasteTarget::Terminal(crate::runs::ShellScreen::Shell(id)) => self.shell_screen_paste(id, text, cx),
+            // Prompt пам'ятає вставку кількох рядків, щоб Esc прибрав саме її
+            // (SH-7.8); посеред Ctl-r вставка приймає пошук і йде в знайдений
+            // рядок.
+            crate::clipboard::PasteTarget::Field | crate::clipboard::PasteTarget::Panels if layer.prompt() && !layer.question() && !layer.blocked() => {
+                self.prompt.search_accept();
+                self.prompt.paste(text);
+            }
+            crate::clipboard::PasteTarget::Field => {
+                // Відповідь — один рядок: пароль із менеджера паролів часто
+                // несе перевід рядка в кінці.
+                let text = if layer.question() { text.lines().next().unwrap_or_default() } else { text };
+                let Some(input) = self.input_field() else { return false };
+                input.paste(text);
+            }
+            _ => return false,
+        }
         cx.notify();
         true
     }
 
     pub(crate) fn about(&mut self, _: &About, _w: &mut Window, cx: &mut Context<Self>) {
-        self.modals.message(
-            "About",
-            concat!(
-                "ZMC ",
-                env!("CARGO_PKG_VERSION"),
-                " - a two-panel file manager on Zed engines. GPL-3.0-or-later."
-            ),
+        let text = format!(
+            "ZMC {} - a two-panel file manager on Zed engines. GPL-3.0-or-later.\nSupport ZMC: {SUPPORT_URL}",
+            env!("CARGO_PKG_VERSION")
+        );
+        // Enter закриває, як і досі: кнопка за замовчуванням — OK.
+        self.modals.show(
+            crate::query::QueryDialog::new("About", text, &["&Support", "&OK"], 1, false, |_, answer, _, cx| {
+                if answer == Some(0) {
+                    cx.open_url(SUPPORT_URL);
+                }
+            })
+            .boxed(),
         );
         cx.notify();
     }
@@ -488,61 +494,217 @@ impl McShell {
         }
     }
 
-    /// Вихід (bigjob screen-cache EK-4.2): питання про відкриті екрани —
-    /// з числом пунктів списку сесії й місцевих екранів.
+    /// Вихід чи переїзд скасовано (людина лишилась, крок не вдався, сесію
+    /// змінено): очікування його кроків кинуто разом із ним (Н7).
+    pub(crate) fn quit_cancel(&mut self) {
+        self.quit = None;
+    }
+
+    /// Вихід, що йде, — той самий, що почав крок `token`.
+    fn quit_still(&self, token: u64) -> bool {
+        self.quit.as_ref().is_some_and(|quit| quit.token == token)
+    }
+
+    /// Очікування кроку — виходу, що йде.
+    fn quit_hold(&mut self, task: gpui::Task<()>) {
+        if let Some(quit) = self.quit.as_mut() {
+            quit.tasks.push(task);
+        }
+    }
+
+    /// Вихід (PRD §36.3.2, EK-4.2): без зв'язку чи на кінці сесії робочого
+    /// столу — одразу; інакше — оцінка того, що пропаде, й одне питання.
     pub(crate) fn quit_cmd(&mut self, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Без зв'язку (EK-4.6) і на кінці сесії робочого столу (EK-4.7) вікно
         // закривається одразу, без питань і без leftoff, як падіння Pult:
         // сесія лишається в таборі незайнятою й буде в списку при запуску.
-        if !self.link.is_held() || self.desktop_ending {
-            self.conf_save(cx);
-            cx.quit();
+        if !self.asks_before_leaving() || self.desktop_ending {
+            self.quit_now(cx);
             return;
         }
-        if self.quiet().is_none() {
-            let others = self.code_screen_count();
-            self.quit_screens(quiet, others, window, cx);
-            return;
-        }
-        // Не прочитався список — виходу нема, як і на питанні про
-        // незбережене (B-144).
-        let link = self.link_target();
-        self.call_in(link, crate::call::Call::action().context("Cannot list the files of the session"), |host| host.list_entries(), move |this, entries, window, cx| {
-            let others = this.code_rows(entries).len();
-            this.quit_screens(quiet, others, window, cx);
-        }, window, cx);
-    }
-
-    /// `quit_cmd_internal` (`filemanager.c:992`): відкриті екрани — питання
-    /// завжди, навіть тихий вихід (Shift+F10); «Do you really want to quit?»
-    /// — лише для звичайного і з `confirm_exit`.
-    fn quit_screens(&mut self, quiet: bool, others: usize, window: &mut Window, cx: &mut Context<Self>) {
         // Вихід — не переїзд: переїзд, скасований раніше на питанні, тут
         // уже не діє.
-        self.quit = None;
-        let text = if others != 0 {
-            Some(if others == 1 {
-                "You have 1 opened screen. Quit anyway?".to_string()
-            } else {
-                format!("You have {others} opened screens. Quit anyway?")
-            })
-        } else if !quiet && self.conf.config().confirm.exit {
-            Some("Do you really want to quit?".to_string())
-        } else {
-            None
-        };
-        match text {
-            Some(text) => {
-                self.modals.show(crate::query::QueryDialog::new("mc", text, &["&Yes", "&No"], usize::from(others != 0), false, move |this, answer, window, cx| {
-                    if answer == Some(0) { this.quit_now(window, cx); }
-                }).boxed());
-                cx.notify();
-            }
-            None => self.quit_now(window, cx),
-        }
+        self.quit_cancel();
+        self.quit = Some(Quitting::new(None, self.debts.mark()));
+        self.quit_assess(quiet, window, cx);
     }
 
-    /// Хрестик вікна чи Alt+F4 — та сама команда Quit, що й F10, з тими
+    /// Вихід без питань і без `leftoff.conf`, як падіння Pult (EK-4.6, EK-4.7).
+    fn quit_now(&mut self, cx: &mut Context<Self>) {
+        self.quit_cancel();
+        self.conf_save(cx);
+        // Тимчасовий корінь — геть і тут (EN-1.3, R-188).
+        self.sftp_disconnect_all();
+        cx.quit();
+    }
+
+    /// Закриття сесії — вихід чи переїзд (P-13.4): що пропаде з нею, —
+    /// пункти, незбережене яких зникне з лічильником (EK-4.3), і злиття
+    /// переглядачів різниць. `quiet` — без «Do you really want to quit?».
+    pub(crate) fn quit_assess(&mut self, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Злиття, що пишеться, не обірвати й не відкотити: вихід чекати не
+        // може (EN-14.2).
+        if self.screens_with_ids().any(|(_, screen)| matches!(screen, crate::screens::Screen::Diff(state) if state.work == crate::diff_view::DiffWork::Writing)) {
+            self.quit_cancel();
+            self.modals.message("Quit", crate::screens::BUSY_TEXT);
+            cx.notify();
+            return;
+        }
+        // Сесії вікно не тримає — питати нема про що (WB-2.1, EK-4.6): вихід
+        // одразу, переїзд — теж, і своя сесія, якої зв'язок не тримає,
+        // лишається покинутою (Keep): закрити її без питання означало б
+        // викинути незбережене (R-04).
+        if !self.asks_before_leaving() {
+            match self.quit.take().and_then(|quit| quit.relocation) {
+                Some(relocation) => self.relocate(relocation, true, window, cx),
+                None => self.quit_now(cx),
+            }
+            return;
+        }
+        // Сесію вікно тримає, а вона ще переприв'язується: оцінювати нема на
+        // чому — вихід чи переїзд скасовано з поясненням (SO-1.4, R-224).
+        let Some(host) = self.quiet() else {
+            self.quit_cancel();
+            self.no_session(cx);
+            return;
+        };
+        let closing = host.closing_entries();
+        let Some(token) = self.quit.as_ref().map(|quit| quit.token) else { return };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let closing = closing.await;
+            this.update_in(cx, |this, window, cx| {
+                if !this.quit_still(token) {
+                    return;
+                }
+                match closing {
+                    Ok(entries) => this.quit_ask(quiet, entries, window, cx),
+                    // Збій запиту — не «незбереженого нема»: вихід скасовується, і
+                    // людина повторить його (B-144).
+                    Err(err) => {
+                        this.quit_cancel();
+                        this.modals.message("Quit", format!("Cannot list unsaved files of the session:\n{err}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        });
+        self.quit_hold(task);
+    }
+
+    /// Одне питання на закриття сесії (PRD §36.3.2): що працює і що
+    /// пропаде; Keep — сесія лишається з усім, Quit — усе закривається без
+    /// збереження, Cancel — лишитися. Втрачати нічого — без питання, хіба
+    /// що «Do you really want to quit?» з `confirm_exit`, як у MC.
+    fn quit_ask(&mut self, quiet: bool, entries: Vec<mc_session::document::EntryInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        let relocation = self.quit.as_ref().and_then(|quit| quit.relocation.as_ref());
+        let title = match relocation {
+            Some(crate::valises::Relocation::Switch { name, .. }) => format!("Switch to \"{name}\""),
+            Some(crate::valises::Relocation::Move { host, .. }) => format!("Move camp to {}", if host.is_empty() { "localhost" } else { host }),
+            Some(crate::valises::Relocation::Pickup { label, .. }) => format!("Pick up \"{label}\""),
+            None => "Close window".to_string(),
+        };
+        let relocating = relocation.is_some();
+        let running = self.running_shells();
+        let mut lost: Vec<String> = entries
+            .iter()
+            .map(|entry| match self.screen_of_entry(entry.entry).and_then(|id| self.file_by_id(id)) {
+                Some(file) => file.name(usize::MAX, cx),
+                None => entry.place.title(),
+            })
+            .collect();
+        let named: Vec<u64> = entries.iter().map(|entry| entry.entry).collect();
+        for (_, screen) in self.screens_with_ids() {
+            match screen {
+                // Змінене, якого Opsbox ще не знає: черга правок першого етапу
+                // F4 (FS-3.4) — пропаде з вікном і на Keep теж.
+                crate::screens::Screen::File(file) if file.closing_loses(cx) && file.entry().is_none_or(|entry| !named.contains(&entry)) => lost.push(file.name(usize::MAX, cx)),
+                // Злите переглядачем різниць у файли (з резервними копіями)
+                // Quit повертає з копій, як «No» на «Save with exit?» MC;
+                // Keep лишає злитим і прибирає копії.
+                crate::screens::Screen::Diff(state) if state.is_merged() => {
+                    lost.push(format!("merges in {}", state.paths().iter().map(mc_vfs::VfsPath::display).collect::<Vec<_>>().join(" / ")));
+                }
+                _ => {}
+            }
+        }
+        if running.is_empty() && lost.is_empty() {
+            if !relocating && !quiet && self.conf.config().confirm.exit {
+                self.modals.show(crate::query::QueryDialog::new("mc", "Do you really want to quit?".to_string(), &["&Yes", "&No"], 0, false, move |this, answer, window, cx| {
+                    if answer == Some(0) {
+                        this.quit_shoot(window, cx);
+                    } else {
+                        this.quit_cancel();
+                    }
+                }).boxed());
+                cx.notify();
+            } else {
+                self.quit_finish(false, window, cx);
+            }
+            return;
+        }
+        let mut text = String::new();
+        if !running.is_empty() {
+            text.push_str("Still running in this window:");
+            for line in &running {
+                text.push_str("\n  ");
+                text.push_str(line);
+            }
+        }
+        if !lost.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("Unsaved changes will be lost:");
+            for line in lost.iter().take(QUIT_LIST) {
+                text.push_str("\n  ");
+                text.push_str(&mc_text::truncate_middle(line, crate::valises::COLS));
+            }
+            if lost.len() > QUIT_LIST {
+                text.push_str(&format!("\n  …and {} more", lost.len() - QUIT_LIST));
+            }
+        }
+        let buttons: &'static [&'static str] = if relocating { &["&Close", "&Keep", "C&ancel"] } else { &["&Quit", "&Keep", "C&ancel"] };
+        self.modals.show(crate::query::QueryDialog::new(Box::leak(title.into_boxed_str()), text, buttons, 2, false, move |this, answer, window, cx| match answer {
+            Some(0) => this.quit_shoot(window, cx),
+            Some(1) => this.quit_keep(window, cx),
+            _ => this.quit_cancel(),
+        }).boxed());
+        cx.notify();
+    }
+
+    /// Quit (PRD §36.3.2): закрити все без збереження. Злиття переглядачів
+    /// різниць повертаються з копій; незбережене пунктів викидає закриття
+    /// сесії в Opsbox (EK-4.4).
+    fn quit_shoot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let merged: Vec<u64> = self
+            .screens_with_ids()
+            .filter(|(_, screen)| matches!(screen, crate::screens::Screen::Diff(state) if state.is_merged()))
+            .map(|(id, _)| id)
+            .collect();
+        for id in merged {
+            self.diff_finish(id, crate::diff_view::Finish::Abandon, cx);
+        }
+        self.quit_finish(false, window, cx);
+    }
+
+    /// Keep (EK-4.2): сесія лишається з усім незбереженим. Стан переглядача
+    /// різниць живе лише в Pult і зникає з вікном, тож злиття завершуються,
+    /// як «Save»: злите лишається у файлах, а копії `~~~` прибираються, бо
+    /// жоден наступний запуск про них не знає (R-98).
+    fn quit_keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let merged: Vec<u64> = self
+            .screens_with_ids()
+            .filter(|(_, screen)| matches!(screen, crate::screens::Screen::Diff(state) if state.is_merged()))
+            .map(|(id, _)| id)
+            .collect();
+        for id in merged {
+            self.diff_finish(id, crate::diff_view::Finish::Save, cx);
+        }
+        self.quit_finish(true, window, cx);
+    }
+
+    /// Закриття вікна — та сама команда Quit, що й F10, з тими
     /// самими питаннями. Вікно не закривається саме: вихід — після закриття
     /// сесії.
     pub fn window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -550,146 +712,46 @@ impl McShell {
         false
     }
 
-    /// Вихід; налаштування — у файли (вони й є сховищем, DR-055). Спершу —
-    /// `dialog_switch_shutdown`: кожен змінений файл питає «Save before
-    /// close?» (`edit_quit`), і Cancel скасовує вихід.
-    pub(crate) fn quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quit_answered(None, window, cx);
-    }
-
-    /// Крок виходу (bigjob screen-cache EK-4.2), з відповіддю на «Still
-    /// running» (`keep` — лишити сесію) чи ще без неї (`None`). Спершу «Still
-    /// running»: Keep лишає сесію з усім списком і про файли не питає. Далі
-    /// пункти, незбережене яких пропаде, отримують екрани, і вихід іде екран
-    /// за екраном зі `remaining` (OP-4.5): закрито екран виходу — він виходить
-    /// зі списку, і вихід іде далі; закриття іншого екрана вихід не рухає.
-    pub(crate) fn quit_answered(&mut self, answered: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
-        let quit = self.quit.get_or_insert_with(Quitting::default);
-        if answered.is_some() {
-            quit.keep = answered;
-        }
-        if quit.keep.is_none() {
-            // Запущене в shells — питання (P-13.4).
-            if !self.session_close_confirmed(cx) {
-                return;
-            }
-            if let Some(quit) = self.quit.as_mut() {
-                quit.keep = Some(false);
-            }
-        }
-        let Some(quit) = self.quit.as_mut() else { return };
-        if quit.keep == Some(true) {
-            self.quit_finish(true, window, cx);
-            return;
-        }
-        if !quit.gathered {
-            quit.gathered = true;
-            self.quit_gather(window, cx);
-            return;
-        }
-        let pending: Vec<u64> = self.screens_with_ids().filter(|(_, screen)| screen.needs_decision(cx)).map(|(id, _)| id).collect();
-        let Some(quit) = self.quit.as_mut() else { return };
-        if !quit.started {
-            quit.started = true;
-            quit.remaining = pending.clone();
-        }
-        // Екрани, що закрились чи вже не чекають рішення, — геть зі списку.
-        quit.remaining.retain(|id| pending.contains(id));
-        if let Some(&id) = quit.remaining.first() {
-            self.activate_screen(id);
-            self.focus_active(window, cx);
-            // Крок закриття екрана; його продовження — відповідь на питання,
-            // кінець запису — веде вихід далі (`quit_screen_closed`), а
-            // «лишитися» скасовує вихід (EN-14.1). Злите в буфер переглядачем
-            // різниць доходить до редактора раніше за «Save before close?»
-            // (`dview_ok_to_exit`): екрани йдуть по черзі.
-            match self.close_step(id, window, cx) {
-                crate::screens::CloseStep::Ask(dialog) => {
-                    self.modals.show(dialog);
-                }
-                // Зайнятий екран скасовує вихід тим самим повідомленням, що й
-                // закриття (EN-14.2).
-                crate::screens::CloseStep::Busy => {
-                    self.quit = None;
-                    self.modals.message("Quit", crate::screens::BUSY_TEXT);
-                }
-                crate::screens::CloseStep::Closed | crate::screens::CloseStep::Pending => {}
-            }
-            cx.notify();
-            return;
-        }
-        self.quit_finish(false, window, cx);
-    }
-
-    /// Пункти, незбережене яких пропаде із закриттям сесії (EK-4.3), без
-    /// екрана у вікні отримують екрани редактора: «Save before close?»
-    /// питає з екрана. Відкрито всі — вихід іде далі.
-    fn quit_gather(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.quiet() else {
-            self.quit_answered(None, window, cx);
-            return;
-        };
-        let closing = host.closing_entries();
-        cx.spawn_in(window, async move |this, cx| {
-            let closing = closing.await;
-            this.update_in(cx, |this, window, cx| {
-                // Збій запиту — не «незбереженого нема»: вихід скасовується, і
-                // людина повторить його (B-144).
-                let entries = match closing {
-                    Ok(entries) => entries,
-                    Err(err) => {
-                        this.quit = None;
-                        this.modals.message("Quit", format!("Cannot list unsaved files of the session:\n{err}"));
-                        cx.notify();
-                        return;
-                    }
-                };
-                let missing: Vec<_> = entries.into_iter().filter(|entry| this.screen_of_entry(entry.entry).is_none()).collect();
-                if missing.is_empty() {
-                    this.quit_answered(None, window, cx);
-                    return;
-                }
-                let left = std::rc::Rc::new(std::cell::Cell::new(missing.len()));
-                for entry in missing {
-                    let left = left.clone();
-                    let request = crate::open::OpenRequest::edit(entry.place).entry(entry.entry).then(move |this, _, window, cx| {
-                        left.set(left.get() - 1);
-                        if left.get() == 0 && this.quit.is_some() {
-                            this.quit_answered(None, window, cx);
-                        }
-                    });
-                    this.open_file(request, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// Останній крок виходу чи переїзду. Спершу змінені копії робочого
     /// столу — на місце (I-21.16, EN-4.4a): вихід чекає записів, а невдалий
-    /// запис скасовує вихід і називає лишену людині копію.
+    /// запис скасовує вихід і називає лишену людині копію. Далі — справи,
+    /// які вихід мусить дочекатись (quit-debts QD-2.1): повернення з копій
+    /// злиття, закриття пунктів. Справа, що не вдалась від
+    /// початку виходу, скасовує його: її повідомлення людина вже бачить.
     fn quit_finish(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(quit) = self.quit.as_mut() else { return };
         if quit.flushing {
             return;
         }
         quit.flushing = true;
+        let (token, mark) = (quit.token, quit.debts_mark);
         let flushed = self.flush_desktop_copies(cx);
-        cx.spawn_in(window, async move |this, cx| {
+        // Справа, що зависла без зв'язку (запит у черзі сесії), не тримає
+        // вікна без кінця: межа — `DEBTS_WAIT`.
+        let settled = futures::future::select(Box::pin(self.debts.settled()), cx.background_executor().timer(DEBTS_WAIT));
+        let task = cx.spawn_in(window, async move |this, cx| {
             let failed = flushed.await;
+            settled.await;
             this.update_in(cx, |this, window, cx| {
+                if !this.quit_still(token) {
+                    return;
+                }
                 if let Some(failed) = failed {
-                    this.quit = None;
+                    this.quit_cancel();
                     this.modals.message("Quit", failed);
+                    cx.notify();
+                    return;
+                }
+                if this.debts.failed_since(mark) {
+                    this.quit_cancel();
                     cx.notify();
                     return;
                 }
                 this.quit_finish_now(keep, window, cx);
             })
             .ok();
-        })
-        .detach();
+        });
+        self.quit_hold(task);
     }
 
     /// Налаштування — у файли, далі переїзд або закриття сесії й вікна
@@ -706,20 +768,6 @@ impl McShell {
         }
         self.sftp_disconnect_all();
         self.close_link_and_quit(keep, cx);
-    }
-
-    /// Екран `id` закрито: якщо він був екраном виходу, вихід іде далі.
-    pub(crate) fn quit_screen_closed(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(quit) = self.quit.as_mut() else { return };
-        if !quit.remaining.contains(&id) {
-            return;
-        }
-        quit.remaining.retain(|seen| *seen != id);
-        // Далі — завжди: закритий екран міг повернути на стек відкладене на
-        // нього (результати Find), і з умовою «стек порожній» вихід мовчки
-        // ставав би (codeReview261011 R-03). Наступне питання лягає зверху;
-        // скасований вихід лишає відкладене людині.
-        self.quit_answered(None, window, cx);
     }
 
     /// `show_editor_viewer_history`: список під верхнім краєм екрана.
@@ -754,10 +802,11 @@ impl McShell {
     /// Delete у списку історії файлів: запис `gone` уже знято зі списку —
     /// геть і з бази Opsbox.
     pub(crate) fn file_history_forget(&mut self, gone: String, cx: &mut Context<Self>) {
-        self.call_result(self.link_target(), crate::call::Call::action(), move |host| host.history().forget(&[gone]), |_, _, _| {}, cx);
+        // Збій забування — у журнал (SC-8.3): `forget` пише його сам.
+        self.call(self.link_target(), crate::call::Call::action(), move |host| crate::call::in_reply(host.history().forget(&[gone])), |_, _, _| {}, cx);
     }
 
-    /// Shift+Delete у списку історії файлів `list` (`listbox.c:322`):
+    /// Sht-Del у списку історії файлів `list` (`listbox.c:322`):
     /// питання «History cleanup» поверх списку; Yes — уся історія геть,
     /// разом зі списком, No — список лишається.
     pub(crate) fn file_history_clear_ask(&mut self, list: crate::modals::Ticket, items: Vec<String>, cx: &mut Context<Self>) {
@@ -778,7 +827,7 @@ impl McShell {
     /// Уся історія файлів геть, разом зі списком `list`.
     fn file_history_clear(&mut self, list: crate::modals::Ticket, items: Vec<String>, cx: &mut Context<Self>) {
         self.dismiss(list, cx);
-        self.call_result(self.link_target(), crate::call::Call::action(), move |host| host.history().forget(&items), |_, _, _| {}, cx);
+        self.call(self.link_target(), crate::call::Call::action(), move |host| crate::call::in_reply(host.history().forget(&items)), |_, _, _| {}, cx);
     }
 
     /// Вибір з історії файлів: `edit` — F4 чи F3, `None` — Enter: каталог
@@ -786,7 +835,8 @@ impl McShell {
     pub(crate) fn file_history_open(&mut self, name: &str, edit: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         // Запис — шлях екрана: локальний чи адреса файла з сервера
         // (codeReview261006 #28); відкриття одне, де б файл не лежав (OP-5.7).
-        let Some(file) = crate::paths::parse_stored_path(name) else {
+        // Запис — ключ `filepos`, оборотна форма (PF-1.2).
+        let Some(file) = mc_vfs::VfsPath::parse_stored(name) else {
             self.modals.error(format!("Cannot open {name}"));
             return;
         };
@@ -795,15 +845,16 @@ impl McShell {
             Some(false) => self.open_file(crate::open::OpenRequest::view(file), window, cx),
             None => {
                 let dir = file.parent().unwrap_or_else(|| file.clone());
-                self.select_after_load(self.active, file.file_name());
+                // Курсор — на файл: ім'я їде в самому переході (AO-1.3).
+                let select = file.file_name();
                 // Сервер — тим самим шляхом, що й hotlist: з'єднання, пароль,
                 // повернення з кореня сервера.
                 if matches!(dir, mc_vfs::VfsPath::Sftp { .. } | mc_vfs::VfsPath::Ops { .. }) {
-                    self.sftp_cd(self.active, &dir.display(), cx);
+                    self.sftp_cd(self.active, &dir.display(), select, cx);
                     return;
                 }
                 let failure = format!("Cannot change directory to\n{}", dir.display());
-                self.navigate(self.active, crate::panelload::Nav::Cd(dir, failure), cx);
+                self.navigate_selecting(self.active, crate::panelload::Nav::Cd(dir, failure), select, cx);
             }
         }
     }
@@ -828,13 +879,13 @@ impl McShell {
         background: bool,
         origin: crate::fsop::Origin,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         let (target_dir, target_mask) = split_target(path, raw, is_dir, sources.len() == 1, options.dive_into_existing);
         let masks = mc_fileops::Masks {
             source: source_mask,
             target: target_mask,
         };
-        self.start_copy(mode, sources, target_dir, masks, options, background, origin, cx);
+        self.start_copy(mode, sources, target_dir, masks, options, background, origin, cx)
     }
 }
 
@@ -851,13 +902,20 @@ fn split_target(path: mc_vfs::VfsPath, raw: &str, is_dir: bool, only_one: bool, 
         .map(|name| name.to_string_lossy().into_owned());
     match segment {
         Some(name) => {
-            let wild = name.contains(['*', '?', '\\']);
+            // Шаблон — лише неекрановані `*`, `?` і `\0`…`\9` (`is_wildcarded`
+            // MC, R-131): екрановане ім'я лишається іменем.
+            let wild = mc_fileops::is_wildcarded(&name);
             let keep_name = if dive {
                 (!only_one && !wild) || (only_one && is_dir)
             } else {
                 !wild && (!only_one || is_dir)
             };
             if keep_name {
+                // Ім'я в шляху — без екранування маски.
+                let path = match path.parent() {
+                    Some(parent) if name.contains('\\') => parent.join(mc_fileops::unescape_mask(&name)),
+                    _ => path,
+                };
                 (path, whole())
             } else {
                 (path.parent().unwrap_or_else(|| path.clone()), name)
@@ -867,7 +925,14 @@ fn split_target(path: mc_vfs::VfsPath, raw: &str, is_dir: bool, only_one: bool, 
     }
 }
 
-/// Ctrl+D без інших модифікаторів.
+/// Ctl-c без інших модифікаторів: у Prompt — відкинути рядок, програмі —
+/// сигнал (DR-451).
+pub(crate) fn is_ctrl_c(keystroke: &gpui::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    keystroke.key == "c" && m.control && !m.alt && !m.shift && !m.platform
+}
+
+/// Ctl-d без інших модифікаторів.
 fn is_ctrl_d(keystroke: &gpui::Keystroke) -> bool {
     let m = &keystroke.modifiers;
     keystroke.key == "d" && m.control && !m.alt && !m.shift && !m.platform
@@ -897,3 +962,4 @@ mod tests {
         assert_eq!(mask, "b.txt");
     }
 }
+

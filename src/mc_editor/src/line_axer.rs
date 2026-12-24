@@ -34,6 +34,18 @@ impl LineAxer {
         gpui::px(f32::from_bits(CELL_WIDTH.load(Ordering::Relaxed)))
     }
 
+    /// Колонок у рядку екрана за шириною переносу Zed: `wrap_width` — ширина
+    /// тексту мінус дві колонки запасу справа (`extended_right` у
+    /// `EditorElement`), а ми займаємо рядок до кінця — тож ті дві колонки
+    /// повертаємо.
+    pub fn columns(wrap_width: Pixels) -> usize {
+        let cell = f32::from_bits(CELL_WIDTH.load(Ordering::Relaxed));
+        if cell <= 0. {
+            return 0;
+        }
+        (f32::from(wrap_width) / cell).floor() as usize + 2
+    }
+
     /// Переносник редактора (`words == false`) чи переглядача (`true`).
     pub fn wrapper(words: bool) -> editor::display_map::ExternalLineWrapper {
         if words { Self::wrap_words } else { Self::wrap }
@@ -45,7 +57,7 @@ impl LineAxer {
         if cell <= 0. {
             return Vec::new();
         }
-        let columns = (f32::from(wrap_width) / cell).floor() as usize + 2;
+        let columns = Self::columns(wrap_width);
         let cells = |width: Pixels| (f32::from(width) / cell).round() as usize;
         let mut chunks = ChunkCounter::default();
         let mut items = Vec::new();
@@ -66,15 +78,13 @@ impl LineAxer {
         word_boundaries(items.into_iter(), columns)
     }
 
-    /// Межі переносу одного рядка. `wrap_width` Zed рахує як ширину тексту
-    /// мінус дві колонки запасу справа (`extended_right` у `EditorElement`),
-    /// а ми займаємо рядок до кінця — тож ті дві колонки повертаємо.
+    /// Межі переносу одного рядка на `LineAxer::columns` колонок.
     fn wrap(fragments: &[LineFragment], wrap_width: Pixels, measure: &mut LineWrapper) -> Vec<Boundary> {
         let cell = f32::from_bits(CELL_WIDTH.load(Ordering::Relaxed));
         if cell <= 0. {
             return Vec::new();
         }
-        let columns = (f32::from(wrap_width) / cell).floor() as usize + 2;
+        let columns = Self::columns(wrap_width);
         let cells = |width: Pixels| (f32::from(width) / cell).round() as usize;
         let items = fragments.iter().flat_map(|fragment| -> Box<dyn Iterator<Item = (usize, Item)>> {
             match fragment {

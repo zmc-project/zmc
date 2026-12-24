@@ -1,6 +1,6 @@
 [package]
 name = "mc_opsbox"
-version = "0.19.0"
+version = "0.21.0"
 edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
@@ -28,6 +28,7 @@ mc_fileops.workspace = true
 mc_frame.workspace = true
 mc_session.workspace = true
 mc_find.workspace = true
+mc_markdown.workspace = true
 mc_ext.workspace = true
 mc_proto.workspace = true
 mc_vfs.workspace = true

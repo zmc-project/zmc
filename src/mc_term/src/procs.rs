@@ -70,7 +70,27 @@ pub fn reads(pid: u32, target: &str) -> Option<bool> {
 }
 
 fn fd_is(pid: u32, fd: u64, target: &str) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).is_ok_and(|link| link.to_string_lossy() == target)
+    let Ok(link) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")) else { return false };
+    let link = link.to_string_lossy();
+    // `/dev/tty` — керуючий термінал процесу: ssh, git, psql і `getpass`
+    // питають пароль через нього, а не через stdin. Він наш, коли керуючий
+    // термінал процесу — наш pts (R-52).
+    link == target || (link == "/dev/tty" && target.starts_with("/dev/pts/") && controlling_is(pid, target))
+}
+
+/// Керуючий термінал процесу `pid` (`tty_nr` у `/proc/<pid>/stat`) — пристрій
+/// `target`.
+fn controlling_is(pid: u32, target: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(rdev) = std::fs::metadata(target).map(|meta| meta.rdev()) else { return false };
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    // Після `(comm)`, де можуть бути пробіли й дужки: стан, ppid, pgrp,
+    // session, tty_nr.
+    let Some((_, rest)) = stat.rsplit_once(')') else { return false };
+    let tty_nr: Option<u64> = rest.split_whitespace().nth(4).and_then(|field| field.parse::<i64>().ok()).map(|n| n as u32 as u64);
+    let (major, minor) = (libc::major(rdev), libc::minor(rdev));
+    // `tty_nr`: minor — біти 31…20 і 7…0, major — 15…8 (`proc(5)`).
+    tty_nr.is_some_and(|nr| ((nr >> 8) & 0xfff) as u32 == major && ((nr & 0xff) | ((nr >> 12) & 0xfff00)) as u32 == minor)
 }
 
 fn read_mem(pid: u32, address: u64, length: usize) -> Option<Vec<u8>> {

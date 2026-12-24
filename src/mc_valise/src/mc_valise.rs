@@ -94,7 +94,9 @@ impl Ini {
                 continue;
             }
             if let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                current = Some(ini.section_index(name.trim()));
+                // Назва — як є всередині дужок: історія поля `:select_cmd: Select `
+                // з пробілом у кінці інакше губилась би (R-149).
+                current = Some(ini.section_index(name));
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
@@ -268,7 +270,7 @@ pub fn create_pointer_in(dir: &Path, ptr: &str, machine: &str, name: &str) -> io
     std::os::unix::fs::symlink(format!("{machine}:{name}"), dir.join(ptr))
 }
 
-/// Що створити з рядка Filter/New діалогу валіз (P-13.2).
+/// Що створити з назви в піддіалозі New діалогу валіз (P-13.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewValise {
     /// `valise` чи `host:valise` — валіза тут, default camp `camp`.
@@ -290,7 +292,9 @@ impl NewValise {
             }
             return Ok(NewValise::Pointer { ptr: ptr.into(), machine: machine.into(), name: name.into() });
         }
-        let (camp, name) = match text.split_once(':') {
+        // Назва — за останньою двокрапкою: у назві її не буває (P-10.1), а
+        // адреса табору буває з портом чи IPv6 (PF-6.2, R-107).
+        let (camp, name) = match text.rsplit_once(':') {
             Some((camp, name)) => (camp.trim(), name.trim()),
             None => ("", text),
         };
@@ -320,10 +324,16 @@ pub struct Entry {
 /// Конфіг валізи запису `entry` каталогу `dir`; поінтер чи нечитаний —
 /// `None` (OP-8.2: валізи на диску читає лише `mc_valise`).
 pub fn read_conf(dir: &Path, entry: &Entry) -> Option<ValiseConf> {
-    if entry.pointer.is_some() {
-        return None;
-    }
-    let text = std::fs::read_to_string(dir.join(&entry.name).join(files::VALISE_CONF)).ok()?;
+    // Поінтер — `valise.conf` з кешу його оригіналу: ідентифікатор і default
+    // camp валізи там (R-239); кешу ще нема — нічого.
+    let path = match entry.pointer.as_deref() {
+        Some(target) => {
+            let (machine, name) = remote_target(target)?;
+            return crate::store::Store::cache(&machine, &name).read(files::VALISE_CONF).ok().flatten().and_then(|bytes| ValiseConf::parse(&String::from_utf8_lossy(&bytes)));
+        }
+        None => dir.join(&entry.name).join(files::VALISE_CONF),
+    };
+    let text = std::fs::read_to_string(path).ok()?;
     ValiseConf::parse(&text)
 }
 
@@ -384,6 +394,9 @@ pub fn list_in(dir: &Path) -> Vec<Entry> {
 #[derive(Clone, Debug, Default)]
 pub struct ValiseList {
     ini: Ini,
+    /// Файл є, але не прочитався: запис поверх нього стер би список
+    /// (archReview261124 Н6).
+    unreadable: Option<String>,
 }
 
 impl ValiseList {
@@ -392,11 +405,17 @@ impl ValiseList {
     }
 
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
-        ValiseList { ini: Ini::parse(&text) }
+        match std::fs::read_to_string(Self::path()) {
+            Ok(text) => ValiseList { ini: Ini::parse(&text), unreadable: None },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => ValiseList::default(),
+            Err(err) => ValiseList { ini: Ini::default(), unreadable: Some(err.to_string()) },
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
+        if let Some(err) = &self.unreadable {
+            return Err(io::Error::other(format!("{} could not be read ({err}), not overwritten", Self::path().display())));
+        }
         let path = Self::path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -469,12 +488,17 @@ impl ValiseList {
 /// означають, знає інтерфейс.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelPoint {
-    /// Каталог — текст шляху VFS, як у hotlist.
-    pub dir: String,
+    /// Каталог — оборотна форма шляху VFS (SPEC path-forms PF-1.2): форма
+    /// для показу сюди не лізе.
+    pub dir: mc_paths::stored::Stored,
     pub mode: String,
     pub format: String,
     pub sort: String,
     pub reverse: bool,
+    /// Прапорці сортування, як у панельній секції MC (`case_sensitive`,
+    /// `exec_first`); `None` — у файлі не сказано, типове знає інтерфейс.
+    pub case_sensitive: Option<bool>,
+    pub exec_first: Option<bool>,
     /// Ім'я під курсором.
     pub current: String,
 }
@@ -503,12 +527,19 @@ impl ReturnPoint {
     pub fn parse(text: &str) -> Self {
         let ini = Ini::parse(text);
         let get = |key: &str| ini.get(Ini::FILE, key).or_else(|| ini.get(Self::OLD_PANELS, key)).unwrap_or_default().to_string();
+        let flag = |key: &str| match get(key).as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
         let panel = |side: &str| PanelPoint {
-            dir: get(&format!("{side}_dir")),
+            dir: mc_paths::stored::Stored::read(get(&format!("{side}_dir"))),
             mode: get(&format!("{side}_mode")),
             format: get(&format!("{side}_format")),
             sort: get(&format!("{side}_sort")),
             reverse: get(&format!("{side}_reverse")) == "1",
+            case_sensitive: flag(&format!("{side}_case_sensitive")),
+            exec_first: flag(&format!("{side}_exec_first")),
             current: get(&format!("{side}_current")),
         };
         ReturnPoint {
@@ -541,6 +572,11 @@ impl ReturnPoint {
             ini.set(Ini::FILE, &format!("{side}_format"), panel.format.as_str());
             ini.set(Ini::FILE, &format!("{side}_sort"), panel.sort.as_str());
             ini.set(Ini::FILE, &format!("{side}_reverse"), if panel.reverse { "1" } else { "0" });
+            for (key, flag) in [("case_sensitive", panel.case_sensitive), ("exec_first", panel.exec_first)] {
+                if let Some(flag) = flag {
+                    ini.set(Ini::FILE, &format!("{side}_{key}"), if flag { "1" } else { "0" });
+                }
+            }
             ini.set(Ini::FILE, &format!("{side}_current"), panel.current.as_str());
         }
         if screen && !self.screen.is_empty() {
@@ -558,9 +594,9 @@ pub struct History {
 }
 
 impl History {
-    /// Історії каталогів панелей — назви секцій MC (`panel.c:4524`).
-    pub const DIR_LEFT: &str = "Dir Hist left";
-    pub const DIR_RIGHT: &str = "Dir Hist right";
+    /// Історії каталогів панелей — назви секцій MC (`panel.c:4524`). Закриті:
+    /// каталог пишеться лише [`History::push_dir`] оборотною формою (PF-1.2).
+    const DIRS: [&str; 2] = ["Dir Hist left", "Dir Hist right"];
     /// Хости Move camp (P-13.5).
     pub const MOVE_CAMP: &str = "Move camp";
     /// Скільки записів тримає поле (`num_history_items_recorded` MC).
@@ -588,6 +624,18 @@ impl History {
         values.retain(|v| v != value);
         values.push(value.to_string());
         self.set(field, &values);
+    }
+
+    /// Історія каталогів панелі `side` (0 — ліва, 1 — права).
+    pub fn dirs(&self, side: usize) -> Vec<mc_paths::stored::Stored> {
+        Self::DIRS.get(side).map(|field| self.get(field).into_iter().map(mc_paths::stored::Stored::read).collect()).unwrap_or_default()
+    }
+
+    /// Новий каталог в історії панелі `side`, як [`History::push`].
+    pub fn push_dir(&mut self, side: usize, dir: &mc_paths::stored::Stored) {
+        if let Some(field) = Self::DIRS.get(side) {
+            self.push(field, dir.as_str());
+        }
     }
 
     pub fn render(&self) -> String {
@@ -661,6 +709,9 @@ mod tests {
     fn рядок_filter_new() {
         assert_eq!(NewValise::parse("work"), Ok(NewValise::Local { name: "work".into(), camp: String::new() }));
         assert_eq!(NewValise::parse("stend:testing"), Ok(NewValise::Local { name: "testing".into(), camp: "stend".into() }));
+        // R-107: адреса табору з портом і IPv6.
+        assert_eq!(NewValise::parse("stend:2222:testing"), Ok(NewValise::Local { name: "testing".into(), camp: "stend:2222".into() }));
+        assert_eq!(NewValise::parse("[::1]:22:t"), Ok(NewValise::Local { name: "t".into(), camp: "[::1]:22".into() }));
         assert_eq!(
             NewValise::parse("testing->homepc:testing"),
             Ok(NewValise::Pointer { ptr: "testing".into(), machine: "homepc".into(), name: "testing".into() })
@@ -685,11 +736,13 @@ mod tests {
     fn точка_повернення() {
         let mut point = ReturnPoint { right_active: true, ..Default::default() };
         point.panels[0] = PanelPoint {
-            dir: "/home/x".into(),
+            dir: mc_paths::stored::Stored::read("/home/x"),
             mode: "listing".into(),
             format: "full".into(),
             sort: "name".into(),
             reverse: true,
+            case_sensitive: Some(false),
+            exec_first: Some(true),
             current: "a=b.txt".into(),
         };
         assert_eq!(ReturnPoint::parse(&point.render()), point);
@@ -715,7 +768,7 @@ mod tests {
         let point = ReturnPoint::parse(old);
         assert_eq!(point.project, "zmc");
         assert!(point.right_active);
-        assert_eq!(point.panels[0].dir, "/a");
+        assert_eq!(point.panels[0].dir.as_str(), "/a");
         assert!(point.panels[0].reverse);
         assert_eq!(point.screen, "");
         assert!(!point.render().contains("hosts"));
@@ -738,11 +791,11 @@ mod tests {
     #[test]
     fn історія() {
         let mut history = History::default();
-        history.set(History::DIR_LEFT, &["/a".into(), "/b".into()]);
-        history.push(History::DIR_LEFT, "/a");
+        history.set(History::DIRS[0], &["/a".into(), "/b".into()]);
+        history.push_dir(0, &mc_paths::stored::Stored::read("/a"));
         let text = history.render();
         assert_eq!(text, "[Dir Hist left]\n0=/b\n1=/a\n");
-        assert_eq!(History::parse(&text).get(History::DIR_LEFT), ["/b", "/a"]);
+        assert_eq!(History::parse(&text).dirs(0), [mc_paths::stored::Stored::read("/b"), mc_paths::stored::Stored::read("/a")]);
         let many: Vec<String> = (0..100).map(|i| i.to_string()).collect();
         history.set("x", &many);
         assert_eq!(history.get("x").len(), History::LIMIT);
@@ -762,13 +815,32 @@ pub fn merge_history(first: &[u8], second: &[u8]) -> Vec<u8> {
             while body.last().is_some_and(|line| line.is_empty()) {
                 body.pop();
             }
-            if !body.is_empty() {
-                entries.push((Some(stamp), body.join("\n")));
+            if body.is_empty() {
+                return;
+            }
+            // Робоча копія табору — валізна з мітками, а bash без
+            // `HISTTIMEFORMAT` дописав нові команди без них: вони прилипають
+            // до останнього запису з міткою. Запис з тією самою міткою вже
+            // є, і його рядки — початок цього: хвіст — окремі записи без
+            // мітки (VL-5.1, R-21). Багаторядкова команда (here-doc) з
+            // міткою лишається одним записом.
+            let known = entries.iter().filter(|(known, _)| known.as_deref() == Some(stamp.as_str())).map(|(_, command)| command.lines().count()).find(|&count| {
+                count < body.len() && entries.iter().any(|(known, command)| known.as_deref() == Some(stamp.as_str()) && command.lines().eq(body[..count].iter().copied()))
+            });
+            match known {
+                Some(count) => {
+                    entries.push((Some(stamp), body[..count].join("\n")));
+                    entries.extend(body[count..].iter().filter(|line| !line.is_empty()).map(|line| (None, line.to_string())));
+                }
+                None => entries.push((Some(stamp), body.join("\n"))),
             }
         }
     };
+    // Байти не в UTF-8 (команда з ім'ям у CP1251) — без втрат: злиття йде
+    // текстом, де такий байт — знак приватної області, а запис — тими самими
+    // байтами (stored-path SP-3.1, R-19).
     for text in [first, second] {
-        let text = String::from_utf8_lossy(text);
+        let text = lossless(text);
         // Файл, що починається з мітки, писав bash із `HISTTIMEFORMAT`: мітка
         // є перед кожним записом. Змішаний файл (мітки ввімкнули посеред
         // історії) — рядок на запис, мітка — до наступного рядка.
@@ -806,12 +878,70 @@ pub fn merge_history(first: &[u8], second: &[u8]) -> Vec<u8> {
         out.push_str(command);
         out.push('\n');
     }
-    out.into_bytes()
+    bytes_of(&out)
+}
+
+/// Перший знак приватної області для байта не в UTF-8 (та сама схема, що
+/// `mc_vfs::name`).
+const RAW_BYTE: u32 = 0xF700;
+
+/// Байти — текстом без втрат: байт не в UTF-8 — знак `RAW_BYTE` + байт.
+fn lossless(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|byte| char::from_u32(RAW_BYTE + u32::from(*byte)).unwrap_or('?')));
+    }
+    out
+}
+
+/// Обернене до `lossless`.
+fn bytes_of(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        match u32::from(ch).checked_sub(RAW_BYTE).filter(|byte| *byte <= 0xFF) {
+            Some(byte) => out.push(byte as u8),
+            None => out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod ini_tests {
+    use super::*;
+
+    #[test]
+    fn злиття_історії_береже_байти_не_в_utf8() {
+        let first = b"cd /mnt/\xcf\xf0\xe8\n".to_vec();
+        let second = b"ls\n".to_vec();
+        assert_eq!(merge_history(&first, &second), b"cd /mnt/\xcf\xf0\xe8\nls\n".to_vec());
+    }
+
+    /// R-149: назва секції з пробілом у кінці лишається тією самою.
+    #[test]
+    fn назва_секції_з_пробілом() {
+        let ini = Ini::parse("[:select_cmd: Select ]\n0=*.rs\n");
+        assert_eq!(ini.sections[0].0, ":select_cmd: Select ");
+    }
 }
 
 #[cfg(test)]
 mod history_tests {
     use super::*;
+
+    /// R-21: копія табору з валізної історії з мітками, у яку bash без
+    /// `HISTTIMEFORMAT` дописав команди без міток, — злиття не склеює їх з
+    /// останнім записом і не росте копіями від циклу до циклу.
+    #[test]
+    fn хвіст_без_міток_окремими_записами() {
+        let valise = b"#100\na\n#200\nb\n";
+        let camp = b"#100\na\n#200\nb\nn1\nn2\n";
+        let merged = merge_history(valise, camp);
+        assert_eq!(String::from_utf8_lossy(&merged), "#100\na\n#200\nb\nn1\nn2\n");
+        let again = merge_history(&merged, b"#100\na\n#200\nb\nn1\nn2\nn3\n");
+        assert_eq!(String::from_utf8_lossy(&again), "#100\na\n#200\nb\nn1\nn2\nn3\n");
+    }
 
     #[test]
     fn злиття_історій() {

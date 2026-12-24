@@ -8,7 +8,8 @@ use futures::channel::mpsc::UnboundedSender;
 use mc_vfs::{VfsError, VfsPath};
 
 use crate::engine::{error_text, shown};
-use crate::{Cancel, OnError, Progress, Recursive, Request, ask_error};
+use crate::asker::Asker;
+use crate::{Cancel, OnError, Progress, Recursive, Request};
 
 /// Що видаляти: запис чи каталог цілком командою на сервері.
 enum Entry {
@@ -23,6 +24,8 @@ pub async fn delete(targets: Vec<VfsPath>, cancel: Cancel, progress: UnboundedSe
     // верхнього рівня — окреме питання; All / None діють до кінця операції.
     let mut policy: Option<Recursive> = None;
     let mut chosen = Vec::with_capacity(targets.len());
+    // No чи None — каталог свідомо лишено: позначки лишаються (TA-5.3).
+    let mut skipped = false;
     for target in targets {
         let non_empty = match mc_vfs::metadata(&target, false).await {
             Ok(meta) if meta.is_dir() => mc_vfs::read_dir(&target).await.is_ok_and(|entries| !entries.is_empty()),
@@ -36,7 +39,10 @@ pub async fn delete(targets: Vec<VfsPath>, cancel: Cancel, progress: UnboundedSe
             Some(answer) => answer,
             None => {
                 let (tx, rx) = futures::channel::oneshot::channel();
+                // Питати нікому — кінець «перервано»: без кінця вікно й
+                // `zmc-cmd` чекали б вічно (R-279).
                 if requests.unbounded_send(Request::Recursive { path: shown(&target), reply: tx }).is_err() {
+                    let _ = progress.unbounded_send(Progress::Finished { errors: 0, aborted: true, skipped: false });
                     return;
                 }
                 rx.await.unwrap_or(Recursive::Abort)
@@ -44,14 +50,17 @@ pub async fn delete(targets: Vec<VfsPath>, cancel: Cancel, progress: UnboundedSe
         };
         match answer {
             Recursive::Yes => chosen.push(target),
-            Recursive::No => {}
+            Recursive::No => skipped = true,
             Recursive::All => {
                 policy = Some(Recursive::Yes);
                 chosen.push(target);
             }
-            Recursive::None => policy = Some(Recursive::No),
+            Recursive::None => {
+                policy = Some(Recursive::No);
+                skipped = true;
+            }
             Recursive::Abort => {
-                let _ = progress.unbounded_send(Progress::Finished { errors: 0, aborted: true });
+                let _ = progress.unbounded_send(Progress::Finished { errors: 0, aborted: true, skipped: false });
                 return;
             }
         }
@@ -60,44 +69,43 @@ pub async fn delete(targets: Vec<VfsPath>, cancel: Cancel, progress: UnboundedSe
     // — одним записом документа, MD-7.3; каталог розділу — цілком, з
     // підрозділами, MD-7.1), — одним викликом.
     let (joint, chosen) = mc_vfs::split_joint(chosen, |path| path);
-    let mut errors = 0usize;
+    // Питання про крок і облік — ті самі, що в копіюванні (archReview261122
+    // П1): «Ignore all», помилка лічиться лише без повтору, Abort перериває.
+    let mut asker = Asker::new(requests, cancel.clone());
+    if skipped {
+        asker.tally.skip();
+    }
+    let send = |event: Progress| {
+        let _ = progress.unbounded_send(event);
+    };
     let mut done = 0usize;
     if !joint.is_empty() {
-        let _ = progress.unbounded_send(Progress::Total(joint.len()));
-        loop {
-            match mc_vfs::remove_joint(&joint, &mc_vfs::Joint::default()).await {
-                Ok(()) => {
-                    for path in &joint {
-                        done += 1;
-                        let _ = progress.unbounded_send(Progress::Item { path: shown(path), done });
-                    }
-                    break;
-                }
-                Err(err) => {
-                    // Помилка лічиться, лише коли крок не повторюють: вдалий
-                    // повтор не робить операцію невдалою.
-                    let answer = ask_error(&requests, &cancel, error_text("Cannot remove file", &joint[0], &err)).await;
-                    if answer != OnError::Retry {
-                        errors += 1;
-                        let _ = progress.unbounded_send(Progress::Failed { path: shown(&joint[0]), error: err.to_string() });
-                    }
-                    match answer {
-                        OnError::Retry => continue,
-                        OnError::Abort => {
-                            let _ = progress.unbounded_send(Progress::Finished { errors, aborted: true });
-                            return;
-                        }
-                        _ => break,
-                    }
+        send(Progress::Total(joint.len()));
+        let together = mc_vfs::Joint::default();
+        let removed = asker
+            .retry(
+                |err| error_text("Cannot remove file", &joint[0], err),
+                || mc_vfs::remove_joint(&joint, &together),
+                |err| send(Progress::Failed { path: shown(&joint[0]), error: err.to_string() }),
+            )
+            .await;
+        match removed {
+            Ok(()) => {
+                for path in &joint {
+                    done += 1;
+                    send(Progress::Item { path: shown(path), done });
                 }
             }
+            Err(OnError::Abort) => {
+                send(asker.verdict());
+                return;
+            }
+            Err(_) => {}
         }
     }
     let all = collect(chosen, &cancel).await;
     let total: usize = all.iter().map(|entry| if let Entry::Server(_, count) = entry { *count } else { 1 }).sum();
-    let _ = progress.unbounded_send(Progress::Total(done + total));
-
-    let mut ignore_all = false;
+    send(Progress::Total(done + total));
 
     // Видаляємо у зворотному порядку обходу: діти йдуть перед батьками.
     for entry in all.iter().rev() {
@@ -110,53 +118,45 @@ pub async fn delete(targets: Vec<VfsPath>, cancel: Cancel, progress: UnboundedSe
             Entry::Server(path, count) => (path, *count),
         };
         done += count;
-        loop {
-            let (result, is_dir) = match entry {
-                Entry::Server(path, _) => (mc_vfs::remove_tree(path, &cancel).await, true),
-                Entry::Path(path) => match mc_vfs::metadata(path, false).await {
-                    Ok(meta) if meta.is_dir() => (mc_vfs::remove_dir(path).await, true),
-                    Ok(_) => (mc_vfs::remove_file(path).await, false),
-                    Err(err) => (Err(err), false),
-                },
-            };
-            match result {
-                Ok(()) => {
-                    let _ = progress.unbounded_send(Progress::Item { path: shown(path), done });
-                    break;
-                }
-                Err(VfsError::Cancelled) => break,
-                Err(err) => {
-                    let failed = |errors: &mut usize| {
-                        *errors += 1;
-                        let _ = progress.unbounded_send(Progress::Failed { path: shown(path), error: err.to_string() });
-                    };
-                    if ignore_all {
-                        failed(&mut errors);
-                        break;
-                    }
-                    // `erase_file` і `erase_dir_iff_empty` (`file.c`).
-                    let format = if is_dir { "Cannot remove directory" } else { "Cannot remove file" };
-                    let answer = ask_error(&requests, &cancel, error_text(format, path, &err)).await;
-                    // Помилка лічиться, лише коли крок не повторюють: вдалий
-                    // повтор не робить операцію невдалою.
-                    if answer != OnError::Retry {
-                        failed(&mut errors);
-                    }
-                    match answer {
-                        OnError::Retry => continue,
-                        OnError::Skip => break,
-                        OnError::IgnoreAll => {
-                            ignore_all = true;
-                            break;
+        // `erase_file` і `erase_dir_iff_empty` (`file.c`): каталог — свій текст.
+        let is_dir = std::cell::Cell::new(false);
+        let removed = asker
+            .retry(
+                |err| error_text(if is_dir.get() { "Cannot remove directory" } else { "Cannot remove file" }, path, err),
+                || async {
+                    let removed = match entry {
+                        Entry::Server(path, _) => {
+                            is_dir.set(true);
+                            mc_vfs::remove_tree(path, &cancel).await
                         }
-                        // `ask_error` уже перервав операцію.
-                        OnError::Abort => break,
+                        Entry::Path(path) => match mc_vfs::metadata(path, false).await {
+                            Ok(meta) if meta.is_dir() => {
+                                is_dir.set(true);
+                                mc_vfs::remove_dir(path).await
+                            }
+                            Ok(_) => {
+                                is_dir.set(false);
+                                mc_vfs::remove_file(path).await
+                            }
+                            Err(err) => Err(err),
+                        },
+                    };
+                    // Скасування — не помилка кроку: питати нема про що.
+                    match removed {
+                        Err(VfsError::Cancelled) => Ok(false),
+                        other => other.map(|()| true),
                     }
-                }
-            }
+                },
+                |err| send(Progress::Failed { path: shown(path), error: err.to_string() }),
+            )
+            .await;
+        if removed == Ok(true) {
+            send(Progress::Item { path: shown(path), done });
         }
+        // Suspend зупиняє видалення між записами (R-132).
+        cancel.wait_while_suspended();
     }
-    let _ = progress.unbounded_send(Progress::Finished { errors, aborted: cancel.is_cancelled() });
+    send(asker.verdict());
 }
 
 /// Обхід у глибину без рекурсії. Батьки перед дітьми; видалення йде

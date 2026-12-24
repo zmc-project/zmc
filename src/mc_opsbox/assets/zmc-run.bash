@@ -19,6 +19,14 @@ done
 source "$ZMC_STATE" 2>/dev/null
 eval -- "$__zmc_keep"
 unset __zmc_keep __zmc_v ZMC_KEEP
+# Знімок Parent перекриває `PATH` (абсолютний `PATH` у `.bashrc`): каталог
+# `zmc-cmd` версії — попереду знову, а порожні елементи — геть, завжди й тим
+# самим тілом правила RE-6.1, що Shell і lscode (`ZMC_PATH_RULE` —
+# `SH_PREPEND`, host-rule HR-1.1).
+eval -- "$ZMC_PATH_RULE"
+zmc_path ${ZMC_CMD_DIR:+"$ZMC_CMD_DIR"}
+unset -f zmc_path
+unset ZMC_CMD_DIR ZMC_PATH_RULE
 builtin cd -- "$ZMC_RUN_DIR" 2>/dev/null
 set +o history +o monitor 2>/dev/null
 

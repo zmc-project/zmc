@@ -151,8 +151,9 @@ impl Widget {
 pub(crate) enum Escape {
     /// Натиснути кнопку скасування; нема — `Cancelled`.
     Close,
-    /// Закрити вкладений рівень діалогу, що в MC — окремий діалог.
-    Back,
+    /// Закрити вкладений рівень діалогу, що в MC — окремий діалог; фокус —
+    /// на віджет, звідки людина в рівень прийшла (R-158), якщо його названо.
+    Back(Option<WidgetId>),
 }
 
 /// Стан бази в записі стека модалок: фокус і курсор груп.
@@ -262,7 +263,7 @@ pub(crate) fn cancel_button(widgets: &[Widget]) -> Option<WidgetId> {
 }
 
 /// Гаряча літера клавіші (`group_handle_hotkey`): літера без модифікаторів
-/// чи з Alt, без Ctrl; коли фокус у полі вводу — лише з Alt.
+/// чи з Alt, без Ctl; коли фокус у полі вводу — лише з Alt.
 pub(crate) fn hotkey_char(keystroke: &gpui::Keystroke, in_field: bool) -> Option<char> {
     let modifiers = &keystroke.modifiers;
     if modifiers.control || modifiers.platform || modifiers.function {
@@ -353,7 +354,7 @@ mod tests {
             None,
             "недоступний літерою не натискається"
         );
-        assert_eq!(hotkey(&w, Some(0), 'c'), Some((5, None)));
+        assert_eq!(hotkey(&w, Some(0), 'c'), None, "Cancel — Esc, не літера (DR-517)");
     }
 
     #[test]
@@ -386,8 +387,8 @@ mod tests {
         out
     }
 
-    /// DB-8.1: усі 31 діалог на базі (31-й — «Code index», SPEC lscode LC-3.3) — кожен, крім Insert literal
-    /// (`rawkey`, будь-яка клавіша закриває), описує віджети; Esc, що не
+    /// DB-8.1: усі 32 діалоги на базі (палітра команд, SPEC §62, — замість Quick cd) — кожен, крім Insert literal
+    /// (`rawkey`, будь-яка клавіша закриває) і палітри (стрілки й набір фільтра бере сама), описує віджети; Esc, що не
     /// закриває одразу (`Escape::Back`), — лише у вкладених рівнях hotlist і
     /// Advanced chown (їхні тести — там).
     #[test]
@@ -397,7 +398,7 @@ mod tests {
         let sources: Vec<_> = sources.into_iter().filter(|(name, _)| name != "dialog_base.rs").collect();
         let count = |pattern: &str| sources.iter().map(|(_, text)| text.matches(pattern).count()).sum::<usize>();
         let impls = sources.iter().map(|(_, text)| text.lines().filter(|line| line.starts_with("impl ") && line.contains("Dialog for ")).count()).sum::<usize>();
-        assert_eq!(impls, 31, "діалогів має бути 31 — новий діалог додати до SPEC і цього тесту");
+        assert_eq!(impls, 32, "діалогів має бути 32 — новий діалог додати до SPEC і цього тесту");
         // 30 описів і типовий у трейті.
         assert_eq!(count("fn widgets(&self) -> Vec<"), 31);
         let escape: Vec<&str> = sources.iter().filter(|(_, text)| text.contains("fn escape(&mut self) -> Escape")).map(|(name, _)| name.as_str()).collect();
@@ -430,3 +431,41 @@ mod tests {
         assert_eq!(cancel_button(&w), Some(5));
     }
 }
+
+/// Рух курсора списку клавішею (`listbox_key`, `lib/widget/listbox.c:348`):
+/// новий рядок із `len`, або `None` — клавіша не руху. `page` — рядків на
+/// сторінку; `wrap` — стрілки по колу (Chown, Chooser), інакше — упор.
+pub(crate) fn list_motion(key: &str, current: usize, len: usize, page: usize, wrap: bool) -> Option<usize> {
+    if len == 0 {
+        return matches!(key, "up" | "down" | "pageup" | "pagedown" | "home" | "end").then_some(0);
+    }
+    let last = len - 1;
+    let page = page.max(1);
+    Some(match key {
+        "up" if wrap && current == 0 => last,
+        "up" => current.saturating_sub(1),
+        "down" if wrap && current >= last => 0,
+        "down" => (current + 1).min(last),
+        "pageup" => current.saturating_sub(page),
+        "pagedown" => (current + page).min(last),
+        "home" => 0,
+        "end" => last,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod list_motion_tests {
+    use super::list_motion;
+
+    #[test]
+    fn рух_списку() {
+        assert_eq!(list_motion("up", 0, 5, 3, false), Some(0));
+        assert_eq!(list_motion("up", 0, 5, 3, true), Some(4));
+        assert_eq!(list_motion("down", 4, 5, 3, true), Some(0));
+        assert_eq!(list_motion("pagedown", 3, 5, 3, false), Some(4));
+        assert_eq!(list_motion("end", 0, 5, 3, false), Some(4));
+        assert_eq!(list_motion("x", 0, 5, 3, false), None);
+    }
+}
+

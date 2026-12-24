@@ -72,6 +72,13 @@ async fn probe(path: &VfsPath, follow: bool, with_identity: bool) -> VfsResult<(
     let path = path.clone();
     blocking(move || {
         mc_vfs::block_on(async {
+            // На SFTP без inode тотожність — окремий `stat` на сервері: разом
+            // із даними, а не після них — один обіг замість двох (PT-2.34,
+            // R-112).
+            if with_identity && matches!(path, VfsPath::Sftp { .. }) && !mc_vfs::caps(&path).inodes {
+                let (meta, id) = futures::join!(mc_vfs::metadata(&path, follow), mc_vfs::server_identity(&path));
+                return Ok((meta?, id));
+            }
             let meta = mc_vfs::metadata(&path, follow).await?;
             let id = if with_identity { identity(&path, &meta).await } else { None };
             Ok((meta, id))
@@ -142,10 +149,24 @@ impl NodeImpl {
         Ok(meta)
     }
 
+    /// Дія, що лише читає й повертає значення (PT-2.34, R-112): звірка
+    /// тотожності й сама дія — разом, а не поспіль; шлях, що вже називає іншу
+    /// сутність, — `changed`, і прочитане відкидається.
+    async fn reading<T>(&self, action: impl std::future::Future<Output = VfsResult<T>>) -> VfsResult<T> {
+        let (checked, done) = futures::join!(self.check(), action);
+        checked?;
+        done
+    }
+
     /// Свій запис скінчився (PT-6.17): відбиток вузла — нові розмір і час,
-    /// тож наступний `rewrite` з `unchanged` на ньому не відмовляє.
-    pub async fn wrote(&self) {
-        if let Ok((meta, _)) = probe(&self.path, self.follow, false).await {
+    /// тож наступний `rewrite` з `unchanged` на ньому не відмовляє. Квиток,
+    /// який дала сама ціль (`given`: розділ Markdown, SPEC section-write
+    /// SW-1.4), — він, а не перечитані метадані: ті — вже нового знімка, і
+    /// розділ, що розпався, дав би відбиток своєї першої частини (R-24).
+    pub async fn wrote(&self, given: Option<Stamp>) {
+        if given.is_some() {
+            self.stamp.set(given);
+        } else if let Ok((meta, _)) = probe(&self.path, self.follow, false).await {
             self.stamp.set(Some(Stamp::of(&meta)));
         }
     }
@@ -220,7 +241,7 @@ pub(crate) use write_started;
 pub async fn write_new(ctx: &Rc<SessionCtx>, path: VfsPath, how: mc_vfs::WriteMode, sync: bool, sparse: bool, create_mode: Option<u32>) -> Started {
     let (opened, signal) = futures::channel::oneshot::channel();
     let node = NodeImpl::pending(ctx, path.clone(), signal);
-    let (writer, offset) = FileWriter::open(path, how, sync, sparse, create_mode, Some(opened), node.clone()).await?;
+    let (writer, offset) = FileWriter::open(path, how, sync, sparse, create_mode, None, Some(opened), node.clone()).await?;
     Ok((writer, client(node), offset))
 }
 
@@ -245,10 +266,7 @@ impl node::Server for NodeImpl {
     }
 
     async fn read_link(self: capnp::capability::Rc<Self>, _: node::ReadLinkParams, mut results: node::ReadLinkResults) -> Result<(), capnp::Error> {
-        let target = match self.check().await {
-            Ok(_) => run(&self.path, |path| async move { mc_vfs::read_link(&path).await }).await,
-            Err(err) => Err(err),
-        };
+        let target = self.reading(run(&self.path, |path| async move { mc_vfs::read_link(&path).await })).await;
         put_data(results.get().init_result(), target.map(|t| path_bytes(&t)));
         Ok(())
     }
@@ -270,11 +288,17 @@ impl node::Server for NodeImpl {
         let unchanged = params.get_unchanged();
         let started = async {
             let meta = self.check().await?;
+            let seen = self.stamp.get();
+            // Правило цілі розділу — раніше за звірку `unchanged`: його відмову
+            // перезаписом не обійти, тож і питати людину нема про що (SPEC
+            // section-write SW-1.3).
+            run(&self.path, move |path| async move { mc_vfs::may_write(&path, seen).await }).await?;
             // Розмір і час зміни — ті, що вузол бачив (PT-12.19).
             if unchanged {
-                crate::node::unchanged(&meta, self.stamp.get())?;
+                crate::node::unchanged(&meta, seen)?;
             }
-            let (writer, offset) = FileWriter::open(self.path.clone(), how, sync, sparse, None, None, self.clone()).await?;
+            // Квиток вузла йде в ціль і без `unchanged` (SW-1.1).
+            let (writer, offset) = FileWriter::open(self.path.clone(), how, sync, sparse, None, seen, None, self.clone()).await?;
             Ok::<_, VfsError>((writer, client(self.clone()), offset))
         }
         .await;
@@ -305,11 +329,8 @@ impl node::Server for NodeImpl {
     }
 
     async fn owner_tables(self: capnp::capability::Rc<Self>, _: node::OwnerTablesParams, mut results: node::OwnerTablesResults) -> Result<(), capnp::Error> {
-        // Таблиці дає провайдер місця (TS-9.2); сервер — мережею, у пулі.
-        let tables = match self.check().await {
-            Ok(_) => run(&self.path, |path| async move { mc_vfs::owner_tables(&path).await }).await,
-            Err(err) => Err(err),
-        };
+        // Таблиці дає провайдер місця (TS-9.4); сервер — мережею, у пулі.
+        let tables = self.reading(run(&self.path, |path| async move { mc_vfs::owner_tables(&path).await })).await;
         put(results.get().init_result(), tables, |mut out, (users, groups)| {
             write_id_names(out.reborrow().init_users(users.len() as u32), &users);
             write_id_names(out.init_groups(groups.len() as u32), &groups);
@@ -327,10 +348,7 @@ impl node::Server for NodeImpl {
     }
 
     async fn statfs(self: capnp::capability::Rc<Self>, _: node::StatfsParams, mut results: node::StatfsResults) -> Result<(), capnp::Error> {
-        let free = match self.check().await {
-            Ok(_) => run(&self.path, |path| async move { mc_vfs::statfs(&path).await.ok_or(VfsError::Unsupported) }).await,
-            Err(err) => Err(err),
-        };
+        let free = self.reading(run(&self.path, |path| async move { mc_vfs::statfs(&path).await.ok_or(VfsError::Unsupported) })).await;
         put(results.get().init_result(), free, |mut out, (avail, total)| {
             out.set_avail(avail);
             out.set_total(total);
@@ -347,11 +365,14 @@ impl node::Server for NodeImpl {
         Ok(())
     }
 
+    async fn is_sparse(self: capnp::capability::Rc<Self>, _: node::IsSparseParams, mut results: node::IsSparseResults) -> Result<(), capnp::Error> {
+        let sparse = self.reading(run(&self.path, |path| async move { mc_vfs::is_sparse(&path).await })).await;
+        put(results.get().init_result(), sparse, |mut out, sparse| out.set_sparse(sparse));
+        Ok(())
+    }
+
     async fn canonicalize(self: capnp::capability::Rc<Self>, _: node::CanonicalizeParams, mut results: node::CanonicalizeResults) -> Result<(), capnp::Error> {
-        let canonical = match self.check().await {
-            Ok(_) => run(&self.path, |path| async move { mc_vfs::canonicalize(&path).await }).await,
-            Err(err) => Err(err),
-        };
+        let canonical = self.reading(run(&self.path, |path| async move { mc_vfs::canonicalize(&path).await })).await;
         put(results.get().init_result(), canonical, |out, path| convert::write_path(out, &path));
         Ok(())
     }
@@ -470,6 +491,9 @@ impl node::Server for NodeImpl {
     }
 }
 
+/// Шматок потоку байтів (P-5.3).
+const PIECE: usize = 64 * 1024;
+
 /// `count` байтів файла від `offset` (0 — до кінця) — шматками в `sink`
 /// (`Node.read`, P-5.3, SC-9.2): джерело місця й ціль-канал під насосом у
 /// пулі потоків, а шматки з каналу — у `ByteSink` на потоці RPC (`mc_vfs`
@@ -483,10 +507,14 @@ async fn send(path: VfsPath, offset: u64, count: u64, sink: mc_proto::opsbox_cap
     let mut sent = 0u64;
     while let Some(chunk) = chunks.next().await {
         sent += chunk.len() as u64;
-        let mut write = sink.write_request();
-        write.get().set_chunk(&chunk);
-        // Приймач пішов — канал закривається, і насос зупиняється.
-        write.send().await.map_err(|err| VfsError::Protocol(err.to_string()))?;
+        // Насос читає великими шматками, а в потік вони йдуть по 64 КіБ
+        // (P-5.3): інакше інший виклик вікна стоїть за цілим мегабайтом.
+        for piece in chunk.chunks(PIECE) {
+            let mut write = sink.write_request();
+            write.get().set_chunk(piece);
+            // Приймач пішов — канал закривається, і насос зупиняється.
+            write.send().await.map_err(|err| VfsError::Protocol(err.to_string()))?;
+        }
     }
     pumping.await.map_err(|err| err.error)?;
     sink.end_request().send().promise.await.map_err(|e| VfsError::Protocol(e.to_string()))?;

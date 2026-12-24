@@ -185,9 +185,13 @@ async fn read_sessions(camp: Rc<mc_session::CampLink>) -> Result<Vec<SessionRow>
 }
 
 /// Сесії локального табору — для діалогу валіз (S-4.3): окреме з'єднання
-/// на одне питання; `None` — табору нема.
-pub(crate) async fn local_camp_sessions() -> Option<Vec<SessionRow>> {
-    mc_session::ask_local(async |camp| camp.sessions().await).await.map(|rows| rows.into_iter().map(SessionRow::from).collect())
+/// на одне питання; `Ok(None)` — табору нема, `Err` — табір відповів
+/// помилкою (CE-4.6).
+pub(crate) async fn local_camp_sessions() -> Result<Option<Vec<SessionRow>>, String> {
+    mc_session::ask_local(async |camp| camp.sessions().await)
+        .await
+        .map(|rows| rows.map(|rows| rows.into_iter().map(SessionRow::from).collect()))
+        .map_err(|err| err.to_string())
 }
 
 /// Список сесій на екрані: рядки й чи це питання при відкритті валізи
@@ -245,7 +249,14 @@ impl McShell {
     /// Закрита сесія вже закрита: `closeSession` відповідає після закриття
     /// (PT-5.5), тож список не фільтрується.
     fn offer_again(&mut self, cx: &mut Context<Self>) {
-        let Some(camp) = self.link.offering_camp() else { return };
+        let Some(camp) = self.link.offering_camp() else {
+            // З'єднання, що питало, впало: списку вже не прочитати — нова
+            // сесія новим з'єднанням (SC-6.2).
+            if self.link.is_offering() {
+                self.open_waiting(cx);
+            }
+            return;
+        };
         let crate::targets::Target::Link(generation) = self.link_target() else { return };
         let sessions = read_sessions(camp.clone());
         cx.spawn(async move |this, cx| {
@@ -262,6 +273,15 @@ impl McShell {
         .detach();
     }
 
+    /// Список Alt-F7 чи список валізи знову після питання F8 (R-60):
+    /// рядки — ті, що людина бачила, без закритої сесії.
+    fn sessions_again(&mut self, rows: Vec<SessionRow>, local: bool, cx: &mut Context<Self>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.with_window(move |this, window, cx| this.show_sessions(rows, false, local, window, cx), cx);
+    }
+
     /// Нова сесія на з'єднанні, що чекало (S-4.2: «New session», Esc); його
     /// вже нема — новим з'єднанням (SC-6.2).
     pub(crate) fn open_waiting(&mut self, cx: &mut Context<Self>) {
@@ -273,7 +293,12 @@ impl McShell {
                 };
                 self.begin_session(camp, generation, mc_session::Take::New, cx);
             }
-            Some(crate::link::Waiting::Lost) => self.connect_attach(mc_session::Take::New, cx),
+            // Відповідь дано на з'єднанні, що впало: нове з'єднання доводить
+            // її, не питаючи вдруге (SC-6.2, R-59).
+            Some(crate::link::Waiting::Lost) => {
+                self.connect_attach(mc_session::Take::New, cx);
+                self.link.mark_offer_answered();
+            }
             None => {}
         }
     }
@@ -294,12 +319,13 @@ impl McShell {
     /// сесії, з Valises і Move camp.
     pub(crate) fn session_taken_over(&mut self, cx: &mut Context<Self>) {
         self.link.clear();
-        let _ = self.reset_session_state(cx);
-        self.modals.message("Session", "The session was taken over by another window.");
+        self.reset_session_state(cx);
+        self.session_wont_come(TAKEN_OVER);
+        self.modals.message("Session", TAKEN_OVER);
         cx.notify();
     }
 
-    /// `SessionList` (Alt+Shift+S): сесії табору вікна (S-4.1).
+    /// `SessionList` (Alt-F7): сесії табору вікна (S-4.1).
     pub(crate) fn session_list(&mut self, _: &SessionList, window: &mut Window, cx: &mut Context<Self>) {
         let Some(camp) = self.link.camp() else {
             return;
@@ -318,8 +344,8 @@ impl McShell {
                             this.show_sessions(rows, false, false, window, cx);
                         }
                     }
-                    // Текст самої помилки: «newer host» `rpc_error` дає сам,
-                    // коли методу справді нема (codeReview261008 WGF #55).
+                    // Текст самої помилки: вид дає `CallError` (CE-1.1), без
+                    // поради про версію (codeReview261008 WGF #55).
                     Err(err) => {
                         this.modals.error(format!("Cannot list the sessions\n{err}"));
                         cx.notify();
@@ -361,8 +387,8 @@ impl McShell {
             _ => {}
         })
         .keys(crate::chooser::ChooserKeys::Rows)
-        .on_key(move |this, key, index, _, cx| {
-            this.session_key(key, index, &keys, cx);
+        .on_key(move |this, key, index, list, _, cx| {
+            this.session_key(key, index, &keys, list, cx);
         })
         .window(window_rows, width)
         .boxed());
@@ -384,6 +410,25 @@ impl McShell {
         if row.current {
             return;
         }
+        // Сесію тримає інше вікно — питання S-5.3 до переїзду: своя сесія
+        // закривається лише тоді, коли людина справді забирає ту (R-117).
+        // Гонку (сесію взяли між списком і Enter) і далі ловить `Busy`.
+        if row.held {
+            let on = if row.machine.is_empty() { String::new() } else { format!(" (on {})", row.machine) };
+            self.modals.show(crate::query::QueryDialog::new("Session", format!("The session is open in another window{on}.\nTake it from that window?"), &["&Yes", "&No"], 1, false, move |this, answer, window, cx| {
+                if answer == Some(0) {
+                    this.session_pickup(row, choice.local, true, window, cx);
+                }
+            }).boxed());
+            cx.notify();
+            return;
+        }
+        self.session_pickup(row, choice.local, false, window, cx);
+    }
+
+    /// Підхоплення сесії `row` зі списку: переїзд у її валізу й табір;
+    /// `take` — забрати її в іншого вікна (S-5.3).
+    fn session_pickup(&mut self, row: SessionRow, local: bool, take: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(valise) = self.valise_for(&row) else {
             self.modals.message("Session", format!("The valise of this session is not in the valise list of this machine:\n{}", row.label()));
             cx.notify();
@@ -392,8 +437,8 @@ impl McShell {
         let label = row.label();
         // Підхоплення табору не міняє (S-5.4): поточний табір вікна, з
         // діалогу Valises — локальний; сесію бере той Opsbox, де вона.
-        let camp = if choice.local { crate::camp::Camp::Pult } else { self.camp.clone() };
-        let take = mc_session::Take::Pickup { id: row.id, take: false };
+        let camp = if local { crate::camp::Camp::Pult } else { self.camp.clone() };
+        let take = mc_session::Take::Pickup { id: row.id, take };
         if valise.as_deref() == self.valise_name() {
             let destination = crate::link::Destination { camp, valise: crate::link::NewValise::Same, take, pending: Default::default() };
             self.relocate_start(crate::valises::Relocation::Pickup { label, destination }, window, cx);
@@ -415,7 +460,7 @@ impl McShell {
     /// підхопити в цьому вікні; іншої — вікно відкривається з тією валізою.
     /// Валізи на цій машині нема — повідомлення, і список лишається.
     fn offered_chosen(&mut self, row: SessionRow, cx: &mut Context<Self>) {
-        let own = self.valise.as_ref().map(|valise| valise.id.as_str()).unwrap_or_default();
+        let own = self.binding.valise().map(|valise| valise.id.as_str()).unwrap_or_default();
         if row.valise == own {
             self.pickup_instead(row.id, cx);
             return;
@@ -438,26 +483,31 @@ impl McShell {
         }
     }
 
-    /// Назва валізи сесії в каталозі валіз цієї машини: поточна, локальна з
-    /// тим самим UUID чи запис під тією самою назвою (поінтер); `Some(None)`
-    /// — сесія без валізи.
+    /// Назва валізи сесії в каталозі валіз цієї машини (WB-3.1): валіза
+    /// вікна чи запис каталогу з тим самим UUID; за назвою — лише запис, чий
+    /// UUID невідомий (поінтер без кешу). `Some(None)` — сесія без валізи.
     fn valise_for(&self, row: &SessionRow) -> Option<Option<String>> {
         if row.valise.is_empty() {
             return Some(None);
         }
-        if let Some(valise) = self.valise.as_ref().filter(|valise| valise.id == row.valise) {
+        if let Some(valise) = self.binding.valise().filter(|valise| valise.id == row.valise) {
             return Some(Some(valise.name.clone()));
         }
         let dir = mc_valise::valises_dir().fs_path().to_path_buf();
-        let entries = mc_valise::list_in(&dir);
-        let by_id = entries.iter().find(|entry| mc_valise::read_conf(&dir, entry).is_some_and(|conf| conf.id == row.valise));
-        by_id.or_else(|| entries.iter().find(|entry| entry.name == row.name)).map(|entry| Some(entry.name.clone()))
+        let entries: Vec<(String, Option<String>)> = mc_valise::list_in(&dir)
+            .into_iter()
+            .map(|entry| {
+                let id = mc_valise::read_conf(&dir, &entry).map(|conf| conf.id);
+                (entry.name, id)
+            })
+            .collect();
+        catalog_match(&entries, &row.valise, &row.name).map(|name| Some(name.to_string()))
     }
 
     /// F8 у списку сесій — закрити незайняту (S-4.1, EK-7.5); і в списку
     /// при запуску теж — після питання список показується знову. Незбережене,
     /// що пропаде, підтвердження називає.
-    pub(crate) fn session_key(&mut self, key: &str, index: usize, choice: &SessionChoice, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn session_key(&mut self, key: &str, index: usize, choice: &SessionChoice, list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
         if !matches!(key, "f8" | "delete") {
             return false;
         }
@@ -467,18 +517,24 @@ impl McShell {
         };
         let (local, offer) = (choice.local, choice.offer);
         choice.asking.set(true);
-        self.close_chooser(cx);
+        self.dismiss(list, cx);
         let mut text = format!("Close session \"{}\"?", row.label());
         if row.lost > 0 {
             text.push_str(&format!("\nUnsaved changes in {} will be lost.", if row.lost == 1 { "1 file".to_string() } else { format!("{} files", row.lost) }));
         }
+        // Список, з якого питали, після відповіді — знову, з рештою сесій
+        // (EK-7.5, S-4.1): при запуску — свіжим читанням табору, Alt-F7 і
+        // список валізи — тими самими рядками без закритої (R-60).
+        let rows = (!offer).then(|| choice.rows.clone());
         self.modals.show(crate::query::QueryDialog::new("Session", text, &["&Yes", "&No"], 1, true, {
             let id = row.id;
             move |this, answer, _, cx| {
                 if answer == Some(0) {
-                    this.close_abandoned(id, local, offer, cx);
+                    this.close_abandoned(id, local, offer, rows, cx);
                 } else if offer {
                     this.offer_again(cx);
+                } else if let Some(rows) = rows {
+                    this.sessions_again(rows, local, cx);
                 }
             }
         }).boxed());
@@ -489,12 +545,24 @@ impl McShell {
     /// Закрити покинуту сесію (як Close): Runs закінчуються, незбережене — у
     /// чернетках. Відповідь — після закриття (PT-5.5): сесію тримає вікно —
     /// людині; `offer` — далі список знову.
-    pub(crate) fn close_abandoned(&mut self, id: u64, local: bool, offer: bool, cx: &mut Context<Self>) {
+    pub(crate) fn close_abandoned(&mut self, id: u64, local: bool, offer: bool, rows: Option<Vec<SessionRow>>, cx: &mut Context<Self>) {
         let closing: futures::future::LocalBoxFuture<'static, Result<mc_session::SessionClosed, String>> = if local {
             // Сесія локального табору з діалогу валіз — окремим з'єднанням.
-            Box::pin(async move { mc_session::ask_local(async |camp| camp.close_session(id).await).await.ok_or_else(|| "the host process does not answer".to_string()) })
+            Box::pin(async move {
+                match mc_session::ask_local(async |camp| camp.close_session(id).await).await {
+                    Ok(Some(closed)) => Ok(closed),
+                    Ok(None) => Err("the host process does not answer".to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            })
         } else {
             let Some(camp) = self.link.camp() else {
+                // З'єднання, що питало, впало: закрити нема чим, сесія
+                // закриється простоєм (P-4.7); вікно — у нову сесію новим
+                // з'єднанням (SC-6.2).
+                if offer && self.link.is_offering() {
+                    self.open_waiting(cx);
+                }
                 return;
             };
             Box::pin(async move { camp.close_session(id).await.map_err(|err| err.to_string()) })
@@ -503,7 +571,11 @@ impl McShell {
             let closed = closing.await;
             this.update(cx, |this, cx| {
                 match closed {
-                    Ok(mc_session::SessionClosed::Closed | mc_session::SessionClosed::Gone) => {}
+                    Ok(mc_session::SessionClosed::Closed | mc_session::SessionClosed::Gone) => {
+                        if let Some(rows) = rows {
+                            this.sessions_again(rows.into_iter().filter(|row| row.id != id).collect(), local, cx);
+                        }
+                    }
                     Ok(mc_session::SessionClosed::Held { machine }) => {
                         let on = if machine.is_empty() { String::new() } else { format!(" (on {machine})") };
                         this.modals.message("Session", format!("The session is not closed: it is open in another window{on}."));
@@ -518,5 +590,41 @@ impl McShell {
             .ok();
         })
         .detach();
+    }
+}
+
+/// Запис каталогу валіз `(назва, UUID)` для валізи сесії з UUID `id` і
+/// назвою `name` (S-2.2, R-31): за UUID; за назвою — лише запис, чий UUID
+/// невідомий. Запис із тією самою назвою, але відомим іншим UUID, — інша
+/// валіза, а не збіг.
+fn catalog_match<'a>(entries: &'a [(String, Option<String>)], id: &str, name: &str) -> Option<&'a str> {
+    let by_id = entries.iter().find(|(_, known)| known.as_deref() == Some(id));
+    by_id.or_else(|| entries.iter().find(|(entry, known)| known.is_none() && entry == name)).map(|(entry, _)| entry.as_str())
+}
+
+/// Сесію підхопило інше вікно (S-5.3).
+const TAKEN_OVER: &str = "The session was taken over by another window.";
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::catalog_match;
+
+    fn entries() -> Vec<(String, Option<String>)> {
+        vec![("work".into(), Some("B".into())), ("main".into(), None), ("old".into(), Some("A".into()))]
+    }
+
+    #[test]
+    fn валізу_сесії_знаходить_uuid() {
+        assert_eq!(catalog_match(&entries(), "A", "work"), Some("old"));
+    }
+
+    #[test]
+    fn назва_з_іншим_відомим_uuid_не_збіг() {
+        assert_eq!(catalog_match(&entries(), "C", "work"), None);
+    }
+
+    #[test]
+    fn за_назвою_лише_невідомий_uuid() {
+        assert_eq!(catalog_match(&entries(), "C", "main"), Some("main"));
     }
 }

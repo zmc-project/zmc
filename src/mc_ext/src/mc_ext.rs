@@ -9,7 +9,7 @@ pub use ext_ini::{Action, ExtCommand, ExtIni, FILE_NAME, ViewFlags};
 /// Одинарні лапки з екрануванням самих лапок: єдиний спосіб, який не має
 /// дірок у POSIX shell (I-15.10).
 pub fn escape(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    mc_paths::shell::quote(value)
 }
 
 /// Слово shell без екранування: `\x` — `x`, `'…'` — дослівно, `"…"` — з

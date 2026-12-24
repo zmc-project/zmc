@@ -18,7 +18,10 @@
 #   v ІМ'Я                  — `+` і значення змінної або `-`;
 #   e                       — змінні: «ім'я=значення», кожне закінчене 0x1E;
 #   h РЯДОК                 — дописати рядок в історію (`history -s`, `history -a`);
-#   p РЯДОК                 — `+`, якщо рядок повний, `-`, якщо неповний (SL-5.6);
+#   p РЯДОК                 — розбір рядка з Prompt (SL-5.6, SPEC prompt-commitment
+#                             PC-4): знак і рядок після розширення історії — `+`
+#                             повний, `-` неповний, `p` лише показати (`:p`), `!` —
+#                             помилка розширення з текстом bash;
 #   q                       — вийти.
 
 # Тіло функції з рядком, як його надрукує `declare -f`: аліаси (зокрема ланцюжки й
@@ -72,6 +75,73 @@ __zmc_put() {
     local __zmc_len
     __zmc_blen "$3"
     printf '%s\0%s\0%s\0%s\0' "$1" "$2" "$__zmc_len" "$3"
+}
+
+# `history -p` бере слова вже без лапок і одинарних лапок не шанує, а рядок
+# readline шанує: `!` в одинарних лапках — сам знак. Не шанує він і винятків,
+# які bash робить для свого вводу (`bash_history_inhibit_expansion`,
+# `bashhist.c`): `[!…]`, `${!…}` і `!(…)` з `extglob`. Такий `!` ховається за
+# знаком 0x01 до розширення й повертається після (PC-4.4). Одинарні лапки —
+# лише поза подвійними (апостроф у подвійних нічого не лапкує, як у
+# readline); `\` поза одинарними екранує наступний знак. Результат — у
+# `__zmc_out`.
+__zmc_hist_mask() {
+    local __zmc_s=$1 __zmc_i __zmc_c __zmc_q= __zmc_rest __zmc_before
+    __zmc_out=
+    for ((__zmc_i = 0; __zmc_i < ${#__zmc_s}; __zmc_i++)); do
+        __zmc_c=${__zmc_s:__zmc_i:1}
+        if [[ $__zmc_q == "'" ]]; then
+            [[ $__zmc_c == "'" ]] && __zmc_q=
+            [[ $__zmc_c == '!' ]] && __zmc_c=$'\x01'
+        elif [[ $__zmc_c == '\' ]]; then
+            __zmc_out+=$__zmc_c
+            ((__zmc_i++))
+            __zmc_c=${__zmc_s:__zmc_i:1}
+        elif [[ $__zmc_c == '!' ]]; then
+            __zmc_rest=${__zmc_s:__zmc_i+1}
+            __zmc_before=${__zmc_s:0:__zmc_i}
+            if [[ ($__zmc_before == *'[' && $__zmc_rest == *']'*) || ($__zmc_before == *'${' && $__zmc_rest == *'}'*) ]] \
+                || { shopt -q extglob && [[ $__zmc_rest == '('*')'* ]]; }; then
+                __zmc_c=$'\x01'
+            fi
+        elif [[ $__zmc_q == '"' ]]; then
+            [[ $__zmc_c == '"' ]] && __zmc_q=
+        elif [[ $__zmc_c == "'" || $__zmc_c == '"' ]]; then
+            __zmc_q=$__zmc_c
+        fi
+        __zmc_out+=$__zmc_c
+    done
+}
+
+# Розбір рядка з Prompt (SPEC prompt-commitment PC-4.1): розширення історії
+# робить сам bash (`history -p`) над історією валізи, дочитаною з файла, — і
+# лише якщо людина його не вимкнула (`set +H`); повноту рахує вже над
+# розширеним рядком. `history -p` не каже, чи був модифікатор `:p`: рядок
+# «лише показати», коли в ньому є `:p` і розширення без усіх `:p` дає той
+# самий текст — модифікатор тексту не міняє, а буквальне `:p` міняє (PC-4.4).
+# Результат — у `__zmc_out`.
+__zmc_parse() {
+    local __zmc_line=$1 __zmc_err=$__zmc_tmpdir/history.$$ __zmc_bare __zmc_masked
+    if [[ $- == *H* ]]; then
+        builtin history -n 2>/dev/null
+        __zmc_hist_mask "$1"
+        __zmc_masked=$__zmc_out
+        if ! __zmc_line=$(builtin history -p -- "$__zmc_masked" 2>"$__zmc_err"); then
+            __zmc_line=$(<"$__zmc_err")
+            command rm -f -- "$__zmc_err"
+            __zmc_line=${__zmc_line##*history: }
+            __zmc_line=${__zmc_line//$'\x01'/!}
+            __zmc_out="!${__zmc_line:-$1: history expansion failed}"
+            return
+        fi
+        command rm -f -- "$__zmc_err"
+        if [[ $__zmc_masked == *:p* ]] && __zmc_bare=$(builtin history -p -- "${__zmc_masked//:p/}" 2>/dev/null) && [[ $__zmc_bare == "$__zmc_line" ]]; then
+            __zmc_out="p${__zmc_line//$'\x01'/!}"
+            return
+        fi
+        __zmc_line=${__zmc_line//$'\x01'/!}
+    fi
+    if __zmc_line_complete "$__zmc_line"; then __zmc_out="+$__zmc_line"; else __zmc_out="-$__zmc_line"; fi
 }
 
 # Локальні змінні циклу — з префіксом `__zmc_`: інакше вони затінили б
@@ -135,7 +205,8 @@ __zmc_loop() {
                 __zmc_put "$__zmc_no" reply ''
                 ;;
             p)
-                if __zmc_line_complete "$__zmc_a"; then __zmc_put "$__zmc_no" reply +; else __zmc_put "$__zmc_no" reply -; fi
+                __zmc_parse "$__zmc_a"
+                __zmc_put "$__zmc_no" reply "$__zmc_out"
                 ;;
             *) __zmc_put "$__zmc_no" reply '' ;;
         esac

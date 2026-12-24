@@ -1,13 +1,13 @@
 //! Панель вікна (bigjob entities EN-13): бік і вміст, що на ньому стоїть.
 //!
-//! Межа — як у MC: Ctrl+U у звичайній гілці (`layout.c:1251`) міняє місцями
+//! Межа — як у MC: Ctl-u у звичайній гілці (`layout.c:1251`) міняє місцями
 //! лише вміст — каталог, лістинг, позначки, курсор, `lwd`, панелізацію — разом
 //! із його задачами; режим, сортування, формат, фільтр, `show_hidden` і
 //! історія каталогів лишаються на боці. З `simple_swap` чи коли одна з
 //! панелей не Listing боки міняються цілком.
 //!
 //! Відповідь фонової задачі адресується вмісту — його стабільним номером, а
-//! не стороною: Ctrl+U під час повільного читання не кладе прочитане на
+//! не стороною: Ctl-u під час повільного читання не кладе прочитане на
 //! чужий бік.
 
 use mc_panel::FileList;
@@ -19,27 +19,31 @@ pub(crate) struct PanelContent {
     /// Стабільний номер вмісту: адресат відповідей його задач.
     pub(crate) id: u64,
     /// Покоління переходів: новий перехід робить відповіді старих
-    /// застарілими.
+    /// застарілими; перечитування його не чіпає (AO-1.1).
     pub(crate) nav: u64,
-    /// Покоління перечитувань за стеженням: старіше перечитування, що
-    /// прийшло другим, не перекриває новішого (codeReview261006 #77).
+    /// Покоління перечитувань: старіше перечитування, що прийшло другим, не
+    /// перекриває новішого (codeReview261006 #77).
     pub(crate) reload: u64,
-    /// Ім'я, на яке стати після переходу (F7, перехід до файла), і перехід,
-    /// якому воно належить (`None` — ще не прив'язане: його візьме перший).
-    pub(crate) pending_select: Option<(Option<u64>, std::ffi::OsString)>,
     /// Каталог вмісту в Opsbox (P-6.1, PT-6.21): відкритий `Dir` зі
     /// стеженням; новий — на кожному переході й з'єднанні.
     pub(crate) watch: Option<PanelDir>,
     /// Перехід, що йде: новий його замінює, а відпущена задача скасовується
     /// разом зі своєю відповіддю й знімає свій typeahead (EN-13.2).
     pub(crate) loading: Option<gpui::Task<()>>,
+    /// `loading` — саме перехід, що ще не прийшов (R-144): перечитування
+    /// його не кидає, перехід сам принесе свіжий лістинг.
+    pub(crate) navigating: bool,
+    /// Прихований `cd` у каталог переходу, що йде (PT-3.25): Esc і новий
+    /// перехід кидають його разом із переходом — інакше на завислій ФС він
+    /// тримав би чергу мосту Shell (R-31).
+    pub(crate) hiding: Option<futures::channel::oneshot::Sender<()>>,
     /// Перечитування за стеженням, що йде: нове замінює попереднє.
     pub(crate) reloading: Option<gpui::Task<()>>,
 }
 
 /// Каталог панелі в Opsbox (PT-6.21): відкритий `Dir`, стеження за ним і
 /// задача, що слухає зміни. Перечитування на зміну — `Dir.list`, прихований
-/// `cd` — `Shell.hide` з цим `Dir`; Ctrl+U бере його разом із вмістом.
+/// `cd` — `Shell.hide` з цим `Dir`; Ctl-u бере його разом із вмістом.
 pub(crate) struct PanelDir {
     /// Логічний шлях каталогу (`Listing.path`).
     pub(crate) path: mc_vfs::VfsPath,
@@ -50,16 +54,46 @@ pub(crate) struct PanelDir {
 
 impl PanelContent {
     fn new(id: u64) -> Self {
-        Self { id, nav: 0, reload: 0, pending_select: None, watch: None, loading: None, reloading: None }
+        Self { id, nav: 0, reload: 0, watch: None, loading: None, navigating: false, hiding: None, reloading: None }
     }
 
-    /// Скидання сесії: задачі, стеження й курсор після завантаження — геть;
-    /// каталог і лістинг лишаються (`reset_session_state`).
-    pub(crate) fn session_reset(&mut self) {
-        self.pending_select = None;
-        self.watch = None;
+    /// Задачі, що ще йдуть, — геть: перехід чи перечитування в `loading`
+    /// кидається разом зі своєю відповіддю («panel went elsewhere») і
+    /// typeahead; перечитування старим `Dir` — теж застаріле (R-37).
+    fn drop_tasks(&mut self) {
         self.loading = None;
         self.reloading = None;
+        self.navigating = false;
+        self.hiding = None;
+    }
+
+    /// Новий перехід (AO-1.1): задачі, що йдуть, — геть, покоління переходів
+    /// — наступне; відповіді, адресовані «панелі без нового переходу»,
+    /// застарівають.
+    pub(crate) fn begin_nav(&mut self) -> u64 {
+        self.drop_tasks();
+        self.nav += 1;
+        self.nav
+    }
+
+    /// Нове перечитування того самого каталогу (AO-1.2): задачі, що йдуть, —
+    /// геть, покоління перечитувань — наступне, а покоління переходів те
+    /// саме: перечитування — не перехід, і підключення до сервера чи пошук
+    /// каталогу валізи воно не відкидає (R-33).
+    pub(crate) fn begin_reload(&mut self) -> u64 {
+        self.drop_tasks();
+        self.reload += 1;
+        self.reload
+    }
+
+    /// Скидання сесії: задачі (з ними й ім'я для курсора, що їде в
+    /// переході), стеження й прихований `cd` — геть, усі разом, а не переліком (EN-13.3, R-615);
+    /// каталог і лістинг (вони у `FileList`) лишаються, лічильники
+    /// поколінь — теж, щоб старі адресати не ожили.
+    pub(crate) fn session_reset(&mut self) {
+        let (id, nav, reload) = (self.id, self.nav, self.reload);
+        *self = Self::new(id);
+        (self.nav, self.reload) = (nav, reload);
     }
 }
 
@@ -76,7 +110,7 @@ pub(crate) struct PanelSide {
     pub(crate) formats: mc_config::PanelFormat,
     /// Швидкий пошук цього боку (`panel->quick_search`).
     pub(crate) quick_search: Option<String>,
-    /// Попередній зразок швидкого пошуку (I-11.8): подвійне Ctrl+S повторює.
+    /// Попередній зразок швидкого пошуку (I-11.8): подвійне Ctl-s повторює.
     pub(crate) prev_search: Option<String>,
 }
 
@@ -109,14 +143,14 @@ pub(crate) fn formats_from(panels: &mut [PanelSide; 2], config: &mc_config::Conf
     }
 }
 
-/// Боки → конфіг: зміна з інтерфейсу (Listing format, Ctrl+U).
+/// Боки → конфіг: зміна з інтерфейсу (Listing format, Ctl-u).
 pub(crate) fn formats_to(panels: &[PanelSide; 2], config: &mut mc_config::Config) {
     for (formats, panel) in config.panel_formats.iter_mut().zip(panels) {
         *formats = panel.formats.clone();
     }
 }
 
-/// Ctrl+U (`swap_panels`, `layout.c:1251`): `whole` — боки цілком (з
+/// Ctl-u (`swap_panels`, `layout.c:1251`): `whole` — боки цілком (з
 /// `simple_swap` чи коли одна з панелей не Listing), інакше лише вміст.
 pub(crate) fn swap(panels: &mut [PanelSide; 2], whole: bool) {
     let (left, right) = panels.split_at_mut(1);
@@ -149,7 +183,7 @@ mod tests {
         assert!(!stop_search(&mut panels), "пошуку вже нема");
     }
 
-    /// TS-15: зміна конфігу ззовні — формати на боках; Ctrl+U цілком —
+    /// TS-15: зміна конфігу ззовні — формати на боках; Ctl-u цілком —
     /// формати їдуть із боком і пишуться в конфіг; вмістом — лишаються.
     #[test]
     fn формати_живуть_на_боці() {
@@ -167,5 +201,20 @@ mod tests {
         formats_to(&panels, &mut config);
         assert_eq!(config.panel_formats[1].user_format, "half name");
         assert_eq!(config.panel_formats[0].brief_cols, 3);
+    }
+
+    /// AO-1.1, AO-1.2: перечитування не міняє покоління переходів — адресат
+    /// «панель без нового переходу» його переживає; перехід — ні.
+    #[test]
+    fn перечитування_не_перехід() {
+        let mut content = super::PanelContent::new(1);
+        let nav = content.nav;
+        let reload = content.begin_reload();
+        assert_eq!(content.nav, nav, "перечитування — не перехід");
+        assert_eq!(content.reload, reload);
+        let next = content.begin_nav();
+        assert_ne!(next, nav, "перехід — нове покоління");
+        content.session_reset();
+        assert_eq!(content.nav, next, "скидання сесії не оживляє старих адресатів");
     }
 }

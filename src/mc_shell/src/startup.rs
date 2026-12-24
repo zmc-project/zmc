@@ -98,16 +98,16 @@ impl McShell {
     /// Поле, яким відкриється вікно: Shell і Run, що стартують до вікна,
     /// отримують розмір екрана, а не 2×1 — `~/.bashrc` у терміналі на один
     /// рядок може чекати клавіші, і запрошення не буде.
-    pub fn plan_window(&mut self, size: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) {
-        self.size_terminals(size, cx);
+    pub fn plan_window(&mut self, size: gpui::Size<gpui::Pixels>) {
+        self.size_terminals(size);
     }
 
     /// Розмір Run і Shell screens — за полем `size` (SH-10.5, SL-10.5): і
     /// коли їх не видно, команда з панелей бачить справжню ширину екрана.
-    pub(crate) fn size_terminals(&mut self, size: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn size_terminals(&mut self, size: gpui::Size<gpui::Pixels>) {
         let (cols, rows) = (self.columns_in(size) as u16, self.rows_in(size) as u16);
-        self.resize_runs(cols, rows, cx);
-        self.resize_shells(cols, rows, cx);
+        self.resize_runs(cols, rows);
+        self.resize_shells(cols, rows);
     }
 
     /// Метрики знакомісця з масштабом вікна: до вікна `McShell` живе з
@@ -115,5 +115,18 @@ impl McShell {
     pub fn set_metrics(&mut self, metrics: mc_text::TextMetrics) {
         mc_editor::LineAxer::install(metrics.cell_width);
         self.metrics = metrics;
+    }
+
+    /// Метрики — під теперішній масштаб вікна: разом із ними мінімум вікна
+    /// (WM-1.1) і шрифт редактора Zed.
+    pub(crate) fn follow_scale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let metrics = self.metrics.with_scale(window.scale_factor(), cx);
+        log::info!("scale {} → {}: line {:?}", self.metrics.scale, metrics.scale, metrics.line_height);
+        window.set_window_min_size(crate::min_window_size(&metrics));
+        if let Some(apply) = cx.try_global::<crate::EditorFont>().map(|hook| hook.0) {
+            apply(&metrics, cx);
+        }
+        self.set_metrics(metrics);
+        cx.notify();
     }
 }

@@ -7,11 +7,28 @@ use super::*;
 mod stack;
 pub(crate) use stack::Screens;
 
+/// Ціль фокуса за показаним (RH-2.1).
+#[derive(Clone, PartialEq)]
+pub(crate) enum FocusTarget {
+    /// Оболонка вікна: панелі, переглядач, Shell layer.
+    Shell,
+    /// Редактор Zed активного екрана.
+    Editor(gpui::FocusHandle),
+}
+
 impl McShell {
     /// Поріг «File is too large» — один для будь-якого табору й місця
     /// (`filesize_threshold`, SPEC instant-open FO-10.1).
     pub(crate) fn edit_threshold(&self) -> u64 {
         self.conf.config().editor.filesize_threshold()
+    }
+
+    /// Розмір понад поріг «File is too large» (FO-10). Нуль — «без межі», як
+    /// у протоколі (`sizeLimit`, PT-5.9): Pult і Opsbox читають поріг однаково
+    /// (SPEC first-stage-edit FS-5.1, §26.1).
+    pub(crate) fn too_large(&self, size: u64) -> bool {
+        let threshold = self.edit_threshold();
+        threshold > 0 && size > threshold
     }
 }
 
@@ -42,27 +59,24 @@ pub(crate) enum CloseStep {
 /// Що каже зайнятий екран і закриттю, і виходу (EN-14.2).
 pub(crate) const BUSY_TEXT: &str = "A merge is still being written";
 
-impl Screen {
-    /// Без рішення людини екран не закривається: змінений файл, злите в
-    /// переглядачі різниць, зайнятий злиттям Diff. Запит без побічних дій —
-    /// для виходу й закриття вікна.
-    pub(crate) fn needs_decision(&self, cx: &Context<McShell>) -> bool {
-        match self {
-            // Буфер стоїть ще в іншому пункті (bigjob screen-cache EK-3.4):
-            // закриття лише прибирає пункт, вирішувати нічого.
-            Screen::File(file) => file.closing_loses(cx),
-            Screen::Diff(state) => state.is_merged() || state.buffer.is_some() || state.busy,
-            Screen::Panels => false,
-        }
-    }
-}
-
 /// «Choose syntax highlighting» (`syntax.c`): `LIST_LINES`, `MAX_ENTRY_LEN`,
 /// `N_DFLT_ENTRIES`.
 pub(crate) const SYNTAX_TITLE: &str = "Choose syntax highlighting";
 const SYNTAX_LIST_LINES: usize = 14;
 const SYNTAX_ENTRY_LEN: usize = 40;
 const SYNTAX_DEFAULT_ENTRIES: usize = 2;
+
+/// Знакомісця `file_label` перед назвою.
+const LABEL: usize = "Edit: (*) ".len();
+
+/// Рядок файла в списку екранів: режим, чи є незбережене, назва.
+fn file_label(mode: crate::views::FileMode, modified: bool, name: &str) -> String {
+    let mode = match mode {
+        crate::views::FileMode::Edit => "Edit",
+        crate::views::FileMode::View => "View",
+    };
+    format!("{mode}: {} {name}", if modified { "(*)" } else { "   " })
+}
 
 impl McShell {
     pub(crate) fn screen(&self) -> &Screen {
@@ -121,11 +135,6 @@ impl McShell {
         self.screens.panels_shown()
     }
 
-    /// Кількість екранів, крім панелей.
-    pub(crate) fn code_screen_count(&self) -> usize {
-        self.screens.len() - 1
-    }
-
     /// Усі екрани з номерами, панелі — першими.
     pub(crate) fn screens_with_ids(&self) -> impl DoubleEndedIterator<Item = (u64, &Screen)> {
         self.screens.with_ids()
@@ -160,15 +169,17 @@ impl McShell {
         self.screens.index_of(id)
     }
 
-    /// Екран знято не закриттям, а скиданням сесії (OP-6.4): лише локальні
-    /// наслідки — мовний сервер.
+    /// Екран знято не закриттям, а скиданням сесії (OP-6.4): відпускати
+    /// нічого — те, що живе в сесії Opsbox, закриває кінець сесії.
     pub(crate) fn screen_dropped(&mut self, mut screen: Screen, cx: &mut Context<Self>) {
         self.release_screen(&mut screen, false, cx);
     }
 
-    /// Один перелік відпускання екрана (EN-14.1): мовний сервер — завжди; `closing` — ще й те, що живе в сесії Opsbox:
-    /// репліка документа й переглядач фільтра (`forgetFilter`). На скиданні
-    /// сесії їх не закривають (§0.4, п. 3): це робить кінець сесії в Opsbox.
+    /// Один перелік відпускання екрана (EN-14.3): на закритті (`closing`) —
+    /// те, що живе в сесії Opsbox: пункт списку з реплікою документа й
+    /// команда фільтрованого перегляду (`forgetFilter`). На скиданні сесії їх
+    /// не закривають (§0.4, п. 3): це робить кінець сесії в Opsbox; lscode
+    /// документів не синхронізує, тож закривати в ньому нічого.
     fn release_screen(&mut self, screen: &mut Screen, closing: bool, cx: &mut Context<Self>) {
         let Screen::File(file) = screen else { return };
         if !closing {
@@ -177,7 +188,7 @@ impl McShell {
         // Екран — кеш пункту списку сесії: закрито екран — закрито пункт
         // (bigjob screen-cache EK-3.4). Без з'єднання — у черзі сесії.
         if let Some(close) = file.close_entry(false, None) {
-            cx.spawn(async move |_, _| close.await).detach();
+            self.debts.owe(close, cx);
         }
         // Переглядач виводу команди закрито: команда зупиняється, файл виводу
         // й копії — геть (EN-5.2); без з'єднання — у черзі сесії.
@@ -205,29 +216,29 @@ impl McShell {
         // Переглядач чи редактор, відкриті з результатів пошуку, повертають
         // до них: відкладене на цей екран — знову на стек.
         self.modals.unshelve(closed_id);
-        if let Screen::File(file) = &closed {
-            // Копія файла Pult на хості — відпускає її запобіжник разом з
-            // екраном (OP-5.6, EN-4.4).
-            // Вивід Run у Viewer: F3 — назад у Runs (SH-9.8).
-            let log = self.session.shell.viewing_run().and_then(|id| self.session.shell.runs.get(id)).and_then(|run| run.log().cloned());
-            if self.session.shell.return_to_main_log() && log.is_some() && log.as_deref() == file.path().as_local() {
-                self.session.shell.set_viewing(None, false);
+        // Вивід Run у Viewer: F3 — назад у Runs (SH-9.8); Run, якого Viewer
+        // більше не тримає, відпускає `settle_runs` (RH-1.3).
+        if let Some(run) = self.session.shell.runs.list.iter_mut().find(|run| run.viewer().is_some_and(|view| view.screen == Some(closed_id))) {
+            let back = run.viewer().is_some_and(|view| view.back);
+            run.set_viewer(None);
+            if back {
                 self.show_shell_screen(crate::runs::ShellScreen::Runs);
             }
         }
+        cx.notify();
     }
 
     pub(crate) fn screen_title(screen: &Screen) -> String {
         match screen {
             Screen::Panels => "File manager".into(),
-            Screen::File(file) => file.title(),
+            Screen::File(file) => file.shown_name(),
             // `dview_get_title`: `Diff:` і обидві назви через ` | `.
             Screen::Diff(state) => format!(
                 "Diff:{}{} | {}{}",
-                if state.merged[0] { " (*) " } else { "     " },
-                state.paths[0].display(),
-                if state.merged[1] { " (*) " } else { "     " },
-                state.paths[1].display()
+                if state.side(0).merged() { " (*) " } else { "     " },
+                state.side(0).path().display(),
+                if state.side(1).merged() { " (*) " } else { "     " },
+                state.side(1).path().display()
             ),
         }
     }
@@ -240,7 +251,7 @@ impl McShell {
         self.screen_step(-1, _w, cx);
     }
 
-    /// Ctrl+] / Ctrl+[ — по колу серед екранів поточного шару: у Code — лише
+    /// Ctl-] / Ctl-[ — по колу серед екранів поточного шару: у Code — лише
     /// відкриті файли (до Panels веде F1), у Shell — Runs і Run screens.
     fn screen_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         // Зі strip з командою — теж Shell layer: клавіші там його (ST-4.5).
@@ -251,6 +262,7 @@ impl McShell {
             if let Some(item) = items.get(next) {
                 self.show_shell_screen(*item);
             }
+            cx.notify();
         } else {
             let files: Vec<usize> = (1..self.screens.len()).collect();
             if files.is_empty() {
@@ -263,26 +275,38 @@ impl McShell {
             };
             self.switch_screen(next, window, cx);
             cx.notify();
-            return;
         }
-        self.focus_active(window, cx);
-        cx.notify();
     }
 
-    /// Фокус — активному екрану: редактору його редактор Zed, решті —
-    /// оболонка. Фокус схованого редактора не доносив би клавіш ні до кого
-    /// (Alt+`, Alt+{ / Alt+}). Виділення по сітці екрана — лише свого екрана.
-    pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selection = None;
-        // Strip з командою бере клавіатуру, як screen (ST-7.1): фокус —
-        // оболонці, а не редактору над strip.
+    /// Кому належить клавіатура за показаним (RH-2.1): екран Shell layer і
+    /// strip з командою (ST-7.1) — оболонці; редактор у режимі редагування —
+    /// його редактору Zed; решта — оболонці.
+    pub(crate) fn focus_target(&self, cx: &App) -> FocusTarget {
         if self.session.shell.input_terminal().is_some() {
-            window.focus(&self.focus, cx);
-            return;
+            return FocusTarget::Shell;
         }
         match self.active_editor() {
-            Some(state) => window.focus(&state.editor.focus_handle(cx), cx),
-            None => window.focus(&self.focus, cx),
+            Some(state) => FocusTarget::Editor(state.editor.focus_handle(cx)),
+            None => FocusTarget::Shell,
+        }
+    }
+
+    /// Фокус — тому, що показано (`focus_target`). Фокус схованого редактора
+    /// не доносив би клавіш ні до кого (Alt-`, Alt-{ / Alt-}, F12 з
+    /// редактора). Виділення по сітці екрана — лише свого екрана. Ціль
+    /// запам'ятовується: `settle` кличе це сам, щойно показане змінилось.
+    pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection = None;
+        let target = self.focus_target(cx);
+        match &target {
+            FocusTarget::Shell => window.focus(&self.focus, cx),
+            FocusTarget::Editor(handle) => window.focus(handle, cx),
+        }
+        self.focused = Some(target);
+        if self.session.shell.input_terminal().is_none() {
+            // Людина повернулась на екран першого етапу, черга якого чекала
+            // (FS-3.2): підміна — тепер, наступним тактом.
+            self.stage_settle_active(cx);
         }
     }
 
@@ -357,7 +381,7 @@ impl McShell {
         self.modals.show(
             crate::chooser::ChooserDialog::new("Screens", items, move |this, end, window, cx| this.screen_chosen(chosen, end, window, cx))
                 .keys(crate::chooser::ChooserKeys::Screens)
-                .on_key(move |this, key, index, _, cx| this.screen_list_key(&screens, key, index, cx))
+                .on_key(move |this, key, index, list, _, cx| this.screen_list_key(&screens, key, index, list, cx))
                 .selected(selected)
                 .window(rows, cols)
                 .boxed(),
@@ -366,17 +390,17 @@ impl McShell {
     }
 
     /// Delete у списку екранів (SH-11.1, SL-12.5): закрити Shell чи Runs
-    /// рядка тим самим шляхом, що Ctrl+Shift+W; Run screen закриттям не
+    /// рядка тим самим шляхом, що Ctl-W; Run screen закриттям не
     /// закривається.
-    fn screen_list_key(&mut self, screens: &[crate::runs::ShellScreen], key: &str, index: usize, cx: &mut Context<Self>) {
+    fn screen_list_key(&mut self, screens: &[crate::runs::ShellScreen], key: &str, index: usize, list: crate::modals::Ticket, cx: &mut Context<Self>) {
         let Some(item) = screens.get(index).copied().filter(|item| key == "delete" && self.shell_items().contains(item)) else { return };
         match item {
             crate::runs::ShellScreen::Shell(id) => {
-                self.close_chooser(cx);
+                self.dismiss(list, cx);
                 self.close_shell(id, cx);
             }
             crate::runs::ShellScreen::Runs => {
-                self.close_chooser(cx);
+                self.dismiss(list, cx);
                 self.close_runs_screen(cx);
             }
             crate::runs::ShellScreen::Run(_) => {}
@@ -393,7 +417,6 @@ impl McShell {
                 if let Some(item) = screens.get(index).copied().filter(|item| self.shell_items().contains(item)) {
                     self.show_shell_screen(item);
                 }
-                self.focus_active(window, cx);
             }
             (crate::chooser::ChooserEnd::Chosen(index), Chosen::Code(rows)) => match rows.into_iter().nth(index) {
                 Some(CodeRow::Entry(entry, screen)) => match screen.filter(|id| self.screens.contains(*id)).or_else(|| self.screen_of_entry(entry.entry)) {
@@ -434,26 +457,82 @@ impl McShell {
             return self.screen_label(index, width, cx);
         }
         let CodeRow::Entry(entry, _) = row else { return String::new() };
-        let place = mc_text::trim_left(&entry.place.title(), width.saturating_sub(4 + 6));
-        match entry.how {
-            mc_session::document::EntryHow::Edit => format!("Edit: {}{place}", if entry.dirty { "(*) " } else { "    " }),
-            _ => format!("View:     {place}"),
-        }
+        let mode = match entry.how {
+            mc_session::document::EntryHow::Edit => crate::views::FileMode::Edit,
+            _ => crate::views::FileMode::View,
+        };
+        file_label(mode, entry.dirty, &mc_text::trim_left(&entry.place.title(), width.saturating_sub(LABEL)))
     }
 
     /// Вибір у «Choose codepage»: перший рядок — без перекодування.
     fn codepage_chosen(&mut self, index: usize, chosen: String, window: &mut Window, cx: &mut Context<Self>) {
         let codepage = index.checked_sub(1);
         let name = codepage.and_then(|i| mc_viewer::CODEPAGES.get(i)).map_or("", |(n, _)| *n);
-        let charset = charset_named(name);
+        let refusal = format!("Cannot translate from {chosen}");
+        // Сторінки, якої iconv не знає, нема — і формат не міняється ніде (R-12).
+        let Ok(charset) = charset_named(name) else {
+            self.modals.error(refusal);
+            return;
+        };
+        // Ворота дзеркала зачинено — сторінка не міняється ніде (TS-13.1,
+        // DJ-3.6): редактор не перекодовується раніше, ніж відмовить Opsbox
+        // (R-05).
+        if self.active_editor().is_some()
+            && let Some(doc) = self.active_document()
+            && !doc.mirror.is_open()
+        {
+            self.modals.message("Codepage", mc_session::document::NO_CONNECTION);
+            return;
+        }
+        let opsbox_name = if name == "UTF-8" { "" } else { name };
+        // Незмінений буфер документа перекодовує Opsbox, як перечитування, і
+        // формат міняється лише з його згодою: байти, що новою сторінкою не
+        // складаються, — відмова, і редактор лишає свою сторінку (R-12).
+        // Текст прийде від Opsbox.
+        let clean_doc = self.active_document().is_some() && self.active_editor().is_some_and(|editor| !editor.is_dirty(cx));
+        if clean_doc {
+            let Some(doc) = self.active_document() else { return };
+            match doc.mirror.set_charset(opsbox_name) {
+                Ok(set) => {
+                    let screen = self.active_screen();
+                    cx.spawn(async move |this, cx| {
+                        let done = set.await;
+                        this.update(cx, |this, cx| {
+                            match done {
+                                Ok(()) => {
+                                    if let Some(editor) = this.file_by_id_mut(screen).and_then(|file| file.editor_mut()) {
+                                        editor.set_charset_only(charset);
+                                    }
+                                }
+                                Err(_) => {
+                                    this.modals.error(refusal);
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                Err(err) => {
+                    self.modals.message("Codepage", err.to_string());
+                }
+            }
+            return;
+        }
         if let Some(editor) = self.active_editor_mut() {
-            if (charset.is_none() && !name.is_empty() && name != "UTF-8") || !editor.set_charset(charset, window, cx) {
-                self.modals.error(format!("Cannot translate from {chosen}"));
+            if !editor.set_charset(charset, window, cx) {
+                self.modals.error(refusal);
             } else if let Some(doc) = self.active_document() {
                 // Сторінкою пише Opsbox; текст уже змінили правки. З'єднання
                 // нема — відмова одразу (DJ-3.6).
-                match doc.mirror.set_charset(if name == "UTF-8" { "" } else { name }) {
-                    Ok(set) => cx.spawn(async move |_, _| set.await).detach(),
+                match doc.mirror.set_charset(opsbox_name) {
+                    Ok(set) => cx.spawn(async move |_, _| {
+                        if let Err(err) = set.await {
+                            log::warn!("codepage: {err}");
+                        }
+                    })
+                    .detach(),
                     Err(err) => {
                         self.modals.message("Codepage", err.to_string());
                     }
@@ -462,26 +541,16 @@ impl McShell {
         } else if let Some(viewer) = self.active_text_viewer_mut()
             && !viewer.set_codepage(codepage)
         {
-            self.modals.error(format!("Cannot translate from {chosen}"));
+            self.modals.error(refusal);
         }
     }
 
-    /// Заголовок екрана в списку (`*_get_title`): `View:` і `Edit:` з позначкою
-    /// змін, Diff — своїм заголовком.
+    /// Заголовок екрана в списку (`*_get_title`): файл — `file_label`, Diff —
+    /// своїм заголовком.
     fn screen_label(&self, index: usize, width: usize, cx: &Context<Self>) -> String {
         let Some(screen) = self.screens.get(index) else { return String::new() };
         match screen {
-            Screen::File(file) if file.mode() == crate::views::FileMode::Edit => {
-                let modified = if file.modified(cx) { "(*) " } else { "    " };
-                format!("Edit: {modified}{}", mc_text::trim_left(&file.path().title(), width.saturating_sub(4 + 6)))
-            }
-            Screen::File(file) => {
-                let label = match file.view() {
-                    Some(crate::views::FileView::Text(viewer)) => viewer.label(),
-                    _ => file.shown_name(),
-                };
-                format!("View:     {}", mc_text::trim_left(&label, width.saturating_sub(4 + 6)))
-            }
+            Screen::File(file) => file_label(file.mode(), file.modified(cx), &file.name(width.saturating_sub(LABEL), cx)),
             other => Self::screen_title(other),
         }
     }
@@ -489,39 +558,12 @@ impl McShell {
     /// Рядок стану кольором `status_bar`, а знак у колонці `modified_at` —
     /// кольором помилки теми: незбережене видно однаково в редакторі й у
     /// переглядачі буфера (bigjob doc-journal DJ-5.1, DJ-5.2).
-    /// Рядків редактора в полі екрана файла під рядком стану. Рядок редактора
-    /// GPUI округлює до цілих логічних пікселів (`line_height_in_pixels`), і
-    /// при масштабі 1,3 він не дорівнює сітковому (27,3 проти 27
-    /// пристроєвих) — рахуємо його власними, і лише цілі рядки, як у
-    /// терміналі. Місце — в межах сітки екрана: нижче сітки ZMC не малює.
-    /// Та сама висота — і розкладці, і редактору до першого показу
-    /// (`McEditor::prepare`, SPEC instant-open FO-9.1).
-    pub(crate) fn editor_rows(&self, window: &Window) -> usize {
-        let editor_line = self.metrics.line_height.round();
-        let grid = self.metrics.line_height * self.file_rows(window) as f32;
-        (grid / editor_line).floor().max(0.) as usize
-    }
-
     pub(crate) fn status_row(&self, line: String, modified_at: Option<usize>, columns: usize) -> AnyElement {
-        let Some(at) = modified_at.filter(|at| *at < columns) else {
-            return self.text(line, self.theme.status_bar, Some(columns));
-        };
-        let head = mc_text::cut_right(&line, at);
-        let rest = line.strip_prefix(head.as_str()).unwrap_or_default();
-        let mut chars = rest.chars();
-        let mark = chars.next().map(String::from).unwrap_or_default();
-        let tail = chars.as_str().to_string();
-        div()
-            .flex()
-            .flex_row()
-            .child(self.text(head, self.theme.status_bar, Some(at)))
-            .child(self.text(mark, self.theme.error, Some(1)))
-            .child(self.text(tail, self.theme.status_bar, Some(columns - at - 1)))
-            .into_any_element()
+        status_element(&self.metrics, (self.theme.status_bar, self.theme.error), line, modified_at, columns)
     }
 
     pub(crate) fn screen_close(&mut self, _: &ScreenClose, window: &mut Window, cx: &mut Context<Self>) {
-        // Shell layer (SL-12.5, SL-10.2): Ctrl+Shift+W закриває screen Shell
+        // Shell layer (SL-12.5, SL-10.2): Ctl-W закриває screen Shell
         // чи Runs; Run screen закриттям не закривається (зникає зі своїм Run).
         // Зі strip з командою — її screen Shell (ST-7.2).
         match self.session.shell.input_terminal() {
@@ -535,7 +577,7 @@ impl McShell {
             }
             _ => {}
         }
-        // Спливне вікно редактора (підказка Alt+H, доповнення) закривається
+        // Спливне вікно редактора (підказка Alt-h, доповнення) закривається
         // першим, як Esc у Zed; екран — наступним натисканням (LC-5.2).
         if let Some(editor) = self.active_editor().or(self.active_source()).map(|state| state.editor.clone())
             && editor.update(cx, |editor, cx| editor.dismiss_menus_and_popups(true, window, cx))
@@ -549,8 +591,13 @@ impl McShell {
     /// F10, Esc, View (F3) у перегляді: крок закриття активного екрана.
     /// Файл — у будь-якому режимі закривається цілком (DR-065).
     pub(crate) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_active_then(None, window, cx);
+    }
+
+    /// Крок закриття активного екрана; закритий, він покаже `next` (FileNext).
+    pub(crate) fn close_active_then(&mut self, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.screens.active_id();
-        match self.close_step(id, window, cx) {
+        match self.close_step(id, next, window, cx) {
             CloseStep::Ask(dialog) => {
                 self.modals.show(dialog);
             }
@@ -565,15 +612,27 @@ impl McShell {
 
     /// Крок закриття екрана `id` (EN-14.1): закрити, спитати (продовження
     /// належить екрану), чекати запису чи сказати, що зайнятий. Закритий
-    /// екран веде далі своє продовження — сусідній файл чи вихід
-    /// (`finish_close`).
-    pub(crate) fn close_step(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> CloseStep {
+    /// екран показує далі `next` — сусідній файл (FileNext); закриття, що
+    /// чекає запису, несе його в екрані (SPEC save-end SE-3.1).
+    pub(crate) fn close_step(&mut self, id: u64, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) -> CloseStep {
+        // Закриття вже чекає запису після «Save before close?» Yes: нічого не
+        // переписується (R-202).
+        if self.file_by_id(id).is_some_and(crate::views::FileScreen::closing) {
+            return CloseStep::Pending;
+        }
+        // Перший етап F4 з правками в черзі (FS-3.4): те саме питання, що в
+        // зміненого редактора, а відповідь веде черга — Yes чекає репліку.
+        if self.file_by_id(id).is_some_and(|file| file.stage_edits()) {
+            return CloseStep::Ask(self.stage_close_question(id, next, cx));
+        }
         let Some(screen) = self.screen_by_id(id) else {
             return CloseStep::Closed;
         };
         match screen {
             Screen::Panels => CloseStep::Closed,
-            Screen::Diff(state) if state.busy => CloseStep::Busy,
+            // Відмовляє лише запис злиття (EN-14.2): перечитування, що йде,
+            // закриттю не заважає (R-79).
+            Screen::Diff(state) if state.work == crate::diff_view::DiffWork::Writing => CloseStep::Busy,
             // `dview_ok_to_exit`: злиті файли — запитання «Quit»; «Esc is No»
             // — файли повертаються з копій.
             Screen::Diff(state) if state.is_merged() => CloseStep::Ask(
@@ -585,26 +644,26 @@ impl McShell {
                 })
                 .boxed(),
             ),
+            // Злитого нема: кінець порівняння — лише кінець порівняння буфера
+            // (DS-2.1).
             Screen::Diff(_) => {
-                self.finish_buffer_diff(id, cx);
-                self.finish_close(id, window, cx);
+                self.diff_finish(id, crate::diff_view::Finish::Save, cx);
+                self.close_now(id, None, window, cx);
                 CloseStep::Closed
             }
-            // Закриття вже йде: запис після «Save before close?» Yes.
-            Screen::File(file) if matches!(file.after_save, Some(crate::views::AfterSave::Close)) => CloseStep::Pending,
             // «Close file» (`edit_ok_to_quit`, `editcmd.c:1508`): `query_set_sel
             // (2)` — фокус на Cancel; Esc — Cancel.
             Screen::File(file) if file.closing_loses(cx) => {
-                let prompt = format!("File {} was modified.\nSave before close?", file.path().title());
+                let prompt = format!("File {} was modified.\nSave before close?", file.name(usize::MAX, cx));
                 CloseStep::Ask(
                     crate::query::QueryDialog::new("Close file", prompt, &crate::modal::QUERY_YES_NO_CANCEL, 2, false, move |this, answer, window, cx| {
-                        this.answer_close_file(id, answer.unwrap_or(2), window, cx)
+                        this.answer_close_file(id, answer.unwrap_or(2), next, window, cx)
                     })
                     .boxed(),
                 )
             }
             Screen::File(_) => {
-                self.finish_close(id, window, cx);
+                self.close_now(id, next, window, cx);
                 CloseStep::Closed
             }
         }
@@ -614,29 +673,10 @@ impl McShell {
     /// повернути файли з копій. Обидві закривають переглядач; Esc — те саме,
     /// що No. Під час виходу — далі наступний екран, що питає.
     pub(crate) fn answer_diff_quit(&mut self, id: u64, answer: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if answer == 0 {
-            self.diff_save(id, cx);
-        } else if let Some(state) = self.diff_by_id_mut(id) {
-            let restores = state.discard();
-            self.diff_restore(restores, cx);
-        }
-        self.finish_buffer_diff(id, cx);
-        self.finish_close(id, window, cx);
-    }
-
-    /// `dview_save` активного переглядача: копії злиттів геть. Злите вже на
-    /// місці, і на сервері теж: половини — справжні файли (SPEC §45.6).
-    pub(crate) fn diff_save(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(state) = self.diff_by_id_mut(id) else {
-            return;
-        };
-        let (_, backups) = state.save();
-        // Копії злиттів прибирає Opsbox; не прибралась — у журнал.
-        let link = self.link_target();
-        for backup in backups {
-            let call = crate::call::Call::service().context(format!("Cannot remove the merge backup {}", backup.display()));
-            self.call(link.clone(), call, move |host| host.files().remove(&backup), |_, (), _| {}, cx);
-        }
+        let how = if answer == 0 { crate::diff_view::Finish::Save } else { crate::diff_view::Finish::Discard };
+        // Кінець — до закриття екрана, однією послідовністю (DS-2.1).
+        self.diff_finish(id, how, cx);
+        self.close_now(id, None, window, cx);
     }
 
     /// Робить активним екран `index`.
@@ -647,8 +687,8 @@ impl McShell {
 
     /// Видимий екран змінився (I-20.5a, R-26): подія переходу стану, а не
     /// шляху перемикання. Видимий екран визначають разом стек екранів Code
-    /// layer і показ Shell layer, тож зміна ловиться в кожному кадрі —
-    /// з будь-якого шляху (Ctrl+[, список, Ctrl+O, повернення з Run screen).
+    /// layer і показ Shell layer, тож зміна ловиться в кожному `settle` —
+    /// з будь-якого шляху (Ctl-[, список, Ctl-o, повернення з Run screen).
     pub(crate) fn visible_changed(&mut self, cx: &mut Context<Self>) {
         let visible = (self.session.shell.shown(), self.screens.active_id());
         if self.visible == Some(visible) {
@@ -664,12 +704,26 @@ impl McShell {
     /// було видно (редактор зберіг, команда в Shell), перечитується — злиття
     /// рахувалося б від старого змісту.
     fn diff_check_stale(&mut self, cx: &mut Context<Self>) {
+        // Половину питають за буфером редактора зараз (DS-1.3): правка в ньому
+        // без F2 — теж зміна сторони (I-20.3, SS-2.8, R-92), а редактор, з
+        // буфера якого її прочитано, закрили без запису — показано відкинуте
+        // (R-22).
         if let Screen::Diff(state) = self.screen()
-            && !state.busy
+            && state.work == crate::diff_view::DiffWork::Idle
+        {
+            let id = self.screens.active_id();
+            let buffers = self.diff_buffers(id, cx);
+            if self.diff_by_id(id).is_some_and(|state| state.stale_now(&buffers)) {
+                self.diff_refresh(id, None, false, cx);
+                return;
+            }
+        }
+        if let Screen::Diff(state) = self.screen()
+            && state.work == crate::diff_view::DiffWork::Idle
             && self.quiet().is_some()
         {
             // Чи файли ще ті самі, питаємо Opsbox; змінені — перечитати.
-            let (paths, seen) = (state.paths.clone(), state.seen());
+            let (paths, seen) = (state.paths(), state.disk_seen());
             // Перечитується той самий переглядач, і лише поки він згори:
             // звіряється номер екрана.
             let id = self.screens.active_id();
@@ -677,7 +731,7 @@ impl McShell {
                 if crate::diff_view::DiffState::is_stale(seen).await {
                     this.update(cx, |this, cx| {
                         if this.screens.active_id() == id
-                            && this.diff_by_id(id).is_some_and(|state| state.paths == paths && !state.busy)
+                            && this.diff_by_id(id).is_some_and(|state| state.paths() == paths && state.work == crate::diff_view::DiffWork::Idle)
                         {
                             this.diff_refresh(id, None, false, cx);
                         }
@@ -689,120 +743,89 @@ impl McShell {
         }
     }
 
-    /// Вихід без збереження: файли повертаються з копій злиттів — вміст копії
-    /// на місце файла (той самий inode: жорсткі лінки лишаються).
-    pub(crate) fn diff_restore(&mut self, restores: Vec<(mc_vfs::VfsPath, mc_vfs::VfsPath)>, cx: &mut Context<Self>) {
-        for (file, backup) in restores {
-            let path = crate::views::name_of(&file);
-            // Вузол копії, читання на ньому і, після успішного запису,
-            // `remove` на тому самому вузлі: прибирається саме та копія, яку
-            // прочитано (bigjob opsbox-protocol PT-6.17).
-            let work = move |host: mc_session::Session| async move {
-                let mc_session::Found { object: copy, reply } = host.files().node(&backup, true);
-                let (_, bytes) = futures::join!(reply, copy.read_all());
-                host.files().write_all(&file, &bytes.ok()?).await.ok()?;
-                let _ = copy.remove().await;
-                Some(())
-            };
-            // Повернення з копії міняє час зміни файла: наступне F2
-            // редактора не про чужі зміни (codeReview260929 WGF #83).
-            self.call_result(crate::targets::Target::Window, crate::call::Call::action(), work, move |this, restored, _| {
-                if restored.is_none() {
-                    return;
-                }
-                for screen in this.screens.iter_mut() {
-                    if let Screen::File(screen) = screen
-                        && let Some(editor) = screen.editor_mut().filter(|editor| editor.path == path)
-                    {
-                        editor.skip_mtime_check = true;
-                    }
-                }
-            }, cx);
-        }
-    }
-
     /// Відповідь на «Close file»: 0 — зберегти й закрити, 1 — закрити без
-    /// збереження, 2 — лишитися в редакторі.
-    pub(crate) fn answer_close_file(&mut self, screen: u64, answer: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// збереження, 2 — лишитися в редакторі. Закритий екран покаже `next`
+    /// (FileNext).
+    pub(crate) fn answer_close_file(&mut self, screen: u64, answer: usize, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
         // Екрана вже нема (скидання сесії зняло й питання): відповідати
-        // нікому, а вихід, що чекав на нього, іде далі — не висить.
+        // нікому.
         if self.file_by_id(screen).is_none() {
-            if self.quit.is_some() {
-                self.quit_answered(None, window, cx);
-            }
             return;
         }
-        let closed = match answer {
+        match answer {
             0 => {
-                // Файл без імені — «Save As»; закриття — наступним F10.
-                if self.file_by_id(screen).is_some_and(|f| f.editor().is_some() && f.path().is_unnamed()) {
+                // Запис іде з екрана, про який питали, але Save As — діалог над
+                // активним: питали про інший — «Yes» до нього не дійшла б,
+                // екран лишається відкритим (R-345).
+                if self.screens.active_id() != screen {
                     self.stay_open(screen);
-                    self.editor_save_as(&EditorSaveAs, window, cx);
+                    cx.notify();
                     return;
                 }
-                // Закриття — коли Opsbox запише (і після питань запису):
-                // продовження несе екран.
-                if let Some(file) = self.file_by_id_mut(screen)
-                    && file.after_save.is_none()
-                {
-                    file.after_save = Some(crate::views::AfterSave::Close);
+                // Закриття — коли запис скінчиться вдало (і після питань
+                // запису): продовження несе екран (SPEC save-end SE-3.1).
+                if let Some(file) = self.file_by_id_mut(screen) {
+                    file.await_close(next);
                 }
-                self.save_file(window, cx);
+                // Файл без імені — «Save As» з тим самим продовженням: вдалий
+                // запис закриває екран, а кожна гілка без запису — `stay_open`
+                // (`editcmd.c:1550`, I-3.3b, quit-debts QD-2.3, R-71).
+                if self.file_by_id(screen).is_some_and(|f| f.editor().is_some() && f.path().is_unnamed()) {
+                    self.save_as_screen(screen, false, window, cx);
+                } else {
+                    self.save_screen(screen, false, window, cx);
+                }
                 cx.notify();
-                return;
             }
             // Без збереження: і чернетку геть — від змін відмовились.
             1 => {
                 let pos = self.screen_position(screen, window, cx);
+                self.position_closed(screen, pos.as_ref());
                 if let Some(close) = self.file_by_id_mut(screen).and_then(|file| file.close_entry(true, pos)) {
-                    cx.spawn(async move |_, _| close.await).detach();
+                    self.debts.owe(close, cx);
                 }
-                true
+                self.close_now(screen, next, window, cx);
             }
-            _ => false,
-        };
-        if closed {
-            self.finish_close(screen, window, cx);
-            return;
+            // Cancel — лишитися; сусідній файл (FileNext) не відкривається.
+            _ => {
+                self.stay_open(screen);
+                cx.notify();
+            }
         }
-        // Cancel — лишитися; сусідній файл (FileNext) не відкривається,
-        // вихід скасовано.
-        self.stay_open(screen);
-        cx.notify();
     }
 
-    /// Закрити екран `id` (запис скінчився чи не потрібен, злиття вирішено),
-    /// активний він чи ні (OP-4.4): позиція, закриття, і далі — його
-    /// продовження: сусідній файл (FileNext) чи наступний крок виходу.
+    /// Запис, якого чекало закриття екрана `id`, скінчився вдало: закрити
+    /// екран, активний він чи ні (OP-4.4), і показати те, що чекало, —
+    /// сусідній файл (FileNext).
     pub(crate) fn finish_close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.file_by_id_mut(id).and_then(|file| file.after_save.take()) {
-            Some(crate::views::AfterSave::View(next)) => Some(next),
-            _ => None,
-        };
+        let next = self.file_by_id_mut(id).and_then(crate::views::FileScreen::take_close);
+        self.close_now(id, next, window, cx);
+    }
+
+    /// Закрити екран `id` (запис скінчився чи не потрібен, злиття вирішено):
+    /// позиція, закриття і далі — `next`, сусідній файл (FileNext).
+    fn close_now(&mut self, id: u64, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
         // Позиція — у закриття пункту (PT-5.11).
         let pos = self.screen_position(id, window, cx);
+        self.position_closed(id, pos.as_ref());
+        // Закриття пункту з позицією — справа, яку вихід чекає (QD-1.3).
         if let Some(close) = self.file_by_id_mut(id).and_then(|file| file.close_entry(false, pos)) {
-            cx.spawn(async move |_, _| close.await).detach();
+            self.debts.owe(close, cx);
         }
         self.close_screen_id(id, cx);
         self.focus_active(window, cx);
-        if self.quit.is_some() {
-            self.quit_screen_closed(id, window, cx);
-            cx.notify();
-            return;
-        }
         self.after_close_file(next, window, cx);
         cx.notify();
     }
 
     /// Екран `id` лишається відкритим: людина чи запис скасували закриття
-    /// (OP-4.4). Його продовження (`after_save`) — і сусідній файл, і крок
-    /// виходу — закінчується тут, а вихід скасовано.
+    /// (OP-4.4). Закриття, що чекало запису, і сусідній файл після нього
+    /// знято. Вихід — не продовження екрана: його не скасовує (SPEC save-end
+    /// SE-3.3, R-506).
     pub(crate) fn stay_open(&mut self, id: u64) {
         if let Some(file) = self.file_by_id_mut(id) {
-            file.after_save = None;
+            file.keep_open();
         }
-        self.quit = None;
     }
 
     /// Екран файла за номером.
@@ -821,6 +844,22 @@ impl McShell {
     }
 
     pub(crate) fn view(&mut self, _: &View, _w: &mut Window, cx: &mut Context<Self>) {
+        // Результати Find нагорі — адресат клавіші вони, а не екран під ними
+        // (R-156): знахідка-файл — на рядку збігу; нема файла — нічого (R-69).
+        if let Some(pick) = self.find_results_pick() {
+            if let Some((path, at)) = pick {
+                // Результати лишаються на стеку, поки екран файла не
+                // відкрито: новий екран відкладає їх сам (`push_screen`), а
+                // вже відкритий — тут.
+                let mut request = crate::open::OpenRequest::view(path);
+                if let Some(at) = at {
+                    request = request.at(at);
+                }
+                self.open_file(request, _w, cx);
+                self.shelve_find_results();
+            }
+            return;
+        }
         // View (F3) над файлом: у редагуванні — перегляд того самого файла,
         // у перегляді — закрити файл (DR-065).
         if let Some(file) = self.file() {
@@ -832,12 +871,9 @@ impl McShell {
             }
             return;
         }
-        if let Some(path) = self.find_results_file() {
-            // Результати лишаються на стеку, поки екран файла не відкрито:
-            // новий екран відкладає їх сам (`push_screen`), а вже відкритий —
-            // тут.
-            self.open_file(crate::open::OpenRequest::view(path), _w, cx);
-            self.shelve_find_results();
+        // «<команда>: exit code N» Run'а не з Prompt ще видно — F3 його вивід
+        // (SL-10.3, R-53).
+        if self.view_noticed_run(_w, cx) {
             return;
         }
         let Some(entry) = self.list(self.active).selected().cloned() else {
@@ -886,7 +922,15 @@ impl McShell {
     }
 
     pub(crate) fn goto(&mut self, _: &Goto, _w: &mut Window, cx: &mut Context<Self>) {
-        match self.file().and_then(|file| file.body()).map_or(crate::views::GotoBy::None, |body| body.goto_by()) {
+        // Вигляд вікна — діалог переглядача: рядок, зміщення, відсоток і його
+        // історія (I-18.5, FS-4.12, R-223).
+        // Вигляд над буфером документа — той самий діалог (SS-2.7, R-87).
+        let window_view = self.file().is_some_and(|file| (file.win().is_some() || file.doc().is_some()) && file.mode() == crate::views::FileMode::View);
+        let by = match self.file().and_then(crate::views::FileScreen::shown).map_or(crate::views::GotoBy::None, |shown| shown.goto_by()) {
+            crate::views::GotoBy::Line if window_view => crate::views::GotoBy::Viewer,
+            by => by,
+        };
+        match by {
             crate::views::GotoBy::Line => self.editor_goto(&EditorGoto, _w, cx),
             crate::views::GotoBy::Viewer => {
                 self.show_dialog(crate::field_dialogs::GotoDialog {
@@ -898,28 +942,51 @@ impl McShell {
         }
     }
 
-    pub(crate) fn viewer_scroll(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.viewer_step(move |viewer| viewer.scroll(delta), cx);
+    /// Простий переглядач і HEX: зсув від колеса чи клавіш.
+    pub(crate) fn viewer_shift_rows(&mut self, shift: crate::scrolling::Shift, cx: &mut Context<Self>) {
+        use crate::scrolling::Shift;
+        self.viewer_step(
+            move |viewer| match shift {
+                Shift::Rows(by, pace) => viewer.scroll(by as isize, pace),
+                Shift::Fingers(by, pace) => viewer.follow(by, pace),
+            },
+            cx,
+        );
+    }
+
+    /// Клавіша сторінки простого переглядача: MC гортає на всі рядки вікна
+    /// (`mcview_move_up (view, view->data_area.lines)`), тут один рядок лишається
+    /// (GL-3.3); `half` — половина (`d`, `u`).
+    pub(crate) fn viewer_page(&mut self, down: bool, half: bool, cx: &mut Context<Self>) {
+        // Сторінку знає модель переглядача — свого вікна (B-124).
+        let Some(rows) = self.active_text_viewer().map(mc_viewer::Viewer::rows) else { return };
+        let page = if half { rows / 2 } else { rows - 1 };
+        let shift = self.hand.page(down, page.max(1), rows, &crate::scrolling::paces(cx));
+        self.viewer_shift_rows(shift, cx);
     }
 
     pub(crate) fn render_viewer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let columns = self.metrics.columns_in(window.viewport_size().width);
         // Рядок стану згори, решта — текст: рядка F-клавіш немає (PRD V-2.2).
         let rows = self.file_rows(window);
-        let (title, mode, lines, status) = {
+        let title = self.file().map(crate::views::FileScreen::shown_name).unwrap_or_default();
+        let metrics = self.metrics.clone();
+        let (mode, lines, status, over) = {
             let Some(viewer) = self.active_text_viewer_mut() else {
                 return div().into_any_element();
             };
             viewer.set_window(rows, columns);
-            let lines = viewer.marked_lines();
+            // Малюється показане: воно відстає від місця (GL-1.1).
+            let (up, over) = crate::scrolling::above(&viewer.glide, &metrics);
+            let lines = viewer.shown_lines(up);
             // Сторінок, яких показ не знайшов, і наступних — просимо.
             self.viewer_fetch(cx);
             let viewer = self.active_text_viewer_mut().expect("переглядач щойно був");
             (
-                viewer.label(),
                 viewer.mode,
                 lines,
                 (viewer.dpy_end, viewer.size, viewer.percent(), viewer.top),
+                over,
             )
         };
         let (dpy_end, size, percent, top) = status;
@@ -960,7 +1027,7 @@ impl McShell {
             mc_viewer::Attr::Underline => self.theme.viewer_underline,
             mc_viewer::Attr::BoldUnderline => self.theme.viewer_bold_underline,
         };
-        let mut body = div().flex().flex_col().flex_1();
+        let mut body = div().absolute().left_0().top(-over).flex().flex_col();
         for line in lines {
             if line.found.is_none() && line.attrs.is_empty() && line.colors.is_empty() {
                 body = body.child(self.text(line.text, self.theme.panel, None));
@@ -1000,7 +1067,13 @@ impl McShell {
             .flex_col()
             .bg(self.theme.panel.bg)
             .child(self.text(status, self.theme.status_bar, Some(columns)))
-            .child(body)
+            .child(div().relative().w_full().h(self.metrics.line_height * rows as f32).overflow_hidden().child(body))
+            // У MC коліщатко гортає й переглядач (`mcview_mouse_callback`).
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                if let Some(shift) = this.hand.wheel(crate::scrolling::wheel_delta(event), 3., &this.metrics, &crate::scrolling::paces(cx)) {
+                    this.viewer_shift_rows(shift, cx);
+                }
+            }))
             .into_any_element()
     }
 
@@ -1058,6 +1131,10 @@ impl McShell {
     /// `-  < No translation >` і сторінки з гарячими клавішами `0`–`9`, `a`–.
     /// У редакторі — кодування файла (`edit_select_codepage_cmd`).
     pub(crate) fn select_codepage(&mut self, _: &SelectCodepage, window: &mut Window, cx: &mut Context<Self>) {
+        // Вигляд вікна — спершу простий переглядач, як HEX (FO-4.8, R-80).
+        if self.window_to_viewer_codepage(window, cx) {
+            return;
+        }
         let current = if let Some(editor) = self.active_editor() {
             let name = editor.charset_name();
             mc_viewer::CODEPAGES.iter().position(|(n, _)| *n == name).map_or(0, |i| i + 1)
@@ -1079,9 +1156,13 @@ impl McShell {
         let rows = items.len().min(lines.saturating_sub(6)).max(1);
         let cols = 32usize.max("Choose codepage".len() + 4).min(columns.saturating_sub(6));
         let names = items.clone();
+        let asked = self.active_screen();
         self.modals.show(
             crate::chooser::ChooserDialog::new("Choose codepage", items, move |this, end, window, cx| {
-                if let crate::chooser::ChooserEnd::Chosen(index) = end {
+                // Відповідь — екрану, для якого питали (R-580).
+                if let crate::chooser::ChooserEnd::Chosen(index) = end
+                    && this.active_screen() == asked
+                {
                     this.codepage_chosen(index, names.get(index).cloned().unwrap_or_default(), window, cx);
                 }
             })
@@ -1096,24 +1177,35 @@ impl McShell {
     /// F4: вбудований редактор (§19). Якщо користувач вимкнув внутрішній
     /// редактор, запускається зовнішній у терміналі (F-6.27).
     pub(crate) fn edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
-        // Edit (F4) над файлом у перегляді — редагування того самого файла
-        // на тому самому екрані.
-        if let Some(path) = self.view_path() {
-            let request = crate::open::OpenRequest::edit(path).screen(self.screens.active_id());
-            self.open_file(request, window, cx);
+        // Результати Find нагорі — раніше за екран під ними (R-156).
+        let pick = self.find_results_pick();
+        // Edit (F4) у перегляді — редагування того самого документа на тому
+        // самому екрані, з файлом чи без. Вивід команди й дані без файла
+        // пункту сесії не мають: редагувати там нема чого.
+        if pick.is_none()
+            && let Some(file) = self.file().filter(|file| file.mode() == crate::views::FileMode::View)
+        {
+            if file.named().is_some() || file.entry().is_some() {
+                let request = crate::open::OpenRequest::edit(file.path().clone()).screen(self.screens.active_id());
+                self.open_file(request, window, cx);
+            }
             return;
         }
-        if let Some(path) = self.find_results_file() {
+        if let Some(pick) = pick {
+            let Some((path, at)) = pick else { return };
             // Результати відкладає новий екран (`push_screen`); файл, уже
             // відкритий на екрані, — тут: екран, що був і до запиту. Поріг —
             // той самий, що для F4 з панелі (codeReview261006 #11); архів
             // відкривається «лише читання».
             let before: Vec<u64> = self.screens.with_ids().map(|(id, _)| id).collect();
-            let request = crate::open::OpenRequest::edit(path).then(move |this, id, _, _| {
+            let mut request = crate::open::OpenRequest::edit(path).then(move |this, id, _, _| {
                 if before.contains(&id) {
                     this.shelve_find_results();
                 }
             });
+            if let Some(at) = at {
+                request = request.at(at);
+            }
             self.open_file(request, window, cx);
             return;
         }
@@ -1128,13 +1220,10 @@ impl McShell {
             self.edit_at_position(&entry, window, cx);
             return;
         }
-        // Файл на сервері чи в архіві — документ на самому місці; що туди
-        // можна писати, знає документ (SPEC §45.4).
-        if entry.local_path().is_none() {
-            self.open_file(crate::open::OpenRequest::edit(entry.path()), window, cx);
-            return;
-        }
-        self.edit_local(entry.path(), window, cx);
+        // Вбудований редактор завжди, і на сервері чи в архіві теж —
+        // документ на самому місці; що туди можна писати, знає документ (SPEC
+        // §45.4). Дія `Edit` з `mc.ext.ini` — Alt-F4 (DR-520).
+        self.open_file(crate::open::OpenRequest::edit(entry.path()), window, cx);
     }
 
     /// Enter і F4 на записі з позицією (CX-5.1): редактор на рядку й
@@ -1143,24 +1232,72 @@ impl McShell {
         let Some(position) = entry.position.clone() else {
             return;
         };
-        let request = crate::open::OpenRequest::edit(entry.path()).at(crate::open::At::Caret(position.text_pos()));
+        let request = crate::open::OpenRequest::edit(entry.path()).at(crate::open::At::Caret(position.place()));
         self.open_file(request, window, cx);
     }
 
-    /// F4 на файлі на диску (`edit_cmd`): спершу дія Edit за типом; тип
-    /// файла, якого ще нема, — `file` у фоні, і тоді ще раз.
-    fn edit_local(&mut self, path: mc_vfs::VfsPath, window: &mut Window, cx: &mut Context<Self>) {
-        let retry_path = path.clone();
-        let Some(found) = self.ext_action(&path, mc_ext::Action::Edit, window, cx, move |this, window, cx| {
-            this.edit_local(retry_path, window, cx)
-        }) else {
+    /// Alt-F4, альтернативне редагування (B-212, DR-520): символьне посилання
+    /// — правка самого посилання (`edit_symlink_cmd`, `cmd.c:1071`), бо це тип
+    /// запису в каталозі, а не вмісту; решта — дія `Edit` з `mc.ext.ini`
+    /// (`edit_cmd`, `cmd.c:683`) тим самим шляхом, що F3 бере View; дії нема —
+    /// нічого. Каталог — теж нічого, як F4.
+    pub(crate) fn edit_alternative(&mut self, _: &crate::EditAlternative, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.list(self.active).selected() else {
             return;
         };
-        // `%f` — повний шлях, як `vfs_path_get_last_path_str` у `exec_get_file_name`.
-        match found {
-            Some(value) => self.run_ext_value(&path, &path.display(), value, window, cx),
-            None => self.open_file(crate::open::OpenRequest::edit(path), window, cx),
+        if matches!(entry.kind, mc_panel::EntryKind::Symlink) {
+            self.edit_symlink(cx);
+            return;
         }
+        if entry.is_dir() || entry.is_parent {
+            return;
+        }
+        self.edit_by_action(entry.path(), None, window, cx);
+    }
+
+    /// Дія `Edit` за типом файла; тип файла, якого ще нема, — `file` у фоні, і
+    /// тоді ще раз. Поки `file` визначає тип, клавіші належать цьому Alt-F4, як
+    /// F3 (FO-6.1), і друге Alt-F4 не запускає дію вдруге (R-379).
+    fn edit_by_action(&mut self, path: mc_vfs::VfsPath, hold: Option<crate::open::TypeaheadHold>, window: &mut Window, cx: &mut Context<Self>) {
+        let retry_path = path.clone();
+        let facts = self.entry_facts(&path);
+        let held = std::rc::Rc::new(std::cell::RefCell::new(hold));
+        let retry_hold = held.clone();
+        let state = self.file_typeahead.clone();
+        let Some(found) = self.ext_action(&path, facts, mc_ext::Action::Edit, window, cx, move |this, window, cx| {
+            let hold = retry_hold.borrow_mut().take();
+            // Esc поки `file` визначав тип — повтору нема (OP-2.2).
+            if hold.as_ref().is_some_and(crate::open::TypeaheadHold::cancelled) {
+                return;
+            }
+            this.edit_by_action(retry_path, hold, window, cx)
+        }) else {
+            // Тип ще визначається: набір наперед — до відповіді.
+            if held.borrow().is_none() {
+                *held.borrow_mut() = Some(crate::open::TypeaheadHold::new(state));
+            }
+            return;
+        };
+        let hold = held.borrow_mut().take();
+        // Дія без екрана: черга кидається; Esc скасував Alt-F4 — дії нема.
+        let released = hold.is_none_or(|hold| hold.release());
+        // `%f` — повний шлях, як `vfs_path_get_last_path_str` у `exec_get_file_name`.
+        if let Some(value) = found
+            && released
+        {
+            self.run_ext_value(&path, &path.display(), value, window, cx);
+        }
+    }
+
+    /// Тіло редактора Zed — у сітку екрана (I-4.25, grid-twin GT-1.2):
+    /// Sht-виділення бере видимий текст, а не пробіли.
+    pub(crate) fn record_editor_body(&self, editor: &gpui::Entity<editor::Editor>, rows: usize, columns: usize, pitch: gpui::Pixels) -> impl IntoElement {
+        let editor = editor.clone();
+        mc_widget::screen::record_lines(
+            move |window, cx| mc_editor::visible_lines(&editor, rows, columns, window, cx),
+            pitch,
+            (self.theme.panel.fg, self.theme.panel.bg),
+        )
     }
 
     pub(crate) fn render_editor(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1174,7 +1311,7 @@ impl McShell {
         let mut full = state.status(window, cx);
         // Перший етап F4 (SPEC instant-open FO-7.1, FO-4.4): числа — файла,
         // а не вікна; буфер вікна правиться лише кодом.
-        if let Some(win) = self.file().and_then(|file| file.window.as_deref()) {
+        if let Some(win) = self.file().and_then(crate::views::FileScreen::win) {
             full.modified = false;
             let base = win.base.unwrap_or(0) as u32;
             full.offset = win.file_of_buffer(full.offset, cx) as usize;
@@ -1189,7 +1326,9 @@ impl McShell {
         let read_only = self.file().and_then(|file| file.doc()).is_some_and(|doc| !doc.writable);
         let status = if read_only { format!("[read-only] {}", full.text()) } else { full.text() };
         let status_len = mc_text::display_width(&status);
-        let name = if self.conf.config().editor.state_full_filename {
+        let name = if self.file().is_some_and(|file| file.path().is_unnamed()) {
+            mc_vfs::DocPlace::Unnamed.title()
+        } else if self.conf.config().editor.state_full_filename {
             state.path.to_string_lossy().into_owned()
         } else {
             state
@@ -1223,9 +1362,9 @@ impl McShell {
         if columns > 6 {
             line = format!("{}[*][X]", pad_right(&mc_text::cut_right(&line, columns - 6), columns - 6));
         }
-        // Лише цілі рядки редактора (`editor_rows`).
-        let editor_line = self.metrics.line_height.round();
-        let rows = self.editor_rows(window);
+        let line_height = self.metrics.line_height;
+        let rows = self.file_rows(window);
+        state.set_row_pixels(crate::scrolling::row_pixels(&self.metrics));
         div()
             .size_full()
             .flex()
@@ -1242,7 +1381,7 @@ impl McShell {
             .child(
                 div()
                     .relative()
-                    .h(editor_line * rows as f32)
+                    .h(line_height * rows as f32)
                     .overflow_hidden()
                     // Миша: клік — порожнє виділення (виділення нема);
                     // протягнуте Zed стає нашим, а по відпусканню лишається
@@ -1265,9 +1404,31 @@ impl McShell {
                             });
                         }
                     }))
+                    // Середня кнопка — PRIMARY у каретку, а не під мишу, як
+                    // Sht-Ins (B-189). Фаза захоплення: Zed на
+                    // натисканні ставив би каретку під мишу; свою вставку він
+                    // не робить (`middle_click_paste` вимкнено).
+                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        if event.button != gpui::MouseButton::Middle {
+                            return;
+                        }
+                        if let Some(text) = cx.read_from_primary().and_then(|item| item.text())
+                            && let Some(state) = this.active_editor_mut()
+                        {
+                            state.insert_text(&text, true, window, cx);
+                            this.editor_observed(cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+                    // Під рушієм: колесо над меню доповнення — меню.
+                    .child(self.text_wheel(cx))
                     .child(state.editor.clone())
+                    .child(self.record_editor_body(&state.editor, rows, columns, line_height))
+                    // Протягування без Sht — виділення редактора (B-189): жест розпізнає вікно, клік
+                    // — на відпусканні, протягування — блок без руху каретки (I-4.17e).
+                    .child(mc_widget::screen::record_drag_select(crate::selection::SelectTarget::Editor.tag()))
                     .when(self.conf.config().editor.wrap, |el| {
-                        el.child(self.wrap_hooks(state, rows, editor_line, columns, window, cx))
+                        el.child(self.wrap_hooks(state, rows, line_height, columns, window, cx))
                     }),
             )
             .into_any_element()
@@ -1347,14 +1508,16 @@ impl McShell {
         self.call_result(self.link_target(), crate::call::Call::action().wait(),
             move |host| async move {
                 let mut sizes = [0; 2];
+                // Файла нема — порівняння скаже це саме; інший збій — не
+                // «нуль байт» (CE-3.1).
                 for (size, path) in sizes.iter_mut().zip(&probe) {
-                    *size = host.files().metadata(path, true).await.map_or(0, |meta| meta.size);
+                    *size = mc_vfs::FoundOr::found(host.files().metadata(path, true).await)?.map_or(0, |meta| meta.size);
                 }
-                sizes
+                Ok::<_, mc_vfs::VfsError>(sizes)
             },
             move |this, sizes, cx| {
-                let threshold = this.edit_threshold();
-                let Some(large) = sizes.iter().position(|size| *size > threshold) else {
+                let Some(sizes) = sizes.or_report(this, cx) else { return };
+                let Some(large) = sizes.iter().position(|size| this.too_large(*size)) else {
                     this.compare_paths(targets, cx);
                     return;
                 };
@@ -1378,9 +1541,10 @@ impl McShell {
         // Половини — справжні місця: файл сервера чи архіву читає Opsbox з
         // самого місця (SPEC §45.6).
         let background = cx.background_executor().clone();
+        let buffers = self.open_buffers([left.clone(), right.clone()], cx);
         let work = move |host: mc_session::Session| async move {
             let paths = [left, right];
-            let read = crate::diff_view::DiffState::read(host.clone(), paths.clone(), [None, None], background).await?;
+            let read = crate::diff_view::DiffState::read(host.clone(), paths.clone(), buffers, background).await?;
             let state = crate::diff_view::DiffState::new(paths, read);
             Ok::<_, String>(state)
         };
@@ -1391,184 +1555,22 @@ impl McShell {
         }, cx);
     }
 
-    /// `edit_save_file`: запис файла поточного редактора — його пише Opsbox
-    /// з основної копії (P-6.3). Що робити після запису (закрити, сусідній
-    /// файл), несе сам екран (`after_save`, OP-4.3); питання, які ставить
-    /// запис, продовжують його самі.
-    pub(crate) fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_file_checked(false, window, cx);
-    }
-
-    /// `save_file`; `newline_ok` — людина вже відповіла Continue на
-    /// попередження про перевід рядка. Запис один — на місці (SPEC §45.2):
-    /// режимів і питання про жорсткі лінки нема. Місце, що не дає запису, —
-    /// одразу Save As з тим самим ім'ям (SPEC §45.4).
-    /// «Check POSIX new line» (`edit_check_newline`, `editcmd.c:363`): файл
-    /// без переводу рядка в кінці — питання; Continue — `then` з перевіркою
-    /// пройденою, Cancel — екран лишається. `true` — питання поставлено.
-    /// Спільне для F2 і Save As (`editcmd.c:967`, R-27).
-    pub(crate) fn ask_newline(&mut self, then: fn(&mut Self, bool, &mut Window, &mut Context<Self>), cx: &mut Context<Self>) -> bool {
-        if !self.conf.config().editor.check_posix_newline {
-            return false;
-        }
-        let text = self.file().and_then(|file| file.editor()).map(|state| state.text(cx)).unwrap_or_default();
-        if text.is_empty() || text.ends_with('\n') {
-            return false;
-        }
-        let screen = self.screens.active_id();
-        self.modals.show(crate::query::QueryDialog::new("Warning", "The file you are saving does not end with a newline.".into(), &["C&ontinue", "&Cancel"], 0, true, move |this, answer, window, cx| {
-            if answer == Some(0) && this.screens.active_id() == screen { then(this, true, window, cx); } else { this.stay_open(screen); }
-        }).boxed());
-        cx.notify();
-        true
-    }
-
-    pub(crate) fn save_file_checked(&mut self, newline_ok: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let screen = self.screens.active_id();
-        if self.file().and_then(|file| file.doc()).is_some_and(|doc| !doc.writable) {
-            self.save_elsewhere(window, cx);
-            return;
-        }
-        if !newline_ok && self.ask_newline(Self::save_file_checked, cx) {
-            return;
-        }
-        let Some(file) = self.file() else {
-            return;
-        };
-        let (Some(state), Some(doc)) = (file.editor(), file.doc()) else {
-            // Запису не буде: продовження не чекає його марно.
-            self.stay_open(screen);
-            return;
-        };
-        // Файл змінив хтось інший, відколи його прочитано, — «Save anyway?».
-        let options = mc_session::document::SaveOptions { check_modified: !state.skip_mtime_check };
-        // Збережено буде рівно те, що є зараз: правки йдуть тим самим
-        // об'єктом документа раніше за запис.
-        let version = state.version(cx);
-        let save = doc.mirror.save(&options);
-        if let Some(file) = self.file_mut() {
-            file.saving = Some(version.clone());
-        }
-        cx.spawn_in(window, async move |this, cx| {
-            let saved = save.await;
-            this.update_in(cx, |this, window, cx| this.file_saved(screen, saved, version, window, cx)).ok();
-        })
-        .detach();
-    }
-
-    /// Записати не вдалось чи місце запису не дає: Save As з тим самим
-    /// ім'ям. Буфер і чернетка цілі, правки не губляться (SPEC §45.4);
-    /// закриття й вихід, що чекали запису, скасовано.
-    fn save_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stay_open(self.screens.active_id());
-        self.editor_save_as(&EditorSaveAs, window, cx);
-    }
-
-    /// Відповідь Opsbox на запис екрана `screen` (OP-4.4): екран береться за
-    /// номером, і його продовження (`after_save`) завершується в усіх
-    /// гілках, активний він чи ні.
-    fn file_saved(
-        &mut self,
-        screen: u64,
-        saved: Result<mc_session::document::Saved, mc_vfs::VfsError>,
-        version: clock::Global,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use mc_session::document::Saved;
-        let is_active = self.screens.active_id() == screen;
-        let Some(file) = self.file_by_id_mut(screen) else {
-            return;
-        };
-        file.saving = None;
-        let closing = file.after_save.is_some();
-        match saved {
-            Ok(Saved::Saved(_) | Saved::Joined(_)) => {
-                for editor in file.zed_editors_mut() {
-                    editor.mark_saved_at(version.clone());
-                    editor.skip_mtime_check = false;
-                }
-                if let Some(path) = file.path().as_local().map(std::path::Path::to_path_buf) {
-                    // Збережений конф-файл діє одразу (DR-055).
-                    self.conf_saved_in_editor(&path, cx);
-                }
-                // Копія файла Pult — текст на місце (OP-5.6).
-                self.pult_copy_saved(screen, cx);
-                if closing {
-                    self.finish_close(screen, window, cx);
-                }
-            }
-            // Файл змінив хтось інший: питання — над самим екраном. Закриття
-            // (і вихід) показує екран; звичайний F2 на неактивному — питання,
-            // коли людина на нього повернеться.
-            Ok(Saved::Modified) => {
-                if closing && !is_active {
-                    self.screens.activate(screen);
-                    self.focus_active(window, cx);
-                }
-                if closing || is_active {
-                    self.ask_save_modified(screen);
-                } else if let Some(file) = self.file_by_id_mut(screen) {
-                    file.pending_question = true;
-                }
-            }
-            // Не вдалось: причина, і на активному одразу Save As — правки цілі
-            // в буфері й чернетці (SPEC §45.4); закриття й вихід скасовано.
-            Err(err) => {
-                self.modals.message("Save", format!("Cannot save file\n{err}"));
-                // З'єднання з Opsbox нема (DJ-3.6): Save As теж відмовить —
-                // лише повідомлення, закриття й вихід скасовано.
-                if matches!(err, mc_vfs::VfsError::Lost(_)) {
-                    self.stay_open(screen);
-                } else if is_active {
-                    self.save_elsewhere(window, cx);
-                } else {
-                    self.stay_open(screen);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// «The file has been modified in the meantime. Save anyway?» про екран
-    /// `screen`.
-    pub(crate) fn ask_save_modified(&mut self, screen: u64) {
-        self.modals.show(crate::query::QueryDialog::new("Warning", "The file has been modified in the meantime. Save anyway?".into(), &["&Yes", "&Cancel"], 1, false, move |this, answer, window, cx| {
-            this.answer_save_modified(answer == Some(0), screen, window, cx);
-        }).boxed());
-    }
-
-    /// Відповідь на «The file has been modified in the meantime. Save
-    /// anyway?»: Yes — записати, Cancel — ні (і закриття скасовано).
-    pub(crate) fn answer_save_modified(&mut self, yes: bool, screen: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !yes {
-            self.stay_open(screen);
-            return;
-        }
-        if self.screens.active_id() != screen {
-            return;
-        }
-        if let Some(state) = self.file_mut().and_then(|f| f.editor_mut()) {
-            state.skip_mtime_check = true;
-        }
-        self.save_file(window, cx);
-    }
-
+    /// Save (F2): запис активного екрана; файл без імені (`edit_save_cmd`) —
+    /// через «Save As». Редактор файла в будь-якому режимі: «Save before
+    /// close?» питають і з перегляду.
     pub(crate) fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        // Файл без імені (`edit_save_cmd`) — через «Save As».
-        // Редактор файла в будь-якому режимі: «Save before close?» питають і
-        // з перегляду.
+        let screen = self.screens.active_id();
         if self.file().is_some_and(|f| f.editor().is_some() && f.path().is_unnamed()) {
-            self.editor_save_as(&EditorSaveAs, window, cx);
+            self.save_as_screen(screen, false, window, cx);
             return;
         }
         if self.file().and_then(|f| f.editor()).is_some() {
-            self.save_file(window, cx);
+            self.save_screen(screen, false, window, cx);
             cx.notify();
         }
     }
 
-    /// F-6.5, SH-9.1: `Ctrl+O` перемикає Code layer і Shell layer. Із Code —
+    /// F-6.5, SH-9.1: `Ctl-o` перемикає Code layer і Shell layer. Із Code —
     /// туди, де був у Shell востаннє (зазвичай Runs); назад — туди, де був
     /// у Code.
     pub(crate) fn shell(&mut self, _: &Shell, window: &mut Window, cx: &mut Context<Self>) {
@@ -1582,7 +1584,7 @@ impl McShell {
         // екрані вже нема, їх би не доніс.
         window.focus(&self.focus, cx);
         // На current screen на весь екран (ST-4.4): terminal команди, з якої
-        // людина пішла, — теж, як у MC Ctrl+O веде в subshell.
+        // людина пішла, — теж, як у MC Ctl-o веде в subshell.
         let go = self.session.shell.return_to_current();
         self.apply_go(go, cx);
         cx.notify();
@@ -1624,10 +1626,17 @@ impl McShell {
         };
         self.leave_terminal(window, cx);
         self.switch_screen(index, window, cx);
-        let Some(path) = self.file().map(|file| file.path().clone()) else { return };
-        let screen = self.screens.active_id();
-        let request = if edit { crate::open::OpenRequest::edit(path) } else { crate::open::OpenRequest::view(path) };
-        self.open_file(request.screen(screen), window, cx);
+        // Екран уже в потрібному режимі — лише він; новий запит відкриття —
+        // лише щоб змінити режим екрана з пунктом сесії: вивід команди й
+        // дані без файла пункту не мають, і редагувати там нема чого (§35.1,
+        // §35.3, R-106).
+        let wanted = if edit { crate::views::FileMode::Edit } else { crate::views::FileMode::View };
+        let Some((path, mode, entry)) = self.file().map(|file| (file.path().clone(), file.mode(), file.entry())) else { return };
+        if mode != wanted && entry.is_some() {
+            let screen = self.screens.active_id();
+            let request = if edit { crate::open::OpenRequest::edit(path) } else { crate::open::OpenRequest::view(path) };
+            self.open_file(request.screen(screen), window, cx);
+        }
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -1638,7 +1647,12 @@ impl McShell {
         let writing = self.file().is_some_and(|file| {
             file.saving.as_ref().is_some_and(|version| file.editor().is_some_and(|state| state.version(cx) == *version))
         });
-        if self.file().is_some_and(|file| file.modified(cx)) && !writing {
+        // Та сама версія вже пишеться: незбережене є, другий запис не
+        // потрібен, і клавіша не веде в Shell layer (shown SH-4.2, R-131).
+        if writing {
+            return;
+        }
+        if self.file().is_some_and(|file| file.modified(cx)) {
             self.save(&Save, window, cx);
         } else {
             cx.propagate();
@@ -1656,8 +1670,31 @@ impl McShell {
     }
 }
 
-/// Кодування редактора за іменем iconv; `None` — UTF-8 чи невідоме iconv.
-pub(crate) fn charset_named(name: &str) -> Option<mc_editor::Charset> {
+/// `McShell::status_row` поза оболонкою: рядок, що будується під час розкладу
+/// кадру. `styles` — рядок стану й позначка незбереженого.
+pub(crate) fn status_element(metrics: &mc_text::TextMetrics, styles: (Style, Style), line: String, modified_at: Option<usize>, columns: usize) -> AnyElement {
+    use crate::panelview::text_element;
+    let (bar, error) = styles;
+    let Some(at) = modified_at.filter(|at| *at < columns) else {
+        return text_element(metrics, line, bar, Some(columns));
+    };
+    let head = mc_text::cut_right(&line, at);
+    let rest = line.strip_prefix(head.as_str()).unwrap_or_default();
+    let mut chars = rest.chars();
+    let mark = chars.next().map(String::from).unwrap_or_default();
+    let tail = chars.as_str().to_string();
+    div()
+        .flex()
+        .flex_row()
+        .child(text_element(metrics, head, bar, Some(at)))
+        .child(text_element(metrics, mark, error, Some(1)))
+        .child(text_element(metrics, tail, bar, Some(columns - at - 1)))
+        .into_any_element()
+}
+
+/// Кодування редактора за іменем iconv: `Ok(None)` — UTF-8, `Err` —
+/// iconv такої сторінки не знає.
+pub(crate) fn charset_named(name: &str) -> Result<Option<mc_editor::Charset>, String> {
     mc_editor::Charset::named(name)
 }
 
@@ -1703,7 +1740,7 @@ impl McShell {
         cx.notify();
     }
 
-    fn with_editor(
+    pub(crate) fn with_editor(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1711,10 +1748,7 @@ impl McShell {
     ) {
         let state = match self.file_mut() {
             Some(file) if file.mode() == crate::views::FileMode::Edit => file.editor_mut(),
-            Some(file) => match file.view_mut() {
-                Some(crate::views::FileView::Source(state)) => Some(state.as_mut()),
-                _ => None,
-            },
+            Some(file) => file.shown_view_mut().and_then(crate::views::FileView::source_mut),
             None => None,
         };
         if let Some(state) = state {
@@ -1734,19 +1768,47 @@ impl McShell {
 
     pub(crate) fn mark_move(&mut self, action: &MarkMove, window: &mut Window, cx: &mut Context<Self>) {
         let (kind, motion) = (action.kind, action.motion);
+        if !self.page_by_caret(motion, window, cx) {
+            return;
+        }
         self.with_editor(window, cx, |e, w, cx| e.mark_move(kind, motion, w, cx));
     }
 
-    /// Ctrl+PgUp і Ctrl+PgDn у редакторі (`CK_TopOnScreen`, `CK_BottomOnScreen`,
+    /// Рухи каретки, які веде вікно: сторінки (GL-5.6), краї файла й рядка (FS-4.2),
+    /// Ctl-PgUp і Ctl-PgDn (`CK_TopOnScreen`, `CK_BottomOnScreen`,
     /// `mc.default.keymap:284–285`): курсор на перший чи останній рядок екрана.
     pub(crate) fn editor_move(&mut self, action: &EditorMove, window: &mut Window, cx: &mut Context<Self>) {
         let motion = action.motion;
+        if matches!(motion, mc_editor::Motion::Top | mc_editor::Motion::Bottom) {
+            self.trail_leave(window, cx);
+        }
+        // Перший етап F4: Ctl-Home і Ctl-End — на початок і кінець файла
+        // через вікно, каретка — на краю (FS-4.2, R-120).
+        // Краї — ціль екрана (FQ-1.4): Ctl-End спершу питає новий розмір.
+        if matches!(motion, mc_editor::Motion::Top | mc_editor::Motion::Bottom) && self.first_stage_window() {
+            if motion == mc_editor::Motion::Bottom {
+                self.window_to_end(window, cx);
+            } else {
+                let id = self.active_screen();
+                self.aim_screen(id, crate::open::Aim::Edge { bottom: false, size: None }, false, window, cx);
+            }
+            return;
+        }
+        // Ctl-↑ і Ctl-↓ гортають сам екран, каретка лишається в тексті.
+        if let mc_editor::Motion::ScrollUp | mc_editor::Motion::ScrollDown = motion {
+            let by = if motion == mc_editor::Motion::ScrollUp { -1 } else { 1 };
+            self.text_shift(crate::scrolling::Shift::Rows(by, crate::scrolling::paces(cx).line), window, cx);
+            return;
+        }
+        if !self.page_by_caret(motion, window, cx) {
+            return;
+        }
         self.with_editor(window, cx, |e, w, cx| e.move_plain(motion, w, cx));
-    }
-
-    pub(crate) fn block_paste(&mut self, _: &BlockPaste, window: &mut Window, cx: &mut Context<Self>) {
-        let after = self.conf.config().editor.cursor_after_inserted_block;
-        self.with_editor(window, cx, |e, w, cx| e.paste(after, w, cx));
+        // Перший етап F4: Home і End, що дійшли до краю буфера вікна посеред
+        // рядка файла, — на справжній край рядка (FO-4.2).
+        if matches!(motion, mc_editor::Motion::Home | mc_editor::Motion::End) && self.first_stage_window() {
+            self.window_line_edge(motion == mc_editor::Motion::Home, window, cx);
+        }
     }
 
     pub(crate) fn block_delete(&mut self, _: &BlockDelete, window: &mut Window, cx: &mut Context<Self>) {
@@ -1805,32 +1867,34 @@ impl McShell {
         self.with_editor(window, cx, |e, w, cx| e.delete_char(true, w, cx));
     }
 
-    /// Alt+K (`CK_Bookmark`).
+    /// Alt-k (`CK_Bookmark`).
     pub(crate) fn editor_bookmark(&mut self, _: &EditorBookmark, window: &mut Window, cx: &mut Context<Self>) {
         self.with_editor(window, cx, |e, _, cx| e.toggle_bookmark(cx));
     }
 
-    /// Alt+O (`CK_BookmarkFlush`).
+    /// Alt-o (`CK_BookmarkFlush`).
     pub(crate) fn editor_bookmark_flush(&mut self, _: &EditorBookmarkFlush, window: &mut Window, cx: &mut Context<Self>) {
         self.with_editor(window, cx, |e, _, cx| e.flush_bookmarks(cx));
     }
 
-    /// Alt+J (`CK_BookmarkNext`).
+    /// Alt-j (`CK_BookmarkNext`).
     pub(crate) fn editor_bookmark_next(&mut self, _: &EditorBookmarkNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.trail_leave(window, cx);
         self.with_editor(window, cx, |e, w, cx| e.bookmark_step(true, w, cx));
     }
 
-    /// Alt+I (`CK_BookmarkPrev`).
+    /// Alt-i (`CK_BookmarkPrev`).
     pub(crate) fn editor_bookmark_prev(&mut self, _: &EditorBookmarkPrev, window: &mut Window, cx: &mut Context<Self>) {
+        self.trail_leave(window, cx);
         self.with_editor(window, cx, |e, w, cx| e.bookmark_step(false, w, cx));
     }
 
-    /// Alt+[ (B-118): до відкривної дужки блоку.
+    /// Alt-[ (B-118): до відкривної дужки блоку.
     pub(crate) fn editor_block_open(&mut self, _: &EditorBlockOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.with_editor(window, cx, |e, w, cx| e.block_edge(false, w, cx));
     }
 
-    /// Alt+] (B-118): до закривної дужки блоку.
+    /// Alt-] (B-118): до закривної дужки блоку.
     pub(crate) fn editor_block_close(&mut self, _: &EditorBlockClose, window: &mut Window, cx: &mut Context<Self>) {
         self.with_editor(window, cx, |e, w, cx| e.block_edge(true, w, cx));
     }
@@ -1840,36 +1904,24 @@ impl McShell {
         self.with_editor(window, cx, |e, _, cx| e.toggle_overwrite(cx));
     }
 
-    pub(crate) fn block_store(&mut self, _: &BlockStore, window: &mut Window, cx: &mut Context<Self>) {
-        // Вигляд вікна: виділення — зміщеннями у файлі (FO-4.3).
-        if self.window_store(cx) {
-            return;
-        }
-        self.with_editor(window, cx, |e, w, cx| e.store(false, w, cx));
-    }
-
-    pub(crate) fn block_cut(&mut self, _: &BlockCut, window: &mut Window, cx: &mut Context<Self>) {
-        self.with_editor(window, cx, |e, w, cx| e.store(true, w, cx));
-    }
-
-    /// Alt+N: номери рядків — для всіх редакторів, як глобальна опція MC.
+    /// Alt-n: номери рядків — для всіх редакторів, як глобальна опція MC.
     pub(crate) fn editor_show_numbers(&mut self, _: &EditorShowNumbers, _w: &mut Window, cx: &mut Context<Self>) {
         self.conf_update(|config| config.editor.line_numbers = !config.editor.line_numbers, cx);
         cx.notify();
     }
 
-    /// Ctrl+W: перенос рядків — для всіх редакторів; стан — у `[editor] wrap`.
+    /// Ctl-w: перенос рядків — для всіх редакторів; стан — у `[editor] wrap`.
     pub(crate) fn editor_wrap(&mut self, _: &EditorWrap, _w: &mut Window, cx: &mut Context<Self>) {
         self.conf_update(|config| config.editor.wrap = !config.editor.wrap, cx);
     }
 
-    /// Ctrl+S (`edit_syntax_onoff_cmd`, `editcmd.c:846`): підсвітка — для всіх
+    /// Ctl-s (`edit_syntax_onoff_cmd`, `editcmd.c:846`): підсвітка — для всіх
     /// редакторів, як у MC; стан — у `[editor] syntax_highlighting`.
     pub(crate) fn editor_syntax_onoff(&mut self, _: &EditorSyntaxOnOff, _w: &mut Window, cx: &mut Context<Self>) {
         self.conf_update(|config| config.editor.syntax_highlighting = !config.editor.syntax_highlighting, cx);
     }
 
-    /// Alt+L (`edit_goto_cmd`): «Goto line» / «Enter line:».
+    /// Alt-l (`edit_goto_cmd`): «Goto line» / «Enter line:».
     pub(crate) fn editor_goto(&mut self, _: &EditorGoto, _w: &mut Window, cx: &mut Context<Self>) {
         if self.active_editor().is_none() && self.active_source().is_none() {
             return;
@@ -1888,9 +1940,10 @@ impl McShell {
         if let Some(file) = self.file_mut() {
             file.goto_last = Some(value);
         }
+        self.trail_leave(window, cx);
         // Вікно файла: рядок шукає Opsbox (`lineOffset`, FO-4.2), а ціль поза
         // вікном — нове вікно (FO-4.5).
-        if self.file().is_some_and(|file| file.window.is_some()) {
+        if self.file().is_some_and(|file| file.win().is_some()) {
             self.window_goto(goto, window, cx);
             return;
         }
@@ -1906,7 +1959,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// Shift+F4 у панелі, Ctrl+N у редакторі (`edit_cmd_new`): з «Ask new
+    /// Sht-F4 у панелі, Ctl-n у редакторі (`edit_cmd_new`): з «Ask new
     /// file name» — ім'я запитом «Edit file», інакше — буфер без імені.
     pub(crate) fn edit_new(&mut self, _: &EditNew, window: &mut Window, cx: &mut Context<Self>) {
         if self.conf.config().options.ask_filename {
@@ -1940,7 +1993,7 @@ impl McShell {
 /// середини і вліво, зі стрілкою вліво; ↪ (`right == true`) — дзеркально.
 /// Прямокутниками на цілих пікселях пристрою, як псевдографіка термінала.
 #[allow(clippy::too_many_arguments)]
-fn paint_hook(
+pub(crate) fn paint_hook(
     window: &mut Window,
     metrics: &mc_text::TextMetrics,
     x: Pixels,

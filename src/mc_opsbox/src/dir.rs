@@ -262,5 +262,6 @@ impl node::Server for DirImpl {
         symlink: SymlinkParams, SymlinkResults;
         write: WriteParams, WriteResults;
         info: InfoParams, InfoResults;
+        is_sparse: IsSparseParams, IsSparseResults;
     }
 }

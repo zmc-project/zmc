@@ -38,13 +38,14 @@ impl McShell {
     pub(crate) fn ext_action(
         &mut self,
         path: &VfsPath,
+        facts: mc_ext::ext_ini::FileFacts,
         action: mc_ext::Action,
         window: &mut Window,
         cx: &mut Context<Self>,
         retry: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Option<Option<String>> {
         let name = crate::views::name_of(path);
-        match self.ext.lookup(&name, action) {
+        match self.ext.lookup(&name, facts, action) {
             mc_ext::ext_ini::Lookup::Found(value) => Some(value),
             mc_ext::ext_ini::Lookup::NeedsType => {
                 // `file` — на хості файла (Opsbox, P-8.3); файл не на машині
@@ -65,7 +66,7 @@ impl McShell {
                         None => String::new(),
                     };
                     this.update_in(cx, |this, window, cx| {
-                        this.ext.remember_type(&path, text);
+                        this.ext.remember_type(&path, facts, text);
                         if this.still(&origin) {
                             retry(this, window, cx);
                         }
@@ -105,17 +106,33 @@ impl McShell {
             let place = path.clone();
             // `%view{…}` лише показує вивід: копію не повертають (EN-4.4).
             let view = self.with_macro_context(|ctx| mc_ext::ext_ini::expand(&value, file, ctx)).view.is_some();
+            // Програма над файлом, куди не пишуть (архів), — людина знає
+            // заздалегідь, що правки не збережуться, як на Enter (I-21.17,
+            // R-269); відповідь «так» запускає те саме.
+            if !view && !mc_vfs::caps(path).write && !std::mem::take(&mut self.ext_unsaved_ok) {
+                let (path, file, value) = (path.clone(), file.to_string(), value.clone());
+                let name = path.display();
+                self.modals.show(crate::query::QueryDialog::new("Open", format!("File \"{name}\" is inside an archive.\nChanges to it will not be saved.\nOpen it?"), &["&Yes", "&No"], 0, false, move |this, answer, window, cx| {
+                    if answer == Some(0) {
+                        this.ext_unsaved_ok = true;
+                        this.run_ext_value(&path, &file, value, window, cx);
+                    }
+                }).boxed());
+                cx.notify();
+                return;
+            }
             let policy = if view { mc_session::CopyPolicy::Never } else { mc_session::CopyPolicy::AtEnd };
             let source = place.clone();
             self.call_result_in(self.link_target(), crate::call::Call::action().wait(),
                 move |session| session.local_copy(&source, policy),
-                move |this, copied, window, cx| match copied {
-                    Ok(copy) => {
+                move |this, copied, window, cx| {
+                    let copied = copied.or(|err| {
+                        this.modals.error(format!("Cannot fetch a local copy of {}\n{err}", place.display()));
+                        crate::call::Handled::Shown
+                    });
+                    if let Some(copy) = copied {
                         let shown = copy.path().to_string_lossy().into_owned();
                         this.run_ext_with(place.clone(), &shown, value, Some(std::rc::Rc::new(std::cell::RefCell::new(Some(copy)))), window, cx);
-                    }
-                    Err(err) => {
-                        this.modals.error(format!("Cannot fetch a local copy of {}\n{err}", place.display()));
                     }
                 },
                 window,
@@ -208,7 +225,13 @@ impl McShell {
         if let Some(flags) = run.view
             && !run.written_nonspace
         {
-            // `%view` без команди — сам файл.
+            // `%view` без команди — сам файл: без прапорців тим самим вибором
+            // показу, що F3, без дії `mc.ext.ini` (FO-5.1, R-136); HEX чи
+            // nroff — простим переглядачем (FO-4.8).
+            if flags.hex != Some(true) && flags.nroff != Some(true) {
+                self.open_file(crate::open::OpenRequest::new(run.path.clone(), crate::open::Open::Raw), window, cx);
+                return;
+            }
             let setup = move |viewer: &mut mc_viewer::Viewer| {
                 if flags.hex == Some(true) {
                     viewer.mode = mc_viewer::Mode::Hex;
@@ -228,12 +251,11 @@ impl McShell {
         self.call_result_in(self.link_target(), crate::call::Call::action().wait(),
             move |session| session.temp_copy(std::ffi::OsStr::new("mcext"), text.as_bytes(), false),
             move |this, script, window, cx| {
-                let script = match script {
-                    Ok(script) => script,
-                    Err(err) => {
-                        this.modals.error(format!("Cannot create temporary command file\n{err}"));
-                        return;
-                    }
+                let Some(script) = script.or(|err| {
+                    this.modals.error(format!("Cannot create temporary command file\n{err}"));
+                    crate::call::Handled::Shown
+                }) else {
+                    return;
                 };
                 let command = format!("/bin/sh {}", mc_ext::escape(&script.path().to_string_lossy()));
                 // Каталог Run — каталог копії на хості (OP-5.4).
@@ -276,6 +298,8 @@ impl McShell {
                             let script = (!copies.is_empty()).then(|| copies.remove(0));
                             let launch = crate::runs::Launch {
                                 cmd: command,
+                                name: None,
+                                started: None,
                                 dir,
                                 origin: mc_session::run::Origin::FileAction,
                                 back,
@@ -300,30 +324,34 @@ impl McShell {
     /// VFS, якого в нас нема (`torrent://`, `deb://` тощо), — дія View того
     /// самого файла: Enter показує вміст, а не «Cannot change directory».
     fn ext_cd(&mut self, target: &str, file: &VfsPath, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.local_dir(self.active);
         let (base, vfs) = match target.strip_suffix("://").and_then(|t| t.rsplit_once('/')) {
             Some((base, _prefix)) => (base, true),
             None => (target, false),
         };
-        let path = cwd.join(base);
-        if vfs && mc_vfs::is_archive(&path) {
-            self.open_archive(mc_vfs::VfsPath::Local(path), cx);
+        // Відносна ціль — від каталогу панелі, і на сервері чи в архіві теж
+        // (PF-5.2, R-418); абсолютна — шлях табору, як `vfs_path_from_str`.
+        let path = if std::path::Path::new(base).is_absolute() {
+            VfsPath::Local(base.into())
+        } else {
+            self.list(self.active).cwd.join(base)
+        };
+        let archive = path.file_name().is_some_and(|name| mc_vfs::is_archive(std::path::Path::new(&name)));
+        if vfs && archive {
+            self.open_archive(path, cx);
         } else if !vfs {
             // Чи це каталог, скаже Opsbox, читаючи його.
             let failure = format!("Cannot change directory to\n{target}");
-            self.navigate(self.active, crate::panelload::Nav::Cd(mc_vfs::VfsPath::Local(path), failure), cx);
+            self.navigate(self.active, crate::panelload::Nav::Cd(path, failure), cx);
         } else {
-            let found = if vfs {
-                let retry = (target.to_string(), file.clone());
-                match self.ext_action(file, mc_ext::Action::View, window, cx, move |this, window, cx| {
-                    this.ext_cd(&retry.0, &retry.1, window, cx)
-                }) {
-                    // `file` ще працює — відповідь прийде в `retry`.
-                    None => return,
-                    Some(found) => found,
-                }
-            } else {
-                None
+            let retry = (target.to_string(), file.clone());
+            // Файл архіву з панелі: розмір і час — із запису панелі (R-71).
+            let facts = self.entry_facts(file);
+            let found = match self.ext_action(file, facts, mc_ext::Action::View, window, cx, move |this, window, cx| {
+                this.ext_cd(&retry.0, &retry.1, window, cx)
+            }) {
+                // `file` ще працює — відповідь прийде в `retry`.
+                None => return,
+                Some(found) => found,
             };
             match found {
                 Some(value) => {
@@ -339,3 +367,15 @@ impl McShell {
     }
 }
 
+impl McShell {
+    /// Що Opsbox сказав про файл `path` у записі активної панелі (розмір, час,
+    /// каталог); запису нема — нічого (R-71).
+    pub(crate) fn entry_facts(&self, path: &VfsPath) -> mc_ext::ext_ini::FileFacts {
+        let list = self.list(self.active);
+        list.entries()
+            .iter()
+            .find(|entry| entry.path() == *path)
+            .map(|entry| mc_ext::ext_ini::FileFacts { is_dir: entry.is_dir(), size: entry.size, mtime: entry.mtime })
+            .unwrap_or_default()
+    }
+}

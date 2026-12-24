@@ -2,7 +2,7 @@
 //! NUL, кінець — порожній елемент; далі, для аргументу `data`, — сирі байти до
 //! закриття запису клієнтом. Відповідь — рядок статусу, потім елементи.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 /// Версія протоколу — перший елемент запиту.
 pub const VERSION: &str = "zmc/1";
@@ -40,21 +40,33 @@ fn element(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Читає запит. `takes_data` — чи має команда аргумент `data` (тоді після
-/// порожнього елемента йдуть сирі байти).
+/// порожнього елемента йдуть сирі байти). Запит іде вікну одним
+/// повідомленням, тож межа `limit` — на весь запит, елементи й дані разом:
+/// понад неї — відмова «request too large», і далі запит не читається
+/// (CI-3.8, R-145).
 pub fn read_request(
     reader: &mut impl BufRead,
     takes_data: impl Fn(&str) -> bool,
+    limit: usize,
 ) -> Result<Request, Refusal> {
     let bad = |text: &str| (Status::BadRequest, text.to_string());
+    let too_large = || bad(&format!("request too large: more than {limit} bytes"));
+    let mut reader = reader.take((limit as u64).saturating_add(1));
     let mut items = Vec::new();
     loop {
-        let item = element(reader)
-            .map_err(|err| bad(&err.to_string()))?
-            .ok_or_else(|| bad("truncated request"))?;
+        let item = element(&mut reader).map_err(|err| bad(&err.to_string()))?;
+        let item = match item {
+            Some(item) => item,
+            None if reader.limit() == 0 => return Err(too_large()),
+            None => return Err(bad("truncated request")),
+        };
         if item.is_empty() {
             break;
         }
         items.push(String::from_utf8(item).map_err(|_| bad("request is not UTF-8"))?);
+    }
+    if reader.limit() == 0 {
+        return Err(too_large());
     }
     let mut items = items.into_iter();
     let version = items.next().unwrap_or_default();
@@ -66,6 +78,9 @@ pub fn read_request(
     let data = if takes_data(&command) {
         let mut data = Vec::new();
         reader.read_to_end(&mut data).map_err(|err| bad(&err.to_string()))?;
+        if reader.limit() == 0 {
+            return Err(too_large());
+        }
         Some(data)
     } else {
         None
@@ -120,10 +135,10 @@ mod tests {
     #[test]
     fn запит_туди_й_назад() {
         let mut frame = Vec::new();
-        write_request(&mut frame, "CdQuick", &["/tmp".into()], None).unwrap();
-        assert_eq!(frame, b"zmc/1\0CdQuick\0/tmp\0\0");
-        let request = read_request(&mut &frame[..], |_| false).unwrap();
-        assert_eq!(request.command, "CdQuick");
+        write_request(&mut frame, "Cd", &["/tmp".into()], None).unwrap();
+        assert_eq!(frame, b"zmc/1\0Cd\0/tmp\0\0");
+        let request = read_request(&mut &frame[..], |_| false, usize::MAX).unwrap();
+        assert_eq!(request.command, "Cd");
         assert_eq!(request.args, ["/tmp"]);
         assert_eq!(request.data, None);
     }
@@ -132,16 +147,32 @@ mod tests {
     fn дані_після_порожнього_елемента() {
         let mut frame = Vec::new();
         write_request(&mut frame, "ViewData", &[], Some(b"a\0b\n")).unwrap();
-        let request = read_request(&mut &frame[..], |c| c == "ViewData").unwrap();
+        let request = read_request(&mut &frame[..], |c| c == "ViewData", usize::MAX).unwrap();
         assert_eq!(request.data.as_deref(), Some(&b"a\0b\n"[..]));
     }
 
     #[test]
     fn інша_версія_і_обрізаний_запит() {
-        let err = read_request(&mut &b"zmc/2\0Get\0\0"[..], |_| false).unwrap_err();
+        let err = read_request(&mut &b"zmc/2\0Get\0\0"[..], |_| false, usize::MAX).unwrap_err();
         assert_eq!(err.0, Status::Version);
-        let err = read_request(&mut &b"zmc/1\0Get\0dir"[..], |_| false).unwrap_err();
+        let err = read_request(&mut &b"zmc/1\0Get\0dir"[..], |_| false, usize::MAX).unwrap_err();
         assert_eq!(err.0, Status::BadRequest);
+    }
+
+    #[test]
+    fn межа_на_весь_запит() {
+        let mut frame = Vec::new();
+        let paths: Vec<String> = (0..10).map(|i| format!("/path/{i}")).collect();
+        write_request(&mut frame, "Panelize", &paths, None).unwrap();
+        let fits = read_request(&mut &frame[..], |_| false, frame.len());
+        assert!(fits.is_ok());
+        let err = read_request(&mut &frame[..], |_| false, frame.len() - 1).unwrap_err();
+        assert!(err.1.starts_with("request too large"), "{}", err.1);
+        let mut frame = Vec::new();
+        write_request(&mut frame, "ViewData", &[], Some(&[b'x'; 100])).unwrap();
+        assert!(read_request(&mut &frame[..], |_| true, frame.len()).is_ok());
+        let err = read_request(&mut &frame[..], |_| true, frame.len() - 1).unwrap_err();
+        assert!(err.1.starts_with("request too large"), "{}", err.1);
     }
 
     #[test]

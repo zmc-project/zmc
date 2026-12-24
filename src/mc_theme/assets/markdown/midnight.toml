@@ -16,7 +16,6 @@ text = "radix.amber.7 / 77"
 heading = "radix.amber.7 / 60"
 # **жирний** (strong); без ключа — колір text.
 strong = "radix.orangeDark.11 / 83"
-muted = "radix.amber.7 / 48"
 rule = "radix.blueDark.7"
 table_rule = "radix.blueDark.7"
 table_header_rule = "radix.blueDark.7"

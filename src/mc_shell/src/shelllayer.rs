@@ -55,7 +55,7 @@ impl Capture {
         self.holder
     }
 
-    /// F12 і Shift+F12 (правило 3): бекенд захоплює Prompt за командою.
+    /// F12 і Sht-F12 (правило 3): бекенд захоплює Prompt за командою.
     pub(crate) fn fresh(&mut self, backend: Backend) {
         self.holder = Some(backend);
     }
@@ -170,16 +170,13 @@ pub(crate) struct ShellLayer {
     shown: Option<ShellScreen>,
     /// Хто тримає Prompt (SL-6.1): лише за правилами `Capture`.
     capture: Capture,
-    /// Runs відкрито (Shift+F12, SL-10.1); на старті нема.
+    /// Runs відкрито (Sht-F12, SL-10.1); на старті нема.
     runs_open: bool,
     /// Відвідані екрани, останній — згори (SPEC §35.1).
     trail: Vec<ShellScreen>,
     /// Показ команди (ST-3.2): у strip, на весь екран чи в паузі.
     display: Display,
     main_log: MainLog,
-    /// Run, чий вивід зараз у Viewer, і що F3 у ньому веде в Runs (SH-9.8).
-    viewing_run: Option<u64>,
-    return_to_main_log: bool,
 }
 
 
@@ -193,6 +190,13 @@ impl ShellLayer {
             Some(ShellScreen::Runs) if !self.runs_open => self.fallback_screen(),
             shown => shown,
         }
+    }
+
+    /// Чи на екрані саме `screen` — збережене значення, а не похідне
+    /// `shown()`: питання, поставлене до прибирання й після, має одну
+    /// відповідь (shown SH-1.1, R-26, R-63).
+    pub(crate) fn shows(&self, screen: ShellScreen) -> bool {
+        self.shown == Some(screen)
     }
 
     /// Куди вести, коли показаний екран зник: останній у трасі, що ще є.
@@ -231,7 +235,7 @@ impl ShellLayer {
         changed
     }
 
-    /// F12 і Shift+F12: бекенд захоплює Prompt одразу (правило 3).
+    /// F12 і Sht-F12: бекенд захоплює Prompt одразу (правило 3).
     pub(crate) fn fresh(&mut self, backend: Backend) {
         self.capture.fresh(backend);
     }
@@ -255,7 +259,7 @@ impl ShellLayer {
         self.runs_open
     }
 
-    /// Відкрити Runs (Shift+F12, SL-10.1).
+    /// Відкрити Runs (Sht-F12, SL-10.1).
     pub(crate) fn open_runs(&mut self) {
         self.runs_open = true;
     }
@@ -282,11 +286,25 @@ impl ShellLayer {
     /// Terminal Run, якому належить ввід, показано: позначки screen — геть
     /// (ST-6.4).
     fn seen(&mut self) {
-        if let Some(ShellScreen::Run(id)) = self.input_terminal()
-            && let Some(run) = self.runs.get_mut(id)
-        {
-            run.seen();
+        match self.input_terminal() {
+            Some(ShellScreen::Run(id)) => {
+                if let Some(run) = self.runs.get_mut(id) {
+                    run.seen();
+                }
+            }
+            Some(ShellScreen::Shell(id)) => {
+                if let Some(shell) = self.shells.get_mut(id) {
+                    shell.seen();
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// F12 зі strip з командою (SL-12.2, ST-4.4): новий Shell — current
+    /// screen без показу на весь екран, тож Ctl-o і F2 ведуть на нього.
+    pub(crate) fn make_current(&mut self, screen: ShellScreen) {
+        self.push_trail(screen);
     }
 
     /// Екран — у трасу останніх, згори: він тепер current screen.
@@ -382,11 +400,13 @@ impl ShellLayer {
 
     /// Чи чекає відповіді Run, якого людина зараз не бачить (SH-8.5a): його
     /// terminal не показаний ні в strip, ні на весь екран (ST-4.9).
+    /// Shell, чия програма чекає вводу, — так само, як Run (R-202).
     pub(crate) fn waits_unseen(&self) -> bool {
         let shown = self.input_terminal();
-        self.runs.list.iter().any(|run| {
+        let runs = self.runs.list.iter().any(|run| {
             shown != Some(ShellScreen::Run(run.id())) && run.running() && matches!(run.state(), mc_session::run::RunState::Waiting | mc_session::run::RunState::Reading)
-        })
+        });
+        runs || self.shells.list.iter().any(|shell| shown != Some(ShellScreen::Shell(shell.id())) && shell.busy() && shell.waiting().is_some())
     }
 
     pub(crate) fn main_log(&self) -> &MainLog {
@@ -395,19 +415,6 @@ impl ShellLayer {
 
     pub(crate) fn main_log_mut(&mut self) -> &mut MainLog {
         &mut self.main_log
-    }
-
-    pub(crate) fn viewing_run(&self) -> Option<u64> {
-        self.viewing_run
-    }
-
-    pub(crate) fn return_to_main_log(&self) -> bool {
-        self.return_to_main_log
-    }
-
-    pub(crate) fn set_viewing(&mut self, id: Option<u64>, back: bool) {
-        self.viewing_run = id;
-        self.return_to_main_log = back;
     }
 }
 
@@ -426,6 +433,10 @@ mod show {
         Panels,
         /// Screen Code layer за номером (`Screens`): Viewer, Editor, Diff.
         Screen(u64),
+        /// Людина в strip з командою цього terminal (ST-7.2): запуск звідси
+        /// заміняє показ, а запуск, підготовлений деінде, — ні (shown SH-4.5,
+        /// R-138).
+        Strip(ShellScreen),
     }
 
     /// Звідки запущено команду і куди повертає перша клавіша після кінця
@@ -445,7 +456,7 @@ mod show {
     /// Де видно команду (ST-3.1, ST-3.2).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Place {
-        /// У strip; `away` — людина пішла в Code layer (Ctrl+O, F1), а
+        /// У strip; `away` — людина пішла в Code layer (Ctl-o, F1), а
         /// команда працює далі, і strip у спокої (ST-4.3).
         Strip { away: bool },
         /// На весь екран — mode Shell (ST-3.6, ST-4.5, ST-4.6). Чи людина
@@ -629,7 +640,7 @@ mod show {
             if quiet || back == Back::Nowhere || back == Back::Shell(screen) {
                 return Go::Stay;
             }
-            let there = back == here && self.in_strip().is_none();
+            let there = back == here;
             if !there && self.engaged(shown) {
                 return Go::Stay;
             }
@@ -677,7 +688,7 @@ mod show {
             }
         }
 
-        /// Людина пішла в Code layer — Ctrl+O, F1, F3, F4, F12, клік над
+        /// Людина пішла в Code layer — Ctl-o, F1, F3, F4, F12, клік над
         /// strip (ST-4.3, ST-4.5, ST-7.4): команда працює далі, strip у
         /// спокої. `true` — людина була в strip з командою.
         pub(crate) fn leave(&mut self) -> bool {
@@ -700,9 +711,9 @@ mod show {
             }
         }
 
-        /// Ctrl+O чи F2 з Code layer — на current screen на весь екран
-        /// (ST-4.4), як у MC Ctrl+O веде в subshell. Strip — лише показ
-        /// команди одразу після запуску: Ctrl+O — явне «дивитись команду», і
+        /// Ctl-o чи F2 з Code layer — на current screen на весь екран
+        /// (ST-4.4), як у MC Ctl-o веде в subshell. Strip — лише показ
+        /// команди одразу після запуску: Ctl-o — явне «дивитись команду», і
         /// повернення в strip замкнуло б коло strip → панелі → strip, з якого
         /// команду, що влазить, на весь екран не відкрити. Показ команди, з
         /// якої людина пішла, далі видно на весь екран (`on_show`).
@@ -755,7 +766,12 @@ mod show {
                     _ => Go::Stay,
                 };
             }
-            if end.quiet && end.show && shown.is_none() && self.strip(shown) == StripState::Rest {
+            // Показ живої команди (у strip чи на весь екран, з якого людина
+            // пішла) тихий Run не заміняє: показ заміняє лише нова команда
+            // (ST-3.2), а вивід тихого лишається записом у Runs (ST-5.6).
+            // Пауза на весь екран, з якої людина вже пішла, нічого не тримає.
+            let free = matches!(self.showing.map(|showing| showing.place), None | Some(Place::FullPause));
+            if end.quiet && end.show && shown.is_none() && free {
                 self.showing = Some(Showing { screen, back: Back::Nowhere, place: Place::StripPause, fit });
             }
             Go::Stay
@@ -835,7 +851,11 @@ mod show {
         pub(crate) fn command_launched(&mut self, screen: ShellScreen, back: Back, here: Back, quiet: bool, fit: Fit) -> Go {
             let shown = self.shown();
             let go = self.display.launch(screen, back, here, quiet, fit, shown);
-            if shown.is_none() && self.display.showing().is_some_and(|showing| showing.screen == screen) {
+            // Current screen — terminal команди з Code layer (SL-6.3, SL-8.3), і
+            // тоді, коли показу вона не дістала: людина в terminal іншої
+            // команди (DR-424, ST-4.1).
+            let from_code = !quiet && matches!(back, Back::Code(_));
+            if shown.is_none() && (from_code || self.display.showing().is_some_and(|showing| showing.screen == screen)) {
                 self.push_trail(screen);
             }
             self.seen();
@@ -852,7 +872,7 @@ mod show {
             self.display.resize(room)
         }
 
-        /// Ctrl+O чи F2 з Code layer (ST-4.4).
+        /// Ctl-o чи F2 з Code layer (ST-4.4).
         pub(crate) fn return_to_current(&mut self) -> Go {
             let current = self.last();
             let go = self.display.return_to_current(current);
@@ -929,7 +949,7 @@ mod tests {
     }
 
     /// «Показано screen вільного бекенду → holder — цей бекенд» (R-06): Prompt
-    /// тримав Shell 2, Ctrl+[ на вільний Shell 1 — тепер Shell 1.
+    /// тримав Shell 2, Ctl-[ на вільний Shell 1 — тепер Shell 1.
     #[test]
     fn показ_вільного_бекенду_захоплює() {
         let world = World::new(&[(1, true), (2, true)], true);
@@ -976,7 +996,7 @@ mod tests {
         assert_eq!(capture.holder(), Some(Backend::Shell(1)), "Run screen — не screen бекенду");
     }
 
-    /// F12 і Shift+F12 (правило 3); Shift+F12 — Parent.
+    /// F12 і Sht-F12 (правило 3); Sht-F12 — Parent.
     #[test]
     fn fresh_і_superfresh() {
         let world = World::new(&[(1, true), (3, true)], true);
@@ -1011,7 +1031,7 @@ mod tests {
     }
 
     /// PRD §39.7: з-під Panels пішов `make` у Shell 1 (зайнятий), людина
-    /// відкрила Runs Shift+F12, повернулась на панелі — Prompt у Parent;
+    /// відкрила Runs Sht-F12, повернулась на панелі — Prompt у Parent;
     /// `make` скінчився — Prompt лишається в Parent, бо Shell 1 не показано.
     #[test]
     fn сценарій_make_і_runs() {
@@ -1123,13 +1143,13 @@ mod tests {
             go
         }
 
-        /// Screen Shell layer на весь екран (`ShellLayer::show`): F2, Ctrl+[.
+        /// Screen Shell layer на весь екран (`ShellLayer::show`): F2, Ctl-[.
         fn show(&mut self, screen: ShellScreen) {
             self.shown = Some(screen);
             self.display.on_show();
         }
 
-        /// Ctrl+O, F1 (`ShellLayer::hide`).
+        /// Ctl-o, F1 (`ShellLayer::hide`).
         fn hide(&mut self) {
             self.shown = None;
             self.display.leave();
@@ -1139,6 +1159,7 @@ mod tests {
         fn here(&self) -> Back {
             match (self.shown, self.room.code) {
                 (Some(screen), _) => Back::Shell(screen),
+                (None, _) if let Some(screen) = self.display.in_strip() => Back::Code(CodeAt::Strip(screen)),
                 (None, CodeScreen::File) => FROM_EDITOR,
                 (None, CodeScreen::Panels { .. }) => FROM_PANELS,
             }
@@ -1160,7 +1181,7 @@ mod tests {
             self.apply(go)
         }
 
-        /// Ctrl+O чи F2 з Code layer на current screen.
+        /// Ctl-o чи F2 з Code layer на current screen.
         fn return_to_current(&mut self, current: ShellScreen) -> Go {
             let go = self.display.return_to_current(Some(current));
             self.apply(go)
@@ -1329,9 +1350,9 @@ mod tests {
         assert_eq!(looped(RUN5).1, Some(Place::Full));
     }
 
-    /// ST-10.1, «Ctrl+O»: зі strip з командою — strip у спокої, команда
-    /// жива, «людина пішла»; Ctrl+O чи F2 назад — команда на весь екран,
-    /// хоч би її рядки й влазили в strip (як у MC); Ctrl+O звідти — знову
+    /// ST-10.1, «Ctl-o»: зі strip з командою — strip у спокої, команда
+    /// жива, «людина пішла»; Ctl-o чи F2 назад — команда на весь екран,
+    /// хоч би її рядки й влазили в strip (як у MC); Ctl-o звідти — знову
     /// панелі, кінець — пауза на весь екран, клавіша — у Code layer.
     #[test]
     fn ctrl_o_і_назад() {
@@ -1345,7 +1366,7 @@ mod tests {
         assert_eq!(win.strip(), 1);
         assert_eq!(win.return_to_current(SHELL1), Go::Show(SHELL1));
         assert_eq!((win.place(), win.shown, win.input()), (Some(Place::Full), Some(SHELL1), Some(SHELL1)));
-        // Ctrl+O з повного екрана — панелі, strip у спокої; Ctrl+O знову —
+        // Ctl-o з повного екрана — панелі, strip у спокої; Ctl-o знову —
         // весь екран, а не strip.
         win.hide();
         assert_eq!((win.place(), win.strip(), win.input()), (Some(Place::Full), 1, None));
@@ -1370,7 +1391,7 @@ mod tests {
         assert_eq!(win.return_to_current(RUN5), Go::Show(RUN5));
     }
 
-    /// ST-4.4, ST-4.5: current screen став іншим — Ctrl+O веде на нього на
+    /// ST-4.4, ST-4.5: current screen став іншим — Ctl-o веде на нього на
     /// весь екран, а показ лишається; F2 зі strip на інший screen — команду
     /// потім видно на весь екран, і кінець повертає в Code layer.
     #[test]
@@ -1427,11 +1448,19 @@ mod tests {
         assert_eq!((win.place(), win.input(), win.strip()), (Some(Place::Strip { away: true }), None, 0));
         win.finish(RUN5, shown_end(true), lines(3));
         assert_eq!((win.place(), win.strip()), (Some(Place::StripPause), 3));
-        // Людина в strip іншої команди — її не висмикує.
+        // Людина в strip іншої команди — запуск, підготовлений на панелях,
+        // її не висмикує.
         let mut win = Win::new(PANELS, 30);
         win.launch(SHELL1, FROM_PANELS, lines(2));
-        assert_eq!(win.display.launch(RUN5, FROM_PANELS, FROM_PANELS, false, lines(1), None), Go::Stay);
+        let in_strip = Back::Code(CodeAt::Strip(SHELL1));
+        assert_eq!(win.display.launch(RUN5, FROM_PANELS, in_strip, false, lines(1), None), Go::Stay);
         assert_eq!((win.input(), win.strip()), (Some(SHELL1), 2));
+        // Запуск зі strip, у якому людина (F11 там), заміняє показ (ST-3.2,
+        // R-138).
+        let mut from_strip = Win::new(PANELS, 30);
+        from_strip.launch(SHELL1, FROM_PANELS, lines(2));
+        assert_eq!(from_strip.display.launch(RUN5, in_strip, in_strip, false, lines(1), None), Go::Strip);
+        assert_eq!(from_strip.display.showing().map(|showing| showing.screen), Some(RUN5));
         // Людина на весь екран у terminal показу — так само.
         win.frame(SHELL1, lines(20));
         assert_eq!(win.display.launch(RUN5, FROM_EDITOR, FROM_PANELS, false, lines(1), win.shown), Go::Stay);
@@ -1585,7 +1614,7 @@ mod tests {
 
     /// ST-10.1, «питання при нулі рядків»: людина пішла зі strip в Editor,
     /// Run спитав — strip займає рядок; набір — Editor, а не програмі;
-    /// Ctrl+O — terminal команди, клавіші програмі; після відповіді в Editor
+    /// Ctl-o — terminal команди, клавіші програмі; після відповіді в Editor
     /// знову нуль рядків. Так само без Command prompt під Panels.
     #[test]
     fn питання_при_нулі_рядків() {
@@ -1645,6 +1674,15 @@ mod tests {
         win.show(SHELL1);
         win.finish(RUN6, End { show: true, quiet: true }, lines(3));
         assert_eq!(win.display.showing(), None);
+        // Показ живої команди, з якої людина пішла на панелі, тихий Run не
+        // заміняє (ST-3.2); кінець самої команди — пауза в strip (ST-5.5).
+        let mut win = Win::new(PANELS, 30);
+        win.launch(SHELL1, FROM_PANELS, lines(3));
+        win.hide();
+        win.finish(RUN6, End { show: true, quiet: true }, lines(3));
+        assert_eq!(win.display.showing().map(|showing| (showing.screen, showing.place)), Some((SHELL1, Place::Strip { away: true })));
+        win.finish(SHELL1, shown_end(true), lines(3));
+        assert_eq!(win.place(), Some(Place::StripPause));
     }
 
     /// ST-7.3, ST-5.8 з правилами `Capture`: поки strip з командою, Prompt

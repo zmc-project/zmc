@@ -1,5 +1,6 @@
 //! Capability `Vfs` сесії (SPEC §38 SC-9.1): сервери й архіви хоста (P-8.4, B-045).
 
+use futures::{FutureExt as _, StreamExt as _};
 use mc_proto::convert;
 use mc_proto::opsbox_capnp::vfs;
 use mc_vfs::VfsPath;
@@ -15,18 +16,37 @@ impl vfs::Server for VfsImpl {
     ) -> Result<(), capnp::Error> {
         let params = params.get()?;
         let server = convert::read_server(params.get_server()?)?;
-        let password = params.get_has_password().then(|| convert::text(params.get_password()?)).transpose()?;
-        let trust = params.get_trust();
-        let ops = params.get_ops();
-        let connected = blocking(move || {
-            let connected = if ops {
-                mc_vfs::block_on(mc_vfs::ops::connect(&server, password, trust))
-            } else {
-                mc_vfs::block_on(mc_vfs::sftp::connect(&server, password, trust))
-            };
-            connected.map_err(mc_vfs::VfsError::Connect)
-        })
-        .await;
+        let (ops, asker) = (params.get_ops(), params.get_asker()?);
+        let (questions, mut asked) = futures::channel::mpsc::unbounded::<mc_vfs::ssh::Question>();
+        // Питання `ssh` — вікну, що підключається (P-5.4); вікно зникло —
+        // відмова.
+        let asking = async move {
+            while let Some(question) = asked.next().await {
+                let mut request = asker.ask_request();
+                request.get().set_prompt(question.prompt.as_str());
+                request.get().set_confirm(question.confirm);
+                let answer = request.send().promise.await.and_then(|reply| {
+                    let reply = reply.get()?;
+                    Ok(if reply.get_refused() { None } else { Some(convert::text(reply.get_answer()?)?) })
+                });
+                let _ = question.reply.send(answer.unwrap_or_default());
+            }
+        };
+        // Кинутий виклик (Esc) кидає й підключення в пулі: `ssh` гине, а не
+        // тримає машину під lock до свого таймауту (I-21.15a).
+        let (_wanted, dropped) = futures::channel::oneshot::channel::<()>();
+        let connecting = blocking(move || {
+            mc_vfs::block_on(async move {
+                let connect = async {
+                    if ops { mc_vfs::ops::connect(&server, questions).await } else { mc_vfs::sftp::connect(&server, &questions).await }
+                };
+                futures::select! {
+                    connected = std::pin::pin!(connect.fuse()) => connected,
+                    _ = dropped.fuse() => Err(mc_vfs::VfsError::Cancelled),
+                }
+            })
+        });
+        let (connected, ()) = futures::join!(connecting, asking);
         put_void(results.get().init_result(), connected);
         Ok(())
     }

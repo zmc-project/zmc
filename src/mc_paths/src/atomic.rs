@@ -31,6 +31,18 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(path, bytes, 0o600)
 }
 
+/// Новий службовий файл, якого ще нема (`O_EXCL`), з правами `mode`: ім'я
+/// займає той, хто створив файл першим (`.trashinfo` кошика, B-213). Файл є —
+/// `AlreadyExists`; невдалий запис прибирає створене.
+pub fn create_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
 /// Наявний файл — зі своїми правами, новий — з `new_mode`.
 fn write_with(path: &Path, bytes: &[u8], new_mode: u32) -> io::Result<()> {
     let path = follow_links(path);

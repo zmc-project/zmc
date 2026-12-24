@@ -67,6 +67,9 @@ pub struct Hub {
     unpacked: Mutex<HashMap<String, crate::valise::Files>>,
     /// Живі потоки сесій (і ті, де сесії ще нема).
     threads: AtomicUsize,
+    /// Повернення копій на місце, що йдуть (bigjob quit-debts QD-3.1): вихід
+    /// Opsbox чекає їх, і тимчасовий корінь не прибирається з-під них.
+    returns: AtomicUsize,
     /// Сесія вже була.
     had_session: AtomicBool,
     started: Instant,
@@ -88,13 +91,14 @@ pub fn hub() -> &'static Hub {
     HUB.get_or_init(|| Hub {
         sessions: Mutex::default(),
         ended: Mutex::default(),
-        // Номери не повторюються між запусками Opsbox: інакше `attach <id>`
+        // Номери не повторюються між запусками Opsbox: інакше вікно з номером
         // старого вікна потрапляв би в чужу сесію нового процесу
         // (codeReview261008 WGF #54). Молодші біти секунд Unix: номер
         // лишається коротким у списку сесій і в імені сокета команд.
         next_id: AtomicU64::new(first_session_id()),
         unpacked: Mutex::default(),
         threads: AtomicUsize::new(0),
+        returns: AtomicUsize::new(0),
         had_session: AtomicBool::new(false),
         started: Instant::now(),
         docs: OnceLock::new(),
@@ -229,6 +233,12 @@ impl Hub {
         self.threads.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// Повернення копій почалось; кінець — коли квиток кинуто (QD-3.1).
+    pub fn returning(&'static self) -> Returning {
+        self.returns.fetch_add(1, Ordering::SeqCst);
+        Returning(self)
+    }
+
     /// Потік документів запущено: його вхід.
     pub fn set_docs(&self, docs: UnboundedSender<(UnixStream, u64)>) {
         let _ = self.docs.set(docs);
@@ -239,11 +249,23 @@ impl Hub {
         self.docs.get().is_some_and(|docs| docs.unbounded_send((stream, session)).is_ok())
     }
 
-    /// Opsbox завершується, коли закрилась остання сесія (PRD §5) і жоден
-    /// потік сесії не живий; до першої сесії — за `FIRST_SESSION`.
+    /// Opsbox завершується, коли закрилась остання сесія (PRD §5), жоден
+    /// потік сесії не живий і жодна копія не повертається на місце (QD-3.1,
+    /// R-23); до першої сесії — за `FIRST_SESSION`.
     pub fn finished(&self) -> bool {
         self.threads.load(Ordering::SeqCst) == 0
+            && self.returns.load(Ordering::SeqCst) == 0
             && self.sessions.lock().is_ok_and(|sessions| sessions.is_empty())
             && (self.had_session.load(Ordering::Relaxed) || self.started.elapsed() > FIRST_SESSION)
+    }
+}
+
+/// Квиток повернення копій (`Hub::returning`): поки він живий, Opsbox не
+/// завершується.
+pub struct Returning(&'static Hub);
+
+impl Drop for Returning {
+    fn drop(&mut self) {
+        self.0.returns.fetch_sub(1, Ordering::SeqCst);
     }
 }

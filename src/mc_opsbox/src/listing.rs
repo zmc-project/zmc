@@ -17,6 +17,8 @@ pub struct Listing {
 }
 
 /// `read_dir` із `lstat` кожного запису (I-9.3), вільне місце, примітка.
+/// Каталог панелі — єдиний, хто оновлює знімок документа Markdown
+/// (`read_dir_shown`, MD-10.1).
 /// Блокує: викликати в пулі потоків.
 pub fn read(path: &VfsPath, follow_links: bool) -> Result<Listing, VfsError> {
     let path = match path {
@@ -24,7 +26,7 @@ pub fn read(path: &VfsPath, follow_links: bool) -> Result<Listing, VfsError> {
         other => other.clone(),
     };
     let (entries, free, notice) = mc_vfs::block_on(async {
-        let entries = mc_vfs::read_dir(&path).await?;
+        let entries = mc_vfs::read_dir_shown(&path).await?;
         let notice = match &path {
             VfsPath::Archive { file, .. } => mc_vfs::archive_index(file).await.ok().and_then(|(_, t)| t),
             _ => None,

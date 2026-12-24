@@ -30,13 +30,24 @@ pub struct TextMetrics {
     /// Скільки пристроєвих пікселів у логічному. Потрібен, щоб класти лінії
     /// на цілі пікселі.
     pub scale: f32,
+    /// Шрифт людини не моноширинний і замінений (I-4.4): попередження для
+    /// людини, а не лише в журнал (R-109).
+    pub warning: Option<String>,
+    /// З чого метрики збудовано: шрифт людини, шрифт за замовчуванням, кегль —
+    /// щоб перебудувати їх під інший масштаб (`with_scale`).
+    requested: (SharedString, SharedString, Pixels),
 }
 
 impl TextMetrics {
-    pub fn new(family: impl Into<SharedString>, font_size: Pixels, scale: f32, cx: &App) -> Self {
+    /// `default_family` — шрифт за замовчуванням ZMC, на який відкочується
+    /// немоноширинний шрифт людини (I-4.4); не моноширинний і він — вбудований
+    /// `Zed Plex Mono`.
+    pub fn new(family: impl Into<SharedString>, default_family: impl Into<SharedString>, font_size: Pixels, scale: f32, cx: &App) -> Self {
+        let (family, default_family) = (family.into(), default_family.into());
+        let requested = (family.clone(), default_family.clone(), font_size);
         // I-4.3: лігатури вимкнені — вони міняють advance і ламають колонки.
         let font = Font {
-            family: family.into(),
+            family,
             features: FontFeatures::disable_ligatures(),
             fallbacks: None,
             weight: FontWeight::NORMAL,
@@ -56,16 +67,16 @@ impl TextMetrics {
             let (min, max) = widths.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &w| (lo.min(w), hi.max(w)));
             (max - min) <= 1.0
         };
+        let mut warning = None;
         let font = if !check_mono(font_id) {
-            log::warn!("шрифт {:?} не моноширинний — відкат на Zed Plex Mono", font.family);
-            let fallback = Font {
-                family: "Zed Plex Mono".into(),
-                features: FontFeatures::disable_ligatures(),
-                fallbacks: None,
-                weight: FontWeight::NORMAL,
-                style: FontStyle::Normal,
-            };
+            let with_family = |family: SharedString| Font { family, ..font.clone() };
+            let mut fallback = with_family(default_family);
             font_id = text_system.resolve_font(&fallback);
+            if !check_mono(font_id) {
+                fallback = with_family("Zed Plex Mono".into());
+                font_id = text_system.resolve_font(&fallback);
+            }
+            warning = Some(format!("font \"{}\" is not monospaced; using \"{}\"", font.family, fallback.family));
             fallback
         } else {
             font
@@ -111,7 +122,16 @@ impl TextMetrics {
             line_height: device_ceil(ascent) + device_ceil(descent),
             line_thickness: px(thickness_device / scale),
             scale,
+            warning,
+            requested,
         }
+    }
+
+    /// Ті самі метрики під інший масштаб екрана: знакомісце, рядок і штрих
+    /// квантуються до пристроєвих пікселів, тож новий масштаб — нові метрики.
+    pub fn with_scale(&self, scale: f32, cx: &App) -> Self {
+        let (family, default_family, font_size) = self.requested.clone();
+        Self::new(family, default_family, font_size, scale, cx)
     }
 
     /// Кладе координату на цілий пристроєвий піксель: інакше лінія завтовшки
@@ -202,41 +222,9 @@ pub fn truncate_left(s: &str, columns: usize) -> String {
     out
 }
 
-/// Обрізає посередині: початок на половину ширини, `~`, кінець рядка
-/// (`str_trunc`, `lib/strutil/strutilutf8.c:866`; так само ріжуть поля
-/// `J_*_FIT`). Широкий символ не розривається, тож результат буває на
-/// знакомісце вужчий за `columns`.
+/// Обрізає посередині (`str_trunc` MC): `mc_textfile::column`.
 pub fn truncate_middle(s: &str, columns: usize) -> String {
-    let total = display_width(s);
-    if total <= columns {
-        return s.to_string();
-    }
-    if columns == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    let mut used = 0usize;
-    while let Some(&ch) = chars.peek() {
-        let w = char_width(ch);
-        if used + w > columns / 2 {
-            break;
-        }
-        out.push(ch);
-        used += w;
-        chars.next();
-    }
-    out.push('~');
-    // `utf8_tool_skip_chars_to (total - width + 1)` — лік іде від місця,
-    // де зупинився початок.
-    let skip = total - columns + 1;
-    let mut skipped = 0usize;
-    while skipped < skip {
-        let Some(ch) = chars.next() else { break };
-        skipped += char_width(ch);
-    }
-    out.extend(chars);
-    out
+    column::truncate_middle(s, columns)
 }
 
 /// Обрізає зліва з трьома крапками на початку (`str_term_trim`,
@@ -286,7 +274,12 @@ pub fn pad_left(s: &str, columns: usize) -> String {
 /// звіряти з сирцями; підсвічування літери — окремий крок.
 /// Підпис, розрізаний на частини навколо гарячої літери (`hotkey_new` MC):
 /// до неї, сама літера, після неї. Без `&` уся мітка — перша частина.
+/// У `&Cancel` гарячої літери нема: клавіша Cancel — Esc, а `Alt-c` у полі
+/// вводу — копіювання (DR-517); підпис у сирцях лишається дослівно як у MC.
 pub fn split_hotkey(label: &str) -> (String, Option<String>, String) {
+    if label == "&Cancel" {
+        return (strip_hotkey(label), None, String::new());
+    }
     let mut start = String::new();
     let mut chars = label.chars().peekable();
     while let Some(ch) = chars.next() {

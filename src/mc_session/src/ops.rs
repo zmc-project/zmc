@@ -13,6 +13,12 @@ use mc_proto::{convert, fileops};
 use mc_vfs::VfsPath;
 
 type Progresses = futures::channel::mpsc::UnboundedSender<Progress>;
+
+/// Скільки рядків переліку кінця (`Progress::Failed`) уже доставлено в
+/// канал ходу. Знімок операції несе перелік цілком (RM-1.4), тож приймач
+/// нового підключення того самого каналу пропускає вже доставлені рядки, а
+/// не подвоює їх (RM-1.5, R-102).
+pub type FailedSeen = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 type Requests = futures::channel::mpsc::UnboundedSender<OpAsk>;
 
 /// Питання операції для вікна (SPEC transitions TS-1.6): запит рушія з
@@ -51,7 +57,7 @@ impl Operations {
         requests: Requests,
     ) -> impl std::future::Future<Output = ()> + 'static {
         let (progress_fail, requests_fail) = (progress.clone(), requests.clone());
-        let (sink, finished) = Sink::client(progress, requests);
+        let (sink, finished) = Sink::client(progress, requests, Default::default());
         let mut request = self.client.copy_request();
         {
             let mut params = request.get();
@@ -70,9 +76,8 @@ impl Operations {
             params.set_sink(sink);
             convert::write_key(params.init_key(), crate::next_key());
         }
-        let (pipeline, promise) = request.ask_with();
+        let (pipeline, reply) = request.ask_with(|reply| reply.map(drop));
         let operation = pipeline.get_operation();
-        let reply = async move { promise.await.map(drop) };
         once(operation, reply, cancel, finished, fail_operation(progress_fail, requests_fail))
     }
 
@@ -85,7 +90,7 @@ impl Operations {
         requests: Requests,
     ) -> impl std::future::Future<Output = ()> + 'static {
         let (progress_fail, requests_fail) = (progress.clone(), requests.clone());
-        let (sink, finished) = Sink::client(progress, requests);
+        let (sink, finished) = Sink::client(progress, requests, Default::default());
         let mut request = self.client.delete_request();
         {
             let mut params = request.get();
@@ -96,9 +101,8 @@ impl Operations {
             params.set_sink(sink);
             convert::write_key(params.init_key(), crate::next_key());
         }
-        let (pipeline, promise) = request.ask_with();
+        let (pipeline, reply) = request.ask_with(|reply| reply.map(drop));
         let operation = pipeline.get_operation();
-        let reply = async move { promise.await.map(drop) };
         once(operation, reply, cancel, finished, fail_operation(progress_fail, requests_fail))
     }
 }
@@ -115,8 +119,9 @@ fn once(
     fail: Fail,
 ) -> impl std::future::Future<Output = ()> + 'static {
     let forget = OpHandle(operation.clone());
+    let driving = drive(operation, reply, cancel, finished, fail, false);
     async move {
-        drive(operation, reply, cancel, finished, fail, false).await;
+        driving.await;
         forget.forget().await;
     }
 }
@@ -127,8 +132,8 @@ pub struct OpHandle(operation::Client);
 
 impl OpHandle {
     /// Підсумок скінченої операції застосовано: Opsbox його забуває.
-    pub fn forget(&self) -> impl std::future::Future<Output = ()> + 'static + use<> {
-        crate::host::fire("forget", self.0.forget_request().ask())
+    pub fn forget(&self) -> crate::Reply<()> {
+        self.0.forget_request().ask(crate::host::fire("forget"))
     }
 }
 
@@ -136,7 +141,8 @@ impl OpHandle {
 /// (bigjob entities EN-10.2).
 pub enum OpStart {
     Copy { sources: Vec<VfsPath>, target: VfsPath, mode: Mode, masks: Masks, options: Options },
-    Delete { targets: Vec<VfsPath> },
+    /// `trash` — у кошик хоста, а не назовсім (B-213, DR-521).
+    Delete { targets: Vec<VfsPath>, trash: bool },
 }
 
 /// Дзеркало операції в сесії (EN-10, правило дзеркал §0.4): номер, кнопки
@@ -160,6 +166,8 @@ pub(crate) struct OpInner {
     /// Підсумок забуто вікном (PT-6.27, PT-12.27): `forget` іде на кожному
     /// підключенні, доки Opsbox його не прийняв.
     forgotten: std::cell::Cell<bool>,
+    /// Доставлені вікну рядки переліку кінця — за всіма підключеннями.
+    failed_seen: FailedSeen,
     cancel: Cancel,
     progress: Progresses,
     requests: Requests,
@@ -185,6 +193,7 @@ impl OpMirror {
             given_up: std::cell::Cell::new(false),
             operation: RefCell::new(None),
             forgotten: std::cell::Cell::new(false),
+            failed_seen: Default::default(),
             cancel: Cancel::new(),
             progress,
             requests,
@@ -228,7 +237,7 @@ impl OpMirror {
         &self.0.cancel
     }
 
-    /// Kill (Ctrl+X J, Abort) — лише прапорець (TS-1.7): є з'єднання —
+    /// Kill (Ctl-x j, Abort) — лише прапорець (TS-1.5): є з'єднання —
     /// кнопку переказує `drive`; нема — `drive` нового підключення шле
     /// `cancel` на старті. Відкрите питання закриває Opsbox.
     pub fn abort(&self) {
@@ -241,29 +250,24 @@ impl OpMirror {
     /// лишається, і дзеркало, яке тримає сесія, шле `forget` на першому
     /// підключенні, як Kill, Skip і Suspend (PT-6.3); дзеркало без номера —
     /// щойно знайшло свою операцію за ключем.
-    pub fn forget(&self) -> impl std::future::Future<Output = ()> + 'static + use<> {
+    pub fn forget(&self) -> crate::Reply<()> {
         self.0.forgotten.set(true);
         self.0.session.keep_forgetting(self);
         let operation = self.0.operation.borrow().clone();
-        let this = self.clone();
-        async move {
-            if let Some(operation) = operation {
-                this.forget_on(operation).await;
-            }
+        match operation {
+            Some(operation) => self.forget_on(operation),
+            None => crate::Reply::ready(()),
         }
     }
 
     /// `forget` на об'єкті `operation`: прийнятий — сесія дзеркала більше
     /// не тримає.
-    fn forget_on(&self, operation: operation::Client) -> impl std::future::Future<Output = ()> + 'static + use<> {
-        let sent = operation.forget_request().ask();
+    fn forget_on(&self, operation: operation::Client) -> crate::Reply<()> {
         let this = self.clone();
-        async move {
-            match sent.await {
-                Ok(_) => this.0.session.forgot(&this),
-                Err(err) => log::warn!("forget: {err}"),
-            }
-        }
+        operation.forget_request().ask(move |sent| match sent {
+            Ok(_) => this.0.session.forgot(&this),
+            Err(err) => log::warn!("forget: {err}"),
+        })
     }
 
     /// Звірка закінчила дзеркало без операції (не дійшло): забувати нічого.
@@ -285,7 +289,7 @@ impl OpMirror {
         // З'єднання фази: дзеркало підключається й під час переприв'язки
         // (TS-12.1).
         let operations = self.0.session.link_host().operations().clone();
-        let (operation, attached) = operations.attach_found(id, self.0.cancel.clone(), self.0.progress.clone(), self.0.requests.clone());
+        let (operation, attached) = operations.attach_found(id, self.0.cancel.clone(), self.0.progress.clone(), self.0.requests.clone(), self.0.failed_seen.clone());
         *self.0.operation.borrow_mut() = Some(operation.clone());
         if self.0.forgotten.get() {
             return Box::pin(self.forget_on(operation));
@@ -301,7 +305,7 @@ impl Operations {
     pub(crate) fn start(&self, start: OpStart, label: &str, background: bool, session: crate::Session) -> Started {
         let (mirror, progressed, asked) = OpMirror::new(None, crate::next_key(), session);
         let (progress_fail, requests_fail) = (mirror.0.progress.clone(), mirror.0.requests.clone());
-        let (sink, finished) = Sink::client(mirror.0.progress.clone(), mirror.0.requests.clone());
+        let (sink, finished) = Sink::client(mirror.0.progress.clone(), mirror.0.requests.clone(), mirror.0.failed_seen.clone());
         let (operation, id) = self.send(start, mirror.key(), sink, label, background);
         *mirror.0.operation.borrow_mut() = Some(operation.clone());
         let this = mirror.clone();
@@ -341,11 +345,10 @@ impl Operations {
                     params.set_background(background);
                     convert::write_key(params.init_key(), key);
                 }
-                let (pipeline, promise) = request.ask_with();
-                let operation = pipeline.get_operation();
-                (operation, Box::pin(async move { Ok(promise.await?.get()?.get_id()) }))
+                let (pipeline, id) = request.ask_with(|reply| Ok(reply?.get()?.get_id()));
+                (pipeline.get_operation(), Box::pin(id))
             }
-            OpStart::Delete { targets } => {
+            OpStart::Delete { targets, trash } => {
                 let mut request = self.client.delete_request();
                 {
                     let mut params = request.get();
@@ -356,11 +359,11 @@ impl Operations {
                     params.set_sink(sink);
                     params.set_label(label);
                     params.set_background(background);
+                    params.set_trash(trash);
                     convert::write_key(params.init_key(), key);
                 }
-                let (pipeline, promise) = request.ask_with();
-                let operation = pipeline.get_operation();
-                (operation, Box::pin(async move { Ok(promise.await?.get()?.get_id()) }))
+                let (pipeline, id) = request.ask_with(|reply| Ok(reply?.get()?.get_id()));
+                (pipeline.get_operation(), Box::pin(id))
             }
         }
     }
@@ -378,10 +381,11 @@ impl Operations {
         cancel: Cancel,
         progress: Progresses,
         requests: Requests,
+        seen: FailedSeen,
         on_id: impl FnOnce(u64) + 'static,
     ) -> impl std::future::Future<Output = (Driven, OpHandle)> + 'static {
         let (progress_fail, requests_fail) = (progress.clone(), requests.clone());
-        let (sink, finished) = Sink::client(progress, requests);
+        let (sink, finished) = Sink::client(progress, requests, seen);
         let (operation, id) = self.send(start, key, sink, "", false);
         let handle = OpHandle(operation.clone());
         let reply = async move {
@@ -395,16 +399,22 @@ impl Operations {
     /// Операцію `id` — цьому клієнтові знову (PT-6.4): як `attach`, але чим
     /// скінчилось — відповіддю; `Missing` — операції в сесії вже нема.
     /// Разом із кінцем — об'єкт операції для `forget`.
-    pub fn follow(&self, id: u64, cancel: Cancel, progress: Progresses, requests: Requests) -> impl std::future::Future<Output = (Driven, OpHandle)> + 'static {
+    pub fn follow(&self, id: u64, cancel: Cancel, progress: Progresses, requests: Requests, seen: FailedSeen) -> impl std::future::Future<Output = (Driven, OpHandle)> + 'static {
         let (progress_fail, requests_fail) = (progress.clone(), requests.clone());
-        let (sink, finished) = Sink::client(progress, requests);
+        let (sink, finished) = Sink::client(progress, requests, seen);
         let found = self.found(id, sink);
         let handle = OpHandle(found.object.clone());
         async move {
             let driven = match found.reply.await {
                 Ok(()) => drive(found.object, futures::future::pending(), cancel, finished, fail_operation(progress_fail, requests_fail), true).await,
                 Err(mc_vfs::VfsError::NotFound) => Driven::Missing,
-                Err(_) => Driven::Lost,
+                // Чекати наступного повернення — лише після обриву (CE-1.2);
+                // відмова Opsbox кінчає операцію з причиною.
+                Err(mc_vfs::VfsError::Lost(_)) => Driven::Lost,
+                Err(err) => {
+                    fail_operation(progress_fail, requests_fail)(err).await;
+                    Driven::Ended
+                }
             };
             (driven, handle)
         }
@@ -417,13 +427,11 @@ impl Operations {
         let mut request = self.client.attach_request();
         request.get().set_id(id);
         request.get().set_sink(sink);
-        let (pipeline, promise) = request.ask_with();
-        let object = pipeline.get_operation();
-        let reply = async move {
-            let reply = promise.await.map_err(crate::rpc_error)?;
+        let (pipeline, reply) = request.ask_with(|reply| {
+            let reply = reply.map_err(crate::call_error)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
-        };
-        crate::Found { object, reply: Box::pin(reply) }
+        });
+        crate::Found { object: pipeline.get_operation(), reply }
     }
 }
 
@@ -455,14 +463,14 @@ impl Operations {
     /// Операція сесії `id` — цьому вікну (повторне підключення,
     /// підхоплення, S-3.2): той самий контракт, що в `copy`.
     pub fn attach(&self, id: u64, cancel: Cancel, progress: Progresses, requests: Requests) -> impl std::future::Future<Output = ()> + 'static {
-        self.attach_found(id, cancel, progress, requests).1
+        self.attach_found(id, cancel, progress, requests, Default::default()).1
     }
 
     /// `attach` з об'єктом операції — одразу, конвеєром (PT-2.29): на ньому
     /// дзеркало шле `forget`.
-    fn attach_found(&self, id: u64, cancel: Cancel, progress: Progresses, requests: Requests) -> (operation::Client, impl std::future::Future<Output = ()> + 'static + use<>) {
+    fn attach_found(&self, id: u64, cancel: Cancel, progress: Progresses, requests: Requests, seen: FailedSeen) -> (operation::Client, impl std::future::Future<Output = ()> + 'static + use<>) {
         let (progress_fail, requests_fail) = (progress.clone(), requests.clone());
-        let (sink, finished) = Sink::client(progress, requests);
+        let (sink, finished) = Sink::client(progress, requests, seen);
         let found = self.found(id, sink);
         let object = found.object.clone();
         let attached = async move {
@@ -470,13 +478,19 @@ impl Operations {
                 Ok(()) => {
                     drive(found.object, futures::future::pending(), cancel, finished, fail_operation(progress_fail, requests_fail), true).await;
                 }
-                // Операція вже скінчилась: вікну — кінець.
+                // Opsbox операції не знає (перезапускався, підсумок уже
+                // забуто): як скінчилась — невідомо, тож кінець не вигадується
+                // успіхом, а з однією помилкою й причиною (R-620).
                 Err(mc_vfs::VfsError::NotFound) => {
-                    progress_fail.deliver(Progress::Finished { errors: 0, aborted: false });
+                    progress_fail.deliver(Progress::Failed { path: Default::default(), error: OPERATION_UNKNOWN.into() });
+                    progress_fail.deliver(Progress::Finished { errors: 1, aborted: false, skipped: false });
                 }
                 // Збій зв'язку: дзеркало підключить наступна переприв'язка
                 // (codeReview261012 R-04).
-                Err(_) => {}
+                Err(mc_vfs::VfsError::Lost(_)) => {}
+                // Відмова Opsbox — не обрив (CE-1.2): операція кінчається з
+                // причиною, а не чекає повернення, якого не буде.
+                Err(err) => fail_operation(progress_fail, requests_fail)(err).await,
             }
         };
         (object, attached)
@@ -484,18 +498,23 @@ impl Operations {
 }
 
 /// Виклик операції впав (старий Opsbox не знає методу, обрив): помилка —
-/// питанням вікна прогресу, далі операція закінчується з помилкою.
+/// питанням вікна прогресу, далі операція закінчується з помилкою. Повтор
+/// тут нічого не повторив би, тож кнопки — Skip і Abort (R-134).
 fn fail_operation(progress: Progresses, requests: Requests) -> Fail {
     Box::new(move |err| {
         Box::pin(async move {
             let (reply, answer) = futures::channel::oneshot::channel();
-            requests.deliver(OpAsk::Ask { request: LOCAL_ASK, ask: Request::Error { text: err.to_string(), reply } });
+            let ask = Request::Query { kind: mc_fileops::QueryKind::Failed, text: err.to_string(), reply };
+            requests.deliver(OpAsk::Ask { request: LOCAL_ASK, ask });
             // Вікна вже нема — операція однаково закінчується з помилкою.
-            let _ = answer.await;
-            progress.deliver(Progress::Finished { errors: 1, aborted: false });
+            let aborted = answer.await.is_ok_and(|answer| answer == 1);
+            progress.deliver(Progress::Finished { errors: 1, aborted, skipped: false });
         })
     })
 }
+
+/// Причина кінця операції, якої Opsbox уже не знає.
+const OPERATION_UNKNOWN: &str = "The operation is no longer known to Opsbox: how it ended is unknown";
 
 type Fail = Box<dyn FnOnce(mc_vfs::VfsError) -> futures::future::LocalBoxFuture<'static, ()>>;
 
@@ -515,9 +534,8 @@ impl Operations {
         let mut request = self.client.find_request();
         mc_proto::find::write_query(request.get().init_query(), query);
         request.get().set_sink(sink);
-        let (pipeline, promise) = request.ask_with();
+        let (pipeline, reply) = request.ask_with(|reply| reply.map(drop));
         let operation = pipeline.get_operation();
-        let reply = async move { promise.await.map(drop) };
         let fail: Fail = Box::new(move |err| {
             Box::pin(async move {
                 failed.deliver(mc_find::Found::Failed(err.to_string()));
@@ -559,14 +577,13 @@ impl Operations {
             fileops::write_compare_items(params.reborrow().init_items(items.len() as u32), items);
             params.set_sink(sink);
         }
-        let (pipeline, promise) = request.ask_with();
+        let (pipeline, reply) = request.ask_with(|reply| reply.map(drop));
         let operation = pipeline.get_operation();
-        let reply = async move { promise.await.map(drop) };
         let failed = outcome.clone();
         let fail: Fail = Box::new(move |err| {
             Box::pin(async move {
                 failed.borrow_mut().get_or_insert(mc_fileops::Compared::Failed(err));
-                progress.deliver(Progress::Finished { errors: 0, aborted: false });
+                progress.deliver(Progress::Finished { errors: 0, aborted: false, skipped: false });
             })
         });
         let driving = drive(operation, reply, cancel, finished, fail, false);
@@ -590,7 +607,7 @@ impl CompareSink {
     fn finish(&self, outcome: mc_fileops::Compared) {
         let aborted = matches!(outcome, mc_fileops::Compared::Cancelled);
         self.outcome.borrow_mut().get_or_insert(outcome);
-        self.progress.deliver(Progress::Finished { errors: 0, aborted });
+        self.progress.deliver(Progress::Finished { errors: 0, aborted, skipped: false });
         if let Some(done) = self.done.borrow_mut().take() {
             // Той, хто чекав кінця, уже не чекає.
             let _ = done.send(());
@@ -701,35 +718,70 @@ impl schema::find_sink::Server for FindSink {
 /// `mirrored` — операція з дзеркалом сесії: обрив її не кінчає (§0.4, п. 2),
 /// дзеркало підключить переприв'язка, тож збій зв'язку — тихий вихід
 /// (codeReview261012 R-04).
-async fn drive(
+fn drive(
+    operation: operation::Client,
+    reply: impl std::future::Future<Output = Result<(), capnp::Error>> + 'static,
+    cancel: Cancel,
+    finished: futures::channel::oneshot::Receiver<()>,
+    fail: Fail,
+    mirrored: bool,
+) -> impl std::future::Future<Output = Driven> + 'static {
+    let (tx, changes) = futures::channel::mpsc::unbounded();
+    cancel.set_notify(tx);
+    // Стан кнопок — з `cancel` на кожному підключенні (PT-6.3, TS-1.5):
+    // Kill, Skip і Suspend, натиснуті без з'єднання, сповіщення не мали
+    // (codeReview261012 R-06). Призупинення шлеться завжди: виклик
+    // ідемпотентний, а в підхопленої операції прапорець — стан Opsbox.
+    // Запити — у виклику, по черзі на тому самому об'єкті.
+    let suspended = cancel.is_suspended();
+    let mut buttons = Vec::new();
+    if cancel.is_cancelled() {
+        buttons.push(op_cancel(&operation));
+    } else {
+        if cancel.take_skip() {
+            buttons.push(op_skip(&operation));
+        }
+        buttons.push(op_suspend(&operation, suspended).map(drop));
+    }
+    let buttons = crate::Reply::all(buttons);
+    drive_on(operation, reply, cancel, finished, fail, mirrored, changes, suspended, buttons)
+}
+
+/// Kill операції: відповідь нікому не потрібна.
+fn op_cancel(operation: &operation::Client) -> crate::Reply<()> {
+    operation.cancel_request().ask(|_| ())
+}
+
+/// Skip операції.
+fn op_skip(operation: &operation::Client) -> crate::Reply<()> {
+    operation.skip_request().ask(|_| ())
+}
+
+/// Suspend операції: помилка — чи з'єднання ще живе.
+fn op_suspend(operation: &operation::Client, on: bool) -> crate::Reply<capnp::Result<()>> {
+    let mut request = operation.suspend_request();
+    request.get().set_on(on);
+    request.ask(|reply| reply.map(drop))
+}
+
+/// Ведення операції після запитів стану кнопок (`drive`).
+#[allow(clippy::too_many_arguments)]
+async fn drive_on(
     operation: operation::Client,
     reply: impl std::future::Future<Output = Result<(), capnp::Error>>,
     cancel: Cancel,
     finished: futures::channel::oneshot::Receiver<()>,
     fail: Fail,
     mirrored: bool,
+    mut changes: futures::channel::mpsc::UnboundedReceiver<()>,
+    mut suspended: bool,
+    buttons: crate::Reply<Vec<()>>,
 ) -> Driven {
     use futures::FutureExt as _;
-    let (tx, mut changes) = futures::channel::mpsc::unbounded();
-    cancel.set_notify(tx);
     let mut finished = finished;
     let reply = reply.fuse();
     futures::pin_mut!(reply);
-    // Стан кнопок — з `cancel` на кожному підключенні (PT-6.3, TS-1.5):
-    // Kill, Skip і Suspend, натиснуті без з'єднання, сповіщення не мали
-    // (codeReview261012 R-06). Призупинення шлеться завжди: виклик
-    // ідемпотентний, а в підхопленої операції прапорець — стан Opsbox.
-    let mut suspended = cancel.is_suspended();
-    if cancel.is_cancelled() {
-        let _ = operation.cancel_request().ask().await;
-    } else {
-        if cancel.take_skip() {
-            let _ = operation.skip_request().ask().await;
-        }
-        let mut request = operation.suspend_request();
-        request.get().set_on(suspended);
-        let _ = request.ask().await;
-    }
+    buttons.await;
     loop {
         futures::select! {
             done = finished => {
@@ -739,20 +791,17 @@ async fn drive(
                     use futures::future::FusedFuture as _;
                     let replied = if reply.is_terminated() { Ok(()) } else { reply.await };
                     let err = match replied {
-                        Err(err) if mirrored && err.kind == capnp::ErrorKind::Disconnected => return Driven::Lost,
-                        Err(err) => crate::rpc_error(err),
+                        Err(err) if mirrored && crate::is_lost(&err) => return Driven::Lost,
+                        Err(err) => crate::call_error(err),
                         Ok(()) => {
                             // Приймач кинуто: чи з'єднання ще живе, каже той
                             // самий стан призупинення — він операції нічого
                             // не міняє.
-                            if mirrored {
-                                let mut request = operation.suspend_request();
-                                request.get().set_on(suspended);
-                                if let Err(err) = request.ask().await
-                                    && err.kind == capnp::ErrorKind::Disconnected
-                                {
-                                    return Driven::Lost;
-                                }
+                            if mirrored
+                                && let Err(err) = op_suspend(&operation, suspended).await
+                                && crate::is_lost(&err)
+                            {
+                                return Driven::Lost;
                             }
                             mc_vfs::VfsError::Protocol("operation lost".into())
                         }
@@ -765,10 +814,10 @@ async fn drive(
                 if let Err(err) = replied {
                     // Обрив між запуском і відповіддю: дзеркало без номера
                     // знайде свою операцію за ключем на поверненні (PT-6.2).
-                    if mirrored && err.kind == capnp::ErrorKind::Disconnected {
+                    if mirrored && crate::is_lost(&err) {
                         return Driven::Lost;
                     }
-                    fail(crate::rpc_error(err)).await;
+                    fail(crate::call_error(err)).await;
                     return Driven::Ended;
                 }
             }
@@ -779,17 +828,15 @@ async fn drive(
                 }
                 if cancel.is_cancelled() {
                     // Керування операцією, якої в таборі вже нема, — нічим.
-                    let _ = operation.cancel_request().ask().await;
+                    op_cancel(&operation).await;
                     continue;
                 }
                 if cancel.take_skip() {
-                    let _ = operation.skip_request().ask().await;
+                    op_skip(&operation).await;
                 }
                 if cancel.is_suspended() != suspended {
                     suspended = cancel.is_suspended();
-                    let mut request = operation.suspend_request();
-                    request.get().set_on(suspended);
-                    let _ = request.ask().await;
+                    let _ = op_suspend(&operation, suspended).await;
                 }
             }
         }
@@ -801,12 +848,18 @@ struct Sink {
     progress: Progresses,
     requests: Requests,
     finished: RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+    /// Доставлені в канал рядки переліку — за всіма підключеннями.
+    seen: FailedSeen,
+    /// Рядки переліку, що прийшли цьому приймачеві.
+    failed_here: std::cell::Cell<usize>,
 }
 
 impl Sink {
-    fn client(progress: Progresses, requests: Requests) -> (operation_sink::Client, futures::channel::oneshot::Receiver<()>) {
+    fn client(progress: Progresses, requests: Requests, seen: FailedSeen) -> (operation_sink::Client, futures::channel::oneshot::Receiver<()>) {
         let (tx, rx) = futures::channel::oneshot::channel();
         let sink = Sink {
+            seen,
+            failed_here: std::cell::Cell::new(0),
             progress,
             requests,
             finished: RefCell::new(Some(tx)),
@@ -818,6 +871,15 @@ impl Sink {
 impl operation_sink::Server for Sink {
     async fn progress(self: capnp::capability::Rc<Self>, params: operation_sink::ProgressParams) -> Result<(), capnp::Error> {
         let event = fileops::read_progress(params.get()?.get_event()?)?;
+        if matches!(event, Progress::Failed { .. }) {
+            use std::sync::atomic::Ordering;
+            let nth = self.failed_here.get() + 1;
+            self.failed_here.set(nth);
+            if nth <= self.seen.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.seen.store(nth, Ordering::SeqCst);
+        }
         let done = matches!(event, Progress::Finished { .. });
         self.progress.deliver(event);
         if done && let Some(tx) = self.finished.borrow_mut().take() {

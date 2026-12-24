@@ -1,5 +1,5 @@
 //! Клієнт lscode (bigjob lscode): запуск процесу на хості табору крейтом
-//! `lsp` Zed через міст `zmc-ssh-mux`, `initialize` зі станом індексу,
+//! `lsp` Zed своїм процесом чи через `ssh`, `initialize` зі станом індексу,
 //! хід індексації. Без `Project` і `LspStore` Zed.
 
 pub mod client;

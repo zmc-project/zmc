@@ -72,9 +72,10 @@ pub(crate) fn history_place(
 
 impl McShell {
     /// Відкриває історію як `history_show`: `items` — від старих до свіжих.
-    /// `current` — запис, до якого дійшли Alt+P / Alt+N (`hd->current`):
+    /// `current` — запис, до якого дійшли Alt-p / Alt-n (`hd->current`):
     /// він і підсвічений; без нього — найсвіжіший.
     /// Вибраний рядок (чи клавіша над ним) — у `then` разом з його текстом.
+    /// Список історії; `then` отримує вибраний рядок і його номер у `items`.
     pub(crate) fn show_history(
         &mut self,
         title: &'static str,
@@ -109,9 +110,13 @@ impl McShell {
         let top = selected.saturating_sub(place.lines().saturating_sub(1));
         let names = items.clone();
         let mut chooser = crate::chooser::ChooserDialog::new(title, items, move |this, end, window, cx| {
-            let chosen = match end {
-                crate::chooser::ChooserEnd::Chosen(index) | crate::chooser::ChooserEnd::Key(_, index) => names.get(index).cloned().unwrap_or_default(),
-                crate::chooser::ChooserEnd::Cancelled => String::new(),
+            // Номер — у порядку `items` викликача, хоч би як список лежав на
+            // екрані: шлях за номером, а не розбором показаного (PF-1.2).
+            let original = |index: usize| if above { index } else { newest.saturating_sub(index) };
+            let (end, chosen) = match end {
+                crate::chooser::ChooserEnd::Chosen(index) => (crate::chooser::ChooserEnd::Chosen(original(index)), names.get(index).cloned().unwrap_or_default()),
+                crate::chooser::ChooserEnd::Key(key, index) => (crate::chooser::ChooserEnd::Key(key, original(index)), names.get(index).cloned().unwrap_or_default()),
+                crate::chooser::ChooserEnd::Cancelled => (end, String::new()),
             };
             then(this, end, chosen, window, cx);
         })

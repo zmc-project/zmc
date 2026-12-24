@@ -164,8 +164,10 @@ impl McShell {
     pub(crate) fn find(&mut self, _: &Find, _w: &mut Window, cx: &mut Context<Self>) {
         let options = self.conf.config().find.clone();
         self.show_dialog(FindSetup {
-            // `in_start_dir` без історії — `.`, тобто каталог панелі.
-            start: self.history_input(".", FIND_WIDTH, "start"),
+            // `in_start_dir` — останній запис історії (`INPUT_LAST_TEXT`,
+            // `find.c:205`, R-88); без історії поле порожнє, а порожнє — це
+            // `.`, каталог панелі (`find.c:783`).
+            start: self.history_input("", FIND_WIDTH, "start").last_text(),
             ignore: self.history_input(options.ignore_dirs.clone(), FIND_WIDTH, "ignoredirs"),
             name: self.history_input("", 30, "name").last_text(),
             content: self.history_input("", 30, "mc.shared.search").last_text(),
@@ -184,7 +186,7 @@ impl McShell {
         // Початковий каталог з хибною адресою — помилка, діалог лишається, а
         // не пошук у каталозі панелі (codeReview260929 #82).
         let start = setup.start.value().trim().to_string();
-        let start = if start == "." { Ok(cwd.clone()) } else { self.resolve_user_path(&start, &cwd, crate::paths::Absolute::Local) };
+        let start = if start.is_empty() || start == "." { Ok(cwd.clone()) } else { self.resolve_user_path(&start, &cwd, crate::paths::Absolute::Local) };
         let start = match start {
             Ok(start) => start,
             Err(bad) => {
@@ -378,13 +380,13 @@ impl FindResults {
         self.top = crate::modal::listbox_top(self.top, self.selected, rows.max(1));
     }
 
-    fn selected_file(&self) -> Option<mc_vfs::VfsPath> {
-        self.rows
-            .get(self.selected)?
-            .hit
-            .as_ref()
-            .filter(|hit| !hit.is_dir)
-            .map(mc_find::Hit::path)
+    /// Знахідка-файл під виділенням і, для пошуку за вмістом, рядок збігу:
+    /// файл відкривається на ньому, як `find_do_view_edit` (`find.c:1403`,
+    /// R-215).
+    fn selected_hit(&self) -> Option<(mc_vfs::VfsPath, Option<crate::open::At>)> {
+        let hit = self.rows.get(self.selected)?.hit.as_ref().filter(|hit| !hit.is_dir)?;
+        let at = hit.line.map(|line| crate::open::At::Caret(mc_textfile::place::FilePlace::line_start(line.saturating_sub(1) as u64)));
+        Some((hit.path(), at))
     }
 }
 
@@ -434,7 +436,8 @@ impl McShell {
         // треба: сесію перевірено тут, далі — фоновим викликом.
         if self.session_ready(cx) {
             let cancel = cancel.clone();
-            self.call_result(crate::targets::Target::Modal(ticket), crate::call::Call::background(), move |host| async move { host.operations().find(&query, cancel, tx).await }, |_, _, _| {}, cx);
+            // Збій пошуку приходить у вікно знахідкою `Failed`.
+            self.call(crate::targets::Target::Modal(ticket), crate::call::Call::background(), move |host| async move { crate::call::in_reply(host.operations().find(&query, cancel, tx)).await }, |_, _, _| {}, cx);
         }
 
         cx.spawn(async move |this, cx| {
@@ -485,8 +488,12 @@ impl McShell {
     }
 
     /// Файл під виділенням у результатах — для F3/F4.
-    pub(crate) fn find_results_file(&self) -> Option<mc_vfs::VfsPath> {
-        self.modals.top_as::<FindResults>()?.selected_file()
+    /// Вікно результатів Find нагорі (`Some`) і що під виділенням: знахідка-файл
+    /// з рядком збігу, якщо пошук ішов за вмістом, чи нічого (рядок
+    /// каталогу, знахідка-каталог, порожній список — `MSG_NOT_HANDLED`, R-69).
+    pub(crate) fn find_results_pick(&self) -> Option<Option<(mc_vfs::VfsPath, Option<crate::open::At>)>> {
+        let results = self.modals.top_as::<FindResults>()?;
+        Some(results.selected_hit())
     }
 
     /// Enter у результатах (`Chdir`): рядок каталогу — у каталог, знахідка —
@@ -556,7 +563,7 @@ impl crate::dialog::Dialog for FindResults {
 
     /// Стрілки й сторінкові клавіші списку (`WListbox`): сторінка — висота
     /// списку без рядка.
-    fn key(&mut self, keystroke: &gpui::Keystroke, _: &mut DialogCx) -> DialogKey {
+    fn list_key(&mut self, _: WidgetId, keystroke: &gpui::Keystroke, _: &mut DialogCx) -> DialogKey {
         let rows = self.visible.get();
         let page = rows.saturating_sub(1).max(1) as isize;
         match keystroke.key.as_str() {

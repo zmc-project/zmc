@@ -204,7 +204,7 @@ impl AdvChown {
         }
     }
 
-    /// `advanced_chown_callback`: Alt / Ctrl + r, w, x — стовпчик для всіх
+    /// `advanced_chown_callback`: Alt / Ctl + r, w, x — стовпчик для всіх
     /// трьох класів.
     fn toggle_column(&mut self, parm: u32, column: usize) {
         let value = if self.x_toggle & (1 << parm) != 0 { b'-' } else { b'+' };
@@ -367,23 +367,37 @@ impl McShell {
             self.achown_finish(cx);
             return;
         };
-        self.call_result(self.link_target(), crate::call::Call::action().wait(),
-            // Списки — користувачі й групи тієї машини, де лежить файл.
-            // Вузол і таблиці конвеєром — одне очікування (PT-6.17).
-            move |host| {
-                let mc_session::Found { object, reply } = host.files().node(&path, true);
-                let tables = object.owner_tables();
-                async move {
-                    let (meta, tables) = futures::join!(reply, tables);
-                    (meta.ok(), tables.unwrap_or_else(|err| {
-                        log::warn!("owner tables: {err}");
-                        Default::default()
-                    }))
-                }
+        // Сесії нема — решту черги не оброблено: команда перервана, і
+        // позначки лишаються для повтору (SO-5.3, R-272).
+        let Some(host) = self.quiet() else {
+            self.attrs_abort();
+            self.achown_finish(cx);
+            return;
+        };
+        // Списки — користувачі й групи тієї машини, де лежить файл. Вузол і
+        // таблиці конвеєром — одне очікування (PT-6.17); заглушка з кінцем
+        // на Esc (R-254).
+        let mc_session::Found { object, reply } = host.files().node(&path, true);
+        let tables = object.owner_tables();
+        let read = async move {
+            let (meta, tables) = futures::join!(reply, tables);
+            (meta.ok(), tables.unwrap_or_else(|err| {
+                log::warn!("owner tables: {err}");
+                Default::default()
+            }))
+        };
+        self.wait_for(Some(self.link_target()), "Waiting for the host", read,
+            |this, cx| {
+                this.attrs_abort();
+                this.achown_finish(cx);
             },
             move |this, (meta, (users, groups)), cx| {
                 // `mc_stat`: не вдалося — кінець, як у MC.
                 let Some(meta) = meta else {
+                    // Решту черги не оброблено: кінець лишає позначки
+                    // (SO-5.3, R-197).
+                    this.attrs_error();
+                    this.attrs_abort();
                     this.achown_finish(cx);
                     return;
                 };
@@ -540,7 +554,7 @@ impl crate::dialog::Dialog for AdvChown {
     /// Відкритий список власника — вкладений рівень (окремий діалог MC):
     /// Esc закриває лише його.
     fn escape(&mut self) -> Escape {
-        if self.list.take().is_some() { Escape::Back } else { Escape::Close }
+        if self.list.take().is_some() { Escape::Back(None) } else { Escape::Close }
     }
 
     fn pressed(&mut self, id: WidgetId, _: &mut crate::dialog::DialogCx) -> DialogKey {
@@ -589,6 +603,11 @@ impl crate::dialog::Dialog for AdvChown {
     fn action(&mut self, action: &dyn gpui::Action, cx: &mut crate::dialog::DialogCx) -> DialogKey {
         self.sync_focus(cx);
         let any = action.as_any();
+        // Відкритий список — вкладений рівень: Tab і Sht-Tab фокуса з нього
+        // не забирають, як у MC список закривається раніше (R-258).
+        if self.list.is_some() && (any.is::<crate::DialogNext>() || any.is::<crate::DialogPrev>()) {
+            return DialogKey::Taken;
+        }
         let (ok, toggle) = (any.is::<DialogOk>(), any.is::<DialogToggle>());
         if !ok && !toggle {
             return DialogKey::Pass;
@@ -617,6 +636,10 @@ impl crate::dialog::Dialog for AdvChown {
     /// Кнопка прав — фокус і знак під мишею; кнопка власника чи групи —
     /// фокус і список, як пробіл.
     fn click_at(&mut self, part: usize, column: usize, cx: &mut crate::dialog::DialogCx) -> DialogKey {
+        // Клік поза відкритим списком спершу закриває його без вибору (R-258).
+        if self.list.is_some() {
+            self.close_list(false, None);
+        }
         if part == A_OWNER || part == A_GROUP {
             self.focus_widget(part);
             self.open_list(part == A_OWNER);
@@ -804,7 +827,7 @@ mod tests {
             outcome: Outcome::Cancel,
         };
         dialog.open_list(true);
-        assert_eq!(dialog.escape(), Escape::Back);
+        assert_eq!(dialog.escape(), Escape::Back(None));
         assert!(dialog.list.is_none());
         assert_eq!(dialog.escape(), Escape::Close);
     }

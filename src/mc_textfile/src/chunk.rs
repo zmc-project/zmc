@@ -90,7 +90,7 @@ impl ByteCount {
 
     /// Чи починає байт знак: в UTF-8 — усі, крім продовжень 0x80–0xBF, в
     /// однобайтовій сторінці — кожен.
-    fn starts_char(self, b: u8) -> bool {
+    pub fn starts_char(self, b: u8) -> bool {
         match self {
             Self::Utf8 => !matches!(b, 0x80..=0xBF),
             Self::SingleByte => true,

@@ -91,25 +91,17 @@ enum WriteMode {
   append @1;
   # Докачати: джерело — від довжини цілі (`WriteStart.offset`).
   resume @2;
+  # Нова ціль: ім'я вже зайняте — відмова `alreadyExists`, наявного не
+  # чіпає (`O_EXCL`; ціль у каталозі, який створила операція).
+  create @3;
 }
 
 # Помилка виклику (P-5.6): вид — як `mc_vfs::VfsError`.
 struct Error {
   kind @0 :ErrorKind;
   message @1 :Text;
-  # Для `connect`: чого бракує підключенню — питання до людини в Pult.
-  connect @2 :ConnectKind;
-  # Відбитки невідомого ключа машини (`unknownHost`).
-  fingerprints @3 :List(Text);
   # Для `tooLarge`: розмір файла в байтах (PT-2.36).
-  size @4 :UInt64;
-}
-
-enum ConnectKind {
-  network @0;
-  unknownHost @1;
-  hostKeyChanged @2;
-  authFailed @3;
+  size @2 :UInt64;
 }
 
 enum ErrorKind {
@@ -134,6 +126,8 @@ enum ErrorKind {
   tooLarge @13;
   # Chat відкритий у Claude Code (PT-6.28).
   live @14;
+  # Підключенню потрібна людина, а питати було нікого (`mc_vfs::ssh`).
+  connectAsks @15;
 }
 
 # Результат виклику: значення або помилка (P-5.6).
@@ -466,6 +460,10 @@ struct Saved {
     # «The file has been modified in the meantime. Save anyway?»
     modified @2 :Void;
   }
+  # Пункти цієї сесії, зняті записом: Save As перевів пункт на місце, де вже
+  # стояв інший пункт сесії, і той знято (EK-1.3). Вікно закриває їхні екрани
+  # за номером. Запис на своє місце — порожньо.
+  dropped @3 :List(UInt64);
 }
 
 # Відкритий документ (P-6.3). Правки й запис — методи одного об'єкта:
@@ -483,7 +481,10 @@ interface Document {
   saveAs @2 (path :VfsPath, lineBreaks :UInt8, options :SaveOptions, listener :DocumentListener, text :ByteSink)
     -> (result :Result(Saved));
   # Кодова сторінка файла відтепер ("" — UTF-8); текст міняють правки.
-  setCharset @3 (name :Text) -> ();
+  # Незмінений документ — той самий файл, прочитаний новою сторінкою.
+  # Невідома назва чи байти, що новою сторінкою не складаються, — помилка,
+  # і формат документа лишається тим самим.
+  setCharset @3 (name :Text) -> (result :Result(Void));
   # Переноси для наступних записів.
   setLineBreaks @4 (lineBreaks :UInt8) -> ();
   # Undo (Redo — `redo`) історії документа (DJ-3.2): правки — іншим
@@ -549,6 +550,10 @@ struct Viewed {
   # У буфері є незбережене: «M» перегляду над знімком (SPEC instant-open
   # FO-4.4) — ознака документа, а не буфера вигляду.
   modified @3 :Bool;
+  # Сторінка документа (`buffered`): знімок у ній закодовано, і вікно над
+  # ним декодується нею, а не сторінкою, яку дав би його текст (SPEC
+  # instant-open FO-2.3, FO-11.2); порожня — UTF-8.
+  codepage @4 :Text;
 }
 
 # Як показано файл пункту списку сесії (bigjob screen-cache EK-1.2).
@@ -619,10 +624,12 @@ struct Progress {
       path @9 :Data;
       error @10 :Text;
     }
-    # Кінець: помилки й «перервано» — підсумок рушія, а не прапорець вікна.
+    # Кінець: помилки й «перервано» — підсумок рушія, а не прапорець вікна;
+    # `skipped` — якийсь запис свідомо пропущено: позначки лишаються (TA-5.3).
     finished :group {
       errors @11 :UInt64;
       aborted @12 :Bool;
+      skipped @13 :Bool;
     }
   }
 }
@@ -684,12 +691,11 @@ interface Operation {
   forget @3 () -> ();
 }
 
-# Питання Opsbox до людини (P-5.4).
+# Питання `ssh` табору до людини (P-5.4).
 interface Asker {
-  # Невідомий ключ машини: `true` — довіряти.
-  trustHostKey @0 (host :Text, fingerprint :Text) -> (trust :Bool);
-  # Пароль; порожня відповідь — людина відмовилась.
-  password @1 (prompt :Text) -> (password :Text);
+  # `prompt` — як його склав `ssh`; `confirm` — відповідь «так» чи «ні»
+  # (незнайомий ключ машини), а не таємниця. `refused` — людина відмовилась.
+  ask @0 (prompt :Text, confirm :Bool) -> (answer :Text, refused :Bool);
 }
 
 # Приймач змін каталогу панелі (P-6.1).
@@ -706,7 +712,7 @@ interface Watch {}
 # --- Термінал (P-6.4) --------------------------------------------------------
 
 # --- Claude Code (doc/SPEC-zmc.md §31) -------------------
-# Агент — `claude` у Shell screen; табір лише знає, що Claude Code має на
+# Агент — `claude` на Run screen (chat screen, CS-4.1, SH-14.4); табір лише знає, що Claude Code має на
 # хості, і переносить chats за проєктом (CS-7).
 
 # Chat термінального Claude Code на хості (DR-129); `chat` — його об'єкт
@@ -792,11 +798,20 @@ interface Runner {
   # (SPEC §43.4): однаково в Prompt і в діалогах. Parent не стартував —
   # `notStarted`, не відповів — `io` (PT-4.1).
   environment @5 () -> (result :Result(Environment));
-  # Чи рядок повний (shell-layer SL-5.6): неповний лишається в Prompt.
-  # Parent не стартував — `notStarted` (PT-4.1).
+  # Розбір рядка з Prompt (shell-layer SL-5.6, prompt-commitment PC-4):
+  # розширення історії й повнота — від bash Parent. Parent не стартував —
+  # `notStarted` (PT-4.1).
   parse @6 (line :Text) -> (result :Result(Parsed));
-  # Runs закрито (SL-10.2): Run'ам, що працюють, — SIGHUP, скінчені — забуто.
-  closeRuns @7 () -> ();
+  # Runs закрито (SL-10.2): Run'ам, що працюють, — SIGHUP, скінчені — забуто;
+  # `keep` — Run'и не з Prompt, що працюють: їх закриття Runs не чіпає
+  # (SL-10.3).
+  closeRuns @7 (keep :List(UInt64)) -> ();
+  # Скінчені Run'и `ids` вікно відпустило (SL-10.3: Runs закритий) — забути
+  # разом із файлами виводу.
+  forget @8 (ids :List(UInt64)) -> ();
+  # Новий бюджет виводу Runs (SH-4.8, RM-2.4): людина змінила `log_size`;
+  # понад нього найстаріші скінчені Runs забуваються одразу.
+  setLogLimit @9 (logLimit :UInt64) -> ();
 }
 
 # Запущений Run (OP-8.10: помилка запуску — структурна, у `Result`).
@@ -815,9 +830,14 @@ struct Environment {
   vars @0 :List(EnvVar);
 }
 
-# Повнота рядка (`Runner.parse`).
+# Розбір рядка (`Runner.parse`, PC-4.2): `line` — рядок після розширення
+# історії; `print` — `:p`, лише показати; непорожній `failure` — розширення
+# не вдалось, текст bash (решта тоді не має значення).
 struct Parsed {
   complete @0 :Bool;
+  line @1 :Text;
+  print @2 :Bool;
+  failure @3 :Text;
 }
 
 # Відповідь командного приймача Pult.
@@ -863,8 +883,13 @@ interface Run {
   attach @3 (sink :ScreenSink, palette :Palette) -> ();
   # Полотно закрито, Run працює далі.
   release @4 () -> ();
-  # Логічні рядки виводу з SGR (SH-4.7); `total` — скільки їх усього.
-  lines @5 (from :UInt32, count :UInt32) -> (lines :List(Data), total :UInt32);
+  # Логічні рядки виводу з SGR (SH-4.7) з номерами `from..from + count`, що
+  # ще є: `first..end` — номери, що є; перший повернутий — `max(from, first)`.
+  # Поки Run працює, номери — наскрізні емулятора; скінчений — рядки файла
+  # виводу від 0, і знімок полотна — у тих самих номерах (DR-431).
+  lines @5 (from :UInt64, count :UInt32) -> (lines :List(Data), first :UInt64, end :UInt64);
+  # Нова мітка chat (`RunInfo.chat`): проєкт chat перейменовано (PJ-1.4).
+  relabel @6 (chat :Text) -> ();
 }
 
 interface RunSink {
@@ -907,6 +932,9 @@ struct RunInfo {
   chat @13 :Text;
   # Ключ запиту `run` (PT-2.13): запуск, що чекає, знаходить за ним свій Run.
   key @14 :RequestKey;
+  # Змінене без вікна (S-2.4): у chat без вікна закінчився хід. Знімається,
+  # коли його віддано.
+  changed @15 :Bool;
 }
 
 # --- Shells (shell-layer SL-3, SL-4, SL-15.1) ---------------------------------
@@ -1022,8 +1050,8 @@ interface Shell {
   # Полотно screen Shell; перший кадр — повний.
   attach @6 (sink :ScreenSink, palette :Palette) -> ();
   release @7 () -> ();
-  # Логічні рядки емулятора від найстарішого наявного (TM-7.1), як `Run.lines`.
-  lines @8 (from :UInt32, count :UInt32) -> (lines :List(Data), total :UInt32);
+  # Логічні рядки емулятора за наскрізними номерами, як `Run.lines`.
+  lines @8 (from :UInt64, count :UInt32) -> (lines :List(Data), first :UInt64, end :UInt64);
   # Закрити Shell (SL-12.5): вільний — одразу; зайнятий — лише з `force`,
   # інакше `busy` = true і нічого не робиться. Закриття — `SIGHUP` групі bash.
   close @9 (force :Bool) -> (busy :Bool);
@@ -1044,9 +1072,10 @@ interface ShellSink {
   # Shell (PT-3.3). Прихований `cd` цієї події не дає: його результат —
   # відповідь `hide`.
   prompt @0 (state :PromptState) -> ();
-  # Команда `command` пішла: її номер і наскрізний логічний рядок, з якого
-  # починається вивід.
-  started @1 (command :UInt64, line :UInt64, seq :UInt64) -> ();
+  # Команда `command` пішла: її номер, наскрізний логічний рядок, з якого
+  # починається вивід, і текст команди — рядок мосту чи, для набраної на
+  # screen Shell, рядок readline між запрошенням і міткою `C` (SL-6.5).
+  started @1 (command :UInt64, line :UInt64, seq :UInt64, text :Text) -> ();
   # Команда `command` скінчилась: код і межі виводу — від `from` до `to`
   # (не включно).
   finished @2 (command :UInt64, code :Int32, from :UInt64, to :UInt64, seq :UInt64) -> ();
@@ -1157,8 +1186,9 @@ struct LineUpdate {
   text @3 :Text;
   runs @4 :List(UInt32);
   # Місце рядка в документі (виводі Run, як його нумерує `Run.lines`):
-  # логічний рядок і знак, з якого починається цей рядок екрана.
-  line @5 :UInt32;
+  # логічний рядок і знак, з якого починається цей рядок екрана. Номер
+  # наскрізний (TM-3.6): з новим виводом не змінюється (DR-431).
+  line @5 :UInt64;
   offset @6 :UInt32;
 }
 
@@ -1329,7 +1359,8 @@ struct FindQuery {
 
 struct FindHit {
   dir @0 :VfsPath;
-  name @1 :Text;
+  # Ім'я — байтами, як на диску (PF-4.1).
+  name @1 :Data;
   line @2 :UInt64;
   hasLine @3 :Bool;
   isDir @4 :Bool;
@@ -1518,6 +1549,13 @@ interface Node {
   # Режим Info (F-1.18, PT-6.19): дані файла й файлової системи під ним;
   # лише локальний вузол хоста, інакше — `unsupported`.
   info @17 () -> (result :Result(PathInfo));
+  # Чи файл розріджений (`is_sparse` хоста): джерело з `ops://` знає свою
+  # розрідженість, і ціль пише нулі дірками (EN-2.1, R-133).
+  isSparse @18 () -> (result :Result(Sparse));
+}
+
+struct Sparse {
+  sparse @0 :Bool;
 }
 
 # Чи можна писати місце (SPEC §45.2): певна відмова чи невідомо (вирішить
@@ -1559,8 +1597,9 @@ interface Panel {
   entry @1 (name :Data, path :VfsPath) -> (result :Result(DirEntry));
   # Панелізація (F-4.8): імена від `root` → корінь списку й записи (`lstat`
   # кожного); рядки `файл:рядок:…` — з позицією. Запис, якого нема, випадає;
-  # будь-яка інша помилка запису — помилка всього виклику (PT-6.9).
-  panelize @2 (root :VfsPath, names :List(Text)) -> (result :Result(Panelized));
+  # будь-яка інша помилка запису — помилка всього виклику (PT-6.9). Імена —
+  # байтами, як на диску (PF-4.2).
+  panelize @2 (root :VfsPath, names :List(Data)) -> (result :Result(Panelized));
   # Перечитати записи панелізованого списку; зниклі випадають, решта помилок —
   # як у `panelize`.
   restat @3 (root :VfsPath, names :List(PanelName)) -> (result :Result(PanelItems));
@@ -1644,6 +1683,44 @@ interface ViewFile {
   # — початок рядка чи межа шматка довгого рядка, байти — до `pos + after`,
   # відсунутого на межу знака.
   window @6 (pos :UInt64, after :UInt32) -> (result :Result(FileWindow));
+  # Частини документа Markdown навколо місця (SPEC markdown-render MR-4.4):
+  # та, де місце, і сусідні, поки не набереться `before` байтів перед ним і
+  # `after` після. `known` — версія тексту, яку Pult уже має, 0 — ніякої.
+  markdown @7 (at :MarkdownAt, before :UInt32, after :UInt32, known :UInt64) -> (result :Result(MarkdownParts));
+}
+
+# Місце в документі Markdown.
+struct MarkdownAt {
+  union {
+    # Рядок з нуля; за кінцем — останній.
+    line @0 :UInt64;
+    # Байт файла.
+    offset @1 :UInt64;
+    # Заголовок за slug, як у GitHub.
+    heading @2 :Text;
+    # Текст виноски за міткою.
+    footnote @3 :Text;
+  }
+}
+
+struct MarkdownParts {
+  # Не рендериться: текст не в UTF-8 чи частина завелика. Решти полів нема.
+  plain @0 :Bool;
+  # Такого заголовка чи виноски нема; частин теж.
+  absent @1 :Bool;
+  # Хеш тексту: той самий текст — та сама версія, звідки б він не був.
+  version @2 :UInt64;
+  size @3 :UInt64;
+  lines @4 :UInt64;
+  # Рядок місця, з нуля.
+  line @5 :UInt64;
+  # Перший рядок і перший байт першої частини.
+  firstLine @6 :UInt64;
+  offset @7 :UInt64;
+  # Частини підряд, без проміжків.
+  text @8 :List(Text);
+  # Рядки `[мітка]: адреса` всього документа; порожнє, коли версія — `known`.
+  definitions @9 :Text;
 }
 
 # Перше читання вікна файла (FO-2.4, FO-11.5).
@@ -1712,8 +1789,9 @@ interface Entry {
   savePos @3 (pos :FilePos) -> ();
   # Закрити пункт: лічильник буфера меншає, на нулі буфер закривається з
   # викиданням незбереженого (EK-1.5); позиція `pos` (якщо `hasPos`) —
-  # у `filepos`. `discard` — людина відмовилась від змін; для журналу
-  # Opsbox, на сам буфер не впливає.
+  # у `filepos`. `discard` Opsbox не читає: закриття на нулі завжди
+  # викидає незбережене й прибирає чернетку (DJ-1.2, DJ-1.10); поле лишено
+  # заради сумісності схеми.
   close @4 (discard :Bool, pos :FilePos, hasPos :Bool) -> ();
 }
 
@@ -1728,8 +1806,10 @@ interface Operations {
            targetMask :Text, options :CopyOptions, sink :OperationSink, label :Text, background :Bool,
            key :RequestKey)
     -> (operation :Operation, id :UInt64);
-  # Видалення з питанням про непорожній каталог.
-  delete @1 (targets :List(VfsPath), sink :OperationSink, label :Text, background :Bool, key :RequestKey)
+  # Видалення з питанням про непорожній каталог; `trash` — у кошик хоста за
+  # freedesktop Trash, без питання (B-213, DR-521).
+  delete @1 (targets :List(VfsPath), sink :OperationSink, label :Text, background :Bool, key :RequestKey,
+             trash :Bool)
     -> (operation :Operation, id :UInt64);
   # Пошук файлів: знахідки — у `sink`; кнопки вікна — `operation`.
   find @2 (query :FindQuery, sink :FindSink) -> (operation :Operation);
@@ -1749,7 +1829,8 @@ interface Launch {
   # Програма з аргументами в каталозі `cwd`, stdin — порожній (SC-9.3):
   # `captureStdout` — stdout у відповідь (external panelize — `sh -c`), інакше
   # він порожній; stderr — у відповідь завжди.
-  run @0 (program :Data, args :List(Data), env :List(EnvVar), cwd :Data, captureStdout :Bool)
+  # Середовище — Opsbox, без змінних вікна (RE-1.3, RE-4.2).
+  run @0 (program :Data, args :List(Data), cwd :Data, captureStdout :Bool)
     -> (result :Result(Captured));
   # Тип файла для правил `mc.ext.ini` (`file`, `describe_file`).
   describeFile @1 (path :Data) -> (result :Result(Text));
@@ -1757,11 +1838,9 @@ interface Launch {
 
 # VFS хоста: сервери й архіви (P-8.4, B-045).
 interface Vfs {
-  # Підключитися до сервера з хоста Opsbox: пароль від людини, `trust` —
-  # людина погодилась довіряти новому ключу машини. Відмова — помилка
-  # `connect` з тим, про що питати. `ops` — підключення `ops://` (SPEC
-  # розділ 14), а не SFTP.
-  connect @0 (server :Server, password :Text, hasPassword :Bool, trust :Bool, ops :Bool) -> (result :Result(Void));
+  # Підключитися до сервера з хоста Opsbox; питання `ssh` — через `asker`.
+  # `ops` — підключення `ops://` (SPEC розділ 14), а не SFTP.
+  connect @0 (server :Server, ops :Bool, asker :Asker) -> (result :Result(Void));
   # Active VFS: архіви в кеші індексів і підключені сервери SFTP — шляхами
   # VFS у синтаксисі MC.
   active @1 () -> (paths :List(Data));
@@ -1803,6 +1882,17 @@ interface Claude {
   # Chats Claude Code каталогу `dir`, від свіжих, кожен зі своїм об'єктом
   # `Chat` (PT-6.28).
   chats @5 (dir :Data) -> (result :Result(ClaudeChats));
+  # Скільки непорожніх chats має `dir` разом із підкаталогами — за `cwd`
+  # транскрипту в усіх каталогах chats, тим самим правилом, що й `move`
+  # (CS-7.1 п. 1, CS-7.3): число для питання про перенос.
+  under @6 (dir :Data) -> (result :Result(ClaudeCount));
+}
+
+struct ClaudeCount {
+  count @0 :UInt32;
+  # Пам'ять проєкту (`memory/`) у каталозі chats директорії: переїжджає й
+  # тоді, коли транскриптів уже нема (R-113).
+  memory @1 :Bool;
 }
 
 struct ClaudeLiveList {
@@ -1939,10 +2029,10 @@ interface Opsbox {
   # методу й поле `build` @0 в обидва боки не міняються ніколи: за ними бік
   # бачить іншу збірку. Решта схеми між збірками нічим не обмежена.
   hello @0 (build :Text, machine :Text) -> (build :Text, host :HostInfo);
-  # Узяти сесію (SC-3.2). `window` — номер вікна Pult (S-5.3); `asker` —
-  # питання людині. Відмова — `refusal`, тоді `session` порожня.
+  # Узяти сесію (SC-3.2). `window` — номер вікна Pult (S-5.3).
+  # Відмова — `refusal`, тоді `session` порожня.
   # `returnPoint` — точка повернення підхопленої сесії (S-2.3).
-  takeSession @1 (how :Take, window :UInt64, asker :Asker)
+  takeSession @1 (how :Take, window :UInt64)
     -> (session :Session, id :UInt64, kind :TakeKind, returnPoint :Data, refusal :Refusal);
   # Ідентифікатори валіз, розпакованих у сесіях табору (позначка ● у діалозі
   # валіз, P-13.2).
@@ -1958,42 +2048,3 @@ interface Opsbox {
   # TS-10.2).
   closeSession @4 (id :UInt64) -> (result :SessionClosed);
 }
-
-# --- Мультиплексор SSH (P-4.2) ----------------------------------------------
-# `zmc-ssh-mux <машина>` тримає одне SSH-з'єднання для всіх Pult машини
-# Pult; Pult говорить із ним цією ж схемою.
-
-# Кінець команди на машині (PT-7.9).
-struct ExitEnd {
-  union {
-    # Команда вийшла з кодом.
-    exited @0 :Int32;
-    # Команду вбито сигналом: назва без `SIG` (`TERM`, `KILL`).
-    signalled @1 :Text;
-    # Кінця не видно: потік повідомлень каналу скінчився без статусу, тобто
-    # обірвалось SSH-з'єднання. Причина — текстом.
-    lost @2 :Text;
-  }
-}
-
-interface ExitStatus {
-  wait @0 () -> (end :ExitEnd);
-}
-
-interface SshMux {
-  # Підключитися до машини, якщо ще нема; питання про ключ і пароль — людині
-  # через `asker` цього Pult.
-  connect @0 (asker :Asker) -> (result :Result(Void));
-  # Команда в каналі exec: вивід — у приймачі Pult, ввід — у `stdin`.
-  # Підключення не вдалось — помилка з тим видом, який дало підключення
-  # (PT-7.10). Вивід кінчається `end`, коли команда вийшла, і `abort`, коли
-  # її вбито сигналом чи кінця не видно (PT-7.9).
-  exec @1 (command :Text, stdout :ByteSink, stderr :ByteSink) -> (result :Result(ExecStarted));
-}
-
-# Команда пішла: ввід і кінець (OP-8.10: збій підключення — `Result`).
-struct ExecStarted {
-  stdin @0 :ByteSink;
-  exit @1 :ExitStatus;
-}
-

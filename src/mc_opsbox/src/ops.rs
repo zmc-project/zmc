@@ -24,6 +24,8 @@ pub enum Job {
     },
     Delete {
         targets: Vec<VfsPath>,
+        /// У кошик хоста (B-213, DR-521).
+        trash: bool,
     },
 }
 
@@ -53,6 +55,9 @@ pub struct Running {
     pending: std::cell::RefCell<Option<Pending>>,
     /// Номер останнього питання операції.
     asked: std::cell::Cell<u64>,
+    /// Сесію закрито: приймача вже не буде, тож нове питання рушія —
+    /// одразу Abort, а не відкрите назавжди (TS-1.6, R-04).
+    closed: std::cell::Cell<bool>,
     cancel: Cancel,
     operation: operation::Client,
     /// Сам цей запис — для задач відповідей, що переживають виклик.
@@ -101,13 +106,21 @@ impl Running {
     /// Сесія закривається: операцію скасувати, відкрите питання — Abort
     /// рушію, щоб він дійшов до кінця (TS-1.3).
     pub fn close(&self) {
+        self.closed.set(true);
         self.cancel.cancel();
         self.close_pending();
         self.slot.take();
     }
 
-    /// Нове питання рушія: номер, запис і — поточному приймачеві.
+    /// Нове питання рушія: номер, запис і — поточному приймачеві. Сесію
+    /// вже закрито — Abort одразу: для «Incomplete file was retrieved», що
+    /// рушій ставить, побачивши скасування посеред файла, це Keep, як Esc
+    /// у MC.
     fn ask(&self, request: Request) {
+        if self.closed.get() {
+            request.abort();
+            return;
+        }
         let id = self.asked.get() + 1;
         self.asked.set(id);
         *self.pending.borrow_mut() = Some(Pending { id, request });
@@ -203,9 +216,16 @@ struct Replay {
     started: Option<Progress>,
     bytes: Option<Progress>,
     item: Option<Progress>,
+    /// Рядки переліку кінця (VO-5.10) у порядку надходження: знімок —
+    /// стан цілком (RM-1.4), і вікно, що підхопило операцію, показує їх
+    /// так само, як те, що бачило її від початку (R-102).
+    failed: Vec<Progress>,
     /// Кінець: новий приймач без нього чекав би вічно.
     finished: Option<Progress>,
 }
+
+/// Скільки рядків переліку тримає знімок; вікно показує перші десять.
+const REPLAY_FAILED: usize = 10_000;
 
 impl Replay {
     fn note(&mut self, event: &Progress) {
@@ -216,13 +236,19 @@ impl Replay {
             Progress::Bytes { .. } => &mut self.bytes,
             Progress::Item { .. } => &mut self.item,
             Progress::Finished { .. } => &mut self.finished,
-            _ => return,
+            Progress::Failed { .. } => {
+                if self.failed.len() < REPLAY_FAILED {
+                    self.failed.push(event.clone());
+                }
+                return;
+            }
         };
         *slot = Some(event.clone());
     }
 
     fn events(&self) -> Vec<Progress> {
-        [&self.total, &self.total_bytes, &self.started, &self.bytes, &self.item, &self.finished].into_iter().flatten().cloned().collect()
+        let progress = [&self.total, &self.total_bytes, &self.started, &self.bytes, &self.item].into_iter().flatten();
+        progress.chain(&self.failed).chain(&self.finished).cloned().collect()
     }
 }
 
@@ -244,8 +270,9 @@ pub fn start(id: u64, key: mc_proto::convert::RequestKey, job: Job, label: Strin
     // з'єднання, що потім вимагало б пароля, і не забуває архів.
     let places: Vec<&VfsPath> = match &job {
         Job::Copy { sources, target, .. } => sources.iter().chain([target]).collect(),
-        Job::Delete { targets } => targets.iter().collect(),
+        Job::Delete { targets, .. } => targets.iter().collect(),
     };
+    log::info!("operation {id} {kind:?} started: {label} ({} places)", places.len());
     let holds: Vec<mc_vfs::Hold> = places.into_iter().map(mc_vfs::hold).collect();
     // Рушії `mc_fileops` усередині блокують на диску — власний потік.
     std::thread::Builder::new()
@@ -277,6 +304,7 @@ fn new_running(id: u64, key: mc_proto::convert::RequestKey, kind: mc_proto::opsb
         replay: Default::default(),
         pending: Default::default(),
         asked: Default::default(),
+        closed: Default::default(),
         operation: capnp_rpc::new_client(RunningOperation { running: me.clone(), session }),
         cancel,
         me: me.clone(),
@@ -308,34 +336,85 @@ async fn run(
             }
             mc_fileops::copy(sources, target, mode, masks, options, cancel, progress, requests).await;
         }
-        Job::Delete { targets } => {
+        Job::Delete { targets, trash } => {
             if let Some((server, local)) = crate::ops_client::same_host(&targets.iter().collect::<Vec<_>>()) {
-                crate::ops_client::backend().delete(&server, local, cancel, progress, requests).await;
+                crate::ops_client::backend().delete(&server, local, trash, cancel, progress, requests).await;
                 return;
             }
-            mc_fileops::delete(targets, cancel, progress, requests).await;
+            if trash {
+                mc_fileops::trash(targets, cancel, progress, requests).await;
+            } else {
+                mc_fileops::delete(targets, cancel, progress, requests).await;
+            }
         }
     }
 }
 
 async fn forward_progress(mut events: futures::channel::mpsc::UnboundedReceiver<Progress>, running: std::rc::Rc<Running>) {
-    while let Some(event) = events.next().await {
-        running.replay.borrow_mut().note(&event);
-        if let Progress::Finished { errors, aborted } = event {
-            running.summary.set(Some((errors as u32, aborted)));
-            // Кінець закриває питання, якщо воно ще відкрите.
-            running.close_pending();
+    while let Some(first) = events.next().await {
+        // Усе, що набралося, поки чекали відповіді Pult, — разом, і хід, що
+        // вже застарів, не шлеться (R-271): тисячі дрібних файлів інакше
+        // росли б чергою в пам'яті Opsbox, а вікно відставало б на хвилини.
+        let mut batch = vec![first];
+        while let Ok(more) = events.try_recv() {
+            batch.push(more);
         }
-        // Pult нема — хід нікому показувати; задача йде далі, новий
-        // приймач отримає стан із `replay`.
-        let sent = running.slot.ask(|sink| {
-            let mut request = sink.progress_request();
-            write_progress(request.get().init_event(), &event);
-            request.send()
-        });
-        if let Some((_, sent)) = sent {
-            let _ = sent.await;
+        for event in squash(batch) {
+            forward_one(event, &running).await;
         }
+    }
+}
+
+/// З підряд `Started`, `Item` і `Bytes` лишається останнє кожного виду
+/// (`Bytes` попереднього файла — геть, щойно почався новий); `Total`,
+/// `Failed` і `Finished` — усі, у своєму порядку.
+fn squash(batch: Vec<Progress>) -> Vec<Progress> {
+    let mut out = Vec::with_capacity(batch.len());
+    let (mut started, mut item, mut bytes): (Option<Progress>, Option<Progress>, Option<Progress>) = (None, None, None);
+    for event in batch {
+        match event {
+            Progress::Started { .. } => {
+                bytes = None;
+                started = Some(event);
+            }
+            Progress::Item { .. } => item = Some(event),
+            Progress::Bytes { .. } => bytes = Some(event),
+            other => {
+                out.extend(started.take());
+                out.extend(item.take());
+                out.extend(bytes.take());
+                out.push(other);
+            }
+        }
+    }
+    out.extend(started);
+    out.extend(item);
+    out.extend(bytes);
+    out
+}
+
+/// Одна подія ходу — у стан для нового приймача й поточному приймачеві.
+async fn forward_one(event: Progress, running: &std::rc::Rc<Running>) {
+    running.replay.borrow_mut().note(&event);
+    match &event {
+        Progress::Failed { path, error } => log::info!("operation {} failed on {path:?}: {error:?}", running.id),
+        Progress::Finished { errors, aborted, skipped } => log::info!("operation {} finished: {errors} errors, aborted {aborted}, skipped {skipped}", running.id),
+        _ => {}
+    }
+    if let Progress::Finished { errors, aborted, .. } = event {
+        running.summary.set(Some((errors as u32, aborted)));
+        // Кінець закриває питання, якщо воно ще відкрите.
+        running.close_pending();
+    }
+    // Pult нема — хід нікому показувати; задача йде далі, новий
+    // приймач отримає стан із `replay`.
+    let sent = running.slot.ask(|sink| {
+        let mut request = sink.progress_request();
+        write_progress(request.get().init_event(), &event);
+        request.send()
+    });
+    if let Some((_, sent)) = sent {
+        let _ = sent.await;
     }
 }
 
@@ -405,7 +484,10 @@ fn ask(sink: &operation_sink::Client, id: u64, request: &Request) -> capnp::capa
                 if !answer.get_answered() {
                     return Ok(None);
                 }
-                Ok(Some(Reply::Query(usize::try_from(answer.get_answer()).ok())))
+                // Явна відсутня відповідь (Esc, -1) — теж відповідь, і на
+                // проміжному Opsbox `ops://` вона йде далі, а не лишає рушій
+                // хоста чекати вічно (R-40).
+                Ok(Some(Reply::Query(Some(usize::try_from(answer.get_answer()).unwrap_or(mc_fileops::QUERY_NO_ANSWER)))))
             })
         }
         Request::Recursive { path, .. } => {
@@ -523,6 +605,15 @@ struct OperationImpl {
     cancel: Cancel,
 }
 
+/// Pult відпустив пошук чи порівняння (вікно закрито, з'єднання впало):
+/// кнопок ніхто не натисне, а знахідки нікому слати — робота геть, хоч би
+/// стояла на Suspend і нічого не слала (R-83).
+impl Drop for OperationImpl {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 impl operation::Server for OperationImpl {
     async fn cancel(
         self: capnp::capability::Rc<Self>,
@@ -581,7 +672,7 @@ pub fn find(query: mc_find::Query, sink: mc_proto::opsbox_capnp::find_sink::Clie
             while let Some(found) = hits.next().await {
                 // Знахідка, що не лягає в простір `ops://` хоста (хост назвав
                 // місце іншої машини), — помилка пошуку, а не чуже місце
-                // (TS-8.2).
+                // (TS-8.1).
                 let found = match found {
                     mc_find::Found::Scanning(path) => ops(path).map(mc_find::Found::Scanning),
                     mc_find::Found::Batch(hits) => hits.into_iter().map(|hit| Ok(mc_find::Hit { dir: ops(hit.dir)?, ..hit })).collect::<Result<Vec<_>, _>>().map(mc_find::Found::Batch),
@@ -812,7 +903,7 @@ mod tests {
         crate::server::spawn_local(async move {
             let answer = answer.await.map(|answer| answer.overwrite).unwrap_or(Overwrite::Abort);
             *engine.borrow_mut() = Some(answer);
-            let _ = progress.unbounded_send(Progress::Finished { errors: 0, aborted: answer == Overwrite::Abort });
+            let _ = progress.unbounded_send(Progress::Finished { errors: 0, aborted: answer == Overwrite::Abort, skipped: false });
         });
         (running, got)
     }

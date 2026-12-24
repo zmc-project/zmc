@@ -3,7 +3,6 @@
 //! сесії. Сам агент — `claude` на Run screen.
 
 use crate::asked::Ask as _;
-use std::future::Future;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -46,22 +45,22 @@ impl std::fmt::Debug for Chat {
 impl Chat {
     /// Старі знімки з транскрипту (CS-5.7): скільки прибрано, розмір до й
     /// після; `dry_run` — лише порахувати.
-    pub fn strip(&self, dry_run: bool) -> impl Future<Output = VfsResult<(u32, u64, u64)>> + 'static + use<> {
+    pub fn strip(&self, dry_run: bool) -> crate::Reply<VfsResult<(u32, u64, u64)>> {
         let mut request = self.client.strip_request();
         request.get().set_dry_run(dry_run);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |out| Ok((out.get_removed(), out.get_before(), out.get_after())))
-        }
+        })
     }
 
     /// Прибрати chat з Claude Code на хості (CS-5.6).
-    pub fn delete(&self) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn delete(&self) -> crate::Reply<VfsResult<()>> {
         let request = self.client.delete_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
-        }
+        })
     }
 }
 
@@ -84,38 +83,49 @@ fn os_path(bytes: &[u8]) -> std::path::PathBuf {
 }
 
 impl Claude {
-    pub fn chats(&self, dir: &Path) -> impl Future<Output = VfsResult<Vec<ClaudeChat>>> + 'static + use<> {
+    pub fn chats(&self, dir: &Path) -> crate::Reply<VfsResult<Vec<ClaudeChat>>> {
         let mut request = self.client.chats_request();
         request.get().set_dir(dir.as_os_str().as_bytes());
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |chats| read_chats(chats.get_chats()?))
-        }
+        })
     }
 
     /// Chats директорії `from` — до `to` (CS-7.1): вивід `claude-move`, рядок
     /// на chat.
-    pub fn move_chats(&self, from: &Path, to: &Path) -> impl Future<Output = VfsResult<String>> + 'static + use<> {
+    pub fn move_chats(&self, from: &Path, to: &Path) -> crate::Reply<VfsResult<String>> {
         let mut request = self.client.move_request();
         request.get().set_from(from.as_os_str().as_bytes());
         request.get().set_to(to.as_os_str().as_bytes());
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), mc_proto::convert::text)
-        }
+        })
+    }
+
+    /// Скільки chats має `dir` разом із підкаталогами і чи є пам'ять
+    /// проєкту (CS-7.3).
+    pub fn chats_under(&self, dir: &Path) -> crate::Reply<VfsResult<(usize, bool)>> {
+        let mut request = self.client.under_request();
+        request.get().set_dir(dir.as_os_str().as_bytes());
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), |found| Ok((found.get_count() as usize, found.get_memory())))
+        })
     }
 
     /// Сесії chats каталогу `dir`, у назві чи транскрипті яких є `text` (CS-5.5).
-    pub fn search(&self, dir: &Path, text: &str) -> impl Future<Output = VfsResult<Vec<String>>> + 'static + use<> {
+    pub fn search(&self, dir: &Path, text: &str) -> crate::Reply<VfsResult<Vec<String>>> {
         let mut request = self.client.search_request();
         request.get().set_dir(dir.as_os_str().as_bytes());
         request.get().set_text(text);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |found| {
                 found.get_sessions()?.iter().map(|s| mc_proto::convert::text(s?)).collect()
             })
-        }
+        })
     }
 }
 
@@ -129,35 +139,35 @@ pub struct ClaudeLive {
 
 impl Claude {
     /// Логін Claude Code з цієї машини — на хост табору (A-6.2, CS-4.5).
-    pub fn login(&self, credentials: &[u8]) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn login(&self, credentials: &[u8]) -> crate::Reply<VfsResult<()>> {
         let mut request = self.client.login_request();
         request.get().set_credentials(credentials);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
-        }
+        })
     }
 
     /// Де `claude` на хості (CS-4.4); `None` — нема.
-    pub fn available(&self) -> impl Future<Output = VfsResult<Option<std::path::PathBuf>>> + 'static + use<> {
+    pub fn available(&self) -> crate::Reply<VfsResult<Option<std::path::PathBuf>>> {
         let request = self.client.available_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |path| Ok((!path.is_empty()).then(|| os_path(path))))
-        }
+        })
     }
 
     /// Живі сесії Claude Code на хості (CS-8.1).
-    pub fn live(&self) -> impl Future<Output = VfsResult<Vec<ClaudeLive>>> + 'static + use<> {
+    pub fn live(&self) -> crate::Reply<VfsResult<Vec<ClaudeLive>>> {
         let request = self.client.live_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |list| {
                 list.get_live()?
                     .iter()
                     .map(|item| Ok(ClaudeLive { session: mc_proto::convert::text(item.get_session()?)?, cwd: os_path(item.get_cwd()?), pid: item.get_pid() }))
                     .collect()
             })
-        }
+        })
     }
 }

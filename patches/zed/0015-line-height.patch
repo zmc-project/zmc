@@ -1,0 +1,18 @@
+diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
+--- a/crates/gpui/src/style.rs
++++ b/crates/gpui/src/style.rs
+@@ -550,9 +550,12 @@
+         }
+     }
+ 
+-    /// Returns the rounded line height in pixels.
++    /// Returns the line height in pixels, without the noise of the division
++    /// it usually comes from. ZMC: not rounded to a whole logical pixel, a row
++    /// is whole in device pixels.
+     pub fn line_height_in_pixels(&self, rem_size: Pixels) -> Pixels {
+-        self.line_height.to_pixels(self.font_size, rem_size).round()
++        let height = f32::from(self.line_height.to_pixels(self.font_size, rem_size));
++        px((height * 1000.).round() / 1000.)
+     }
+ 
+     /// Convert this text style into a [`TextRun`], for the given length of the text.

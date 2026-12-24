@@ -53,9 +53,12 @@ for d in */; do [ "$d" != build/ ] && [ -f "${{d}}CMakeCache.txt" ] && [ -f "${{
 for f in CMakeLists.txt meson.build Makefile configure.ac; do [ -f "$f" ] && t build "$f"; done
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then m=$(git ls-files '*.md' | wc -l); else m=$(find . \( -path ./target -o -path ./vendor -o -name .git \) -prune -o -name '*.md' -print 2>/dev/null | wc -l); fi
 t markdown "$m"
-[ -f .gitignore ] && while IFS= read -r l; do case "$l" in ''|'#'*|'!'*) ;; *) t ignore "$l";; esac; done < .gitignore
+[ -f .gitignore ] && while IFS= read -r l || [ -n "$l" ]; do case "$l" in ''|'#'*|'!'*) ;; *) t ignore "$l";; esac; done < .gitignore
 for d in target vendor build; do [ -d "$d" ] && t dir "$d/"; done
-if [ -f .lscode.json ]; then echo '---lscode.json---'; cat .lscode.json; fi
+if [ -f .lscode.json ]; then
+  for k in compdb cargo; do p=$(sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" .lscode.json | head -1); [ -n "$p" ] && [ -f "$p" ] && t "$k" "$p"; done
+  echo '---lscode.json---'; cat .lscode.json
+fi
 exit 0
 "#,
         crate::langservers::sh_quote(&root.to_string_lossy())
@@ -127,6 +130,9 @@ pub(crate) struct Description {
     pub(crate) exclude: Vec<String>,
     /// Ключі, яких ZMC не знає: пишуться назад як є (LC-3.6).
     pub(crate) other: Vec<(String, mc_lsp::serde_json::Value)>,
+    /// Незнайомі поля всередині мов (`rust`, `cxx`, `text`): Write їх не губить
+    /// (R-96).
+    pub(crate) inner: Vec<(String, mc_lsp::serde_json::Map<String, mc_lsp::serde_json::Value>)>,
 }
 
 impl Description {
@@ -138,6 +144,7 @@ impl Description {
             text: (facts.markdown > 0).then(|| vec!["**/*.md".to_string()]),
             exclude: facts.exclude(),
             other: Vec::new(),
+            inner: Vec::new(),
         }
     }
 
@@ -146,6 +153,18 @@ impl Description {
         let mc_lsp::serde_json::Value::Object(map) = mc_lsp::serde_json::from_str(text).ok()? else { return None };
         let mut out = Self::default();
         for (key, value) in map {
+            let known: &[&str] = match key.as_str() {
+                "rust" => &["cargo", "vendored"],
+                "cxx" => &["compdb"],
+                "text" => &["files"],
+                _ => &[],
+            };
+            if let Some(object) = value.as_object().filter(|_| !known.is_empty()) {
+                let rest: mc_lsp::serde_json::Map<String, mc_lsp::serde_json::Value> = object.iter().filter(|(k, _)| !known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+                if !rest.is_empty() {
+                    out.inner.push((key.clone(), rest));
+                }
+            }
             match key.as_str() {
                 "version" => {}
                 "rust" => {
@@ -165,15 +184,24 @@ impl Description {
     pub(crate) fn to_json(&self) -> String {
         let q = |s: &str| mc_lsp::serde_json::to_string(s).unwrap_or_default();
         let list = |items: &[String]| format!("[{}]", items.iter().map(|s| q(s)).collect::<Vec<_>>().join(", "));
+        // Незнайомі поля мови — за знайомими, у тих самих дужках.
+        let extra = |lang: &str| {
+            self.inner
+                .iter()
+                .filter(|(key, _)| key == lang)
+                .flat_map(|(_, map)| map.iter())
+                .map(|(k, v)| format!(", {}: {}", q(k), mc_lsp::serde_json::to_string(v).unwrap_or_default()))
+                .collect::<String>()
+        };
         let mut fields = vec!["  \"version\": 1".to_string()];
         if let Some((cargo, vendored)) = &self.rust {
-            fields.push(format!("  \"rust\": {{ \"cargo\": {}, \"vendored\": {vendored} }}", q(cargo)));
+            fields.push(format!("  \"rust\": {{ \"cargo\": {}, \"vendored\": {vendored}{} }}", q(cargo), extra("rust")));
         }
         if let Some(compdb) = &self.cxx {
-            fields.push(format!("  \"cxx\": {{ \"compdb\": {} }}", q(compdb)));
+            fields.push(format!("  \"cxx\": {{ \"compdb\": {}{} }}", q(compdb), extra("cxx")));
         }
         if let Some(files) = &self.text {
-            fields.push(format!("  \"text\": {{ \"files\": {} }}", list(files)));
+            fields.push(format!("  \"text\": {{ \"files\": {}{} }}", list(files), extra("text")));
         }
         if !self.exclude.is_empty() {
             fields.push(format!("  \"exclude\": {}", list(&self.exclude)));
@@ -228,14 +256,24 @@ pub(crate) struct CodeIndexDialog {
     exclude_files: Input,
     /// Звідки рядок (сірим) і чим розходиться з файлом (`*`).
     notes: [String; 4],
-    state: String,
     other: Vec<(String, mc_lsp::serde_json::Value)>,
+    inner: Vec<(String, mc_lsp::serde_json::Map<String, mc_lsp::serde_json::Value>)>,
+    /// `rust.cargo` з файла: Write його не переписує (R-96).
+    cargo: String,
+    /// Текст поля compdb, який людина ще не міняла: позначку C/C++ ставить
+    /// лише її правка поля (R-97).
+    compdb_seen: String,
+    /// `.lscode.json` є, але не розбирається: перелік показує пропозицію з
+    /// фактів, а Write перезаписав би ручні поля — спершу питання (LC-3.6,
+    /// R-121).
+    broken: bool,
     pressed: Option<WidgetId>,
 }
 
 impl CodeIndexDialog {
-    fn new(root: PathBuf, name: String, facts: Facts, state: String, shell: &McShell) -> Self {
+    fn new(root: PathBuf, name: String, facts: Facts, shell: &McShell) -> Self {
         let file = facts.described.as_deref().and_then(Description::parse);
+        let broken = facts.described.is_some() && file.is_none();
         let shown = file.clone().unwrap_or_else(|| Description::proposed(&facts));
         let changes = file.as_ref().map(|file| file.changes(&facts)).unwrap_or_default();
         let mark = |change: &Option<String>, note: String| match change {
@@ -253,7 +291,17 @@ impl CodeIndexDialog {
             n => format!("{n} Markdown files"),
         };
         let exclude_note = format!("{} from .gitignore", facts.ignore.len());
-        let compdb = shell.history_input(shown.cxx.clone().unwrap_or_default(), 60, "mc.zmc.compdb");
+        // Кілька compdb — перший у полі, решта — історією поля (LC-3.3,
+        // R-119): лише в пам'яті поля, у валізу йде вибране людиною.
+        let mut compdb_history = shell.field_history("mc.zmc.compdb");
+        for found in facts.compdb.iter().skip(1).rev() {
+            if !compdb_history.contains(found) {
+                compdb_history.push(found.clone());
+            }
+        }
+        let compdb = Input::new(shown.cxx.clone().unwrap_or_default(), 60).with_history("mc.zmc.compdb", compdb_history);
+        let compdb_seen = compdb.value().to_string();
+        let cargo = shown.rust.as_ref().map_or_else(|| "Cargo.toml".to_string(), |rust| rust.0.clone());
         Self {
             rust: shown.rust.is_some(),
             vendored: shown.rust.as_ref().is_some_and(|r| r.1),
@@ -264,8 +312,11 @@ impl CodeIndexDialog {
             exclude: !shown.exclude.is_empty(),
             exclude_files: shell.history_input(shown.exclude.join(" "), 60, "mc.zmc.exclude"),
             notes: [mark(&changes[0], rust_note), mark(&changes[1], cxx_note), mark(&changes[2], text_note), exclude_note],
-            state,
             other: shown.other,
+            inner: shown.inner,
+            cargo,
+            compdb_seen,
+            broken,
             root,
             name,
             facts,
@@ -277,11 +328,12 @@ impl CodeIndexDialog {
     fn description(&self) -> Description {
         let compdb = self.compdb.value().trim().to_string();
         Description {
-            rust: self.rust.then(|| ("Cargo.toml".to_string(), self.vendored)),
+            rust: self.rust.then(|| (self.cargo.clone(), self.vendored)),
             cxx: (self.cxx && !compdb.is_empty()).then_some(compdb),
             text: self.text.then(|| words(&self.text_files)).filter(|files| !files.is_empty()),
             exclude: if self.exclude { words(&self.exclude_files) } else { Vec::new() },
             other: self.other.clone(),
+            inner: self.inner.clone(),
         }
     }
 }
@@ -331,8 +383,13 @@ impl crate::dialog::Dialog for CodeIndexDialog {
     /// Write і Reindex без жодної мови — повідомлення, діалог лишається
     /// (LC-3.4); вписаний шлях compdb позначає C/C++.
     fn pressed(&mut self, id: WidgetId, cx: &mut crate::dialog::DialogCx) -> DialogKey {
-        if !self.compdb.value().trim().is_empty() {
-            self.cxx = true;
+        // Вписаний людиною шлях позначає C/C++ (LC-3.3); текст, що вже стояв
+        // у полі, — ні: інакше зняту позначку повертала б будь-яка кнопка.
+        if self.compdb.value() != self.compdb_seen {
+            self.compdb_seen = self.compdb.value().to_string();
+            if !self.compdb_seen.trim().is_empty() {
+                self.cxx = true;
+            }
         }
         if matches!(id, W_WRITE | W_REINDEX) {
             let description = self.description();
@@ -379,7 +436,9 @@ impl crate::dialog::Dialog for CodeIndexDialog {
             .child(check_row(W_EXCLUDE, self.exclude, &self.notes[3]))
             .child(field_row("  files:", W_EXCLUDE_FILES, &self.exclude_files))
             .child(rcx.text(String::new(), theme.dialog, Some(width)))
-            .child(rcx.text(format!("State: {}", self.state), theme.dialog, Some(width)))
+            .children(self.other.iter().map(|(key, _)| rcx.text(format!("Other: {key}"), theme.disabled, Some(width))))
+            .children(self.broken.then(|| rcx.text("* .lscode.json is not valid JSON; shown is a proposal from the facts".into(), theme.disabled, Some(width))))
+            .child(rcx.text(format!("State: {}", rcx.shell.lscode_state_text(&self.root)), theme.dialog, Some(width)))
             .child(mc_widget::separator(width, theme.dialog, rcx.metrics()))
             .child(rcx.button_row(&buttons, width, &theme))
             .into_any_element();
@@ -390,9 +449,23 @@ impl crate::dialog::Dialog for CodeIndexDialog {
         if end != crate::dialog::DialogEnd::Done {
             return;
         }
+        let write = |reindex: bool, shell: &mut McShell, window: &mut Window, cx: &mut Context<McShell>| {
+            let (root, description) = (self.root.clone(), self.description());
+            if !self.broken {
+                shell.code_index_write(root, description, reindex, window, cx);
+                return;
+            }
+            let text = format!("{} is not valid JSON.\nWrite replaces it, and what was written by hand is lost.\nWrite it?", root.join(".lscode.json").display());
+            shell.modals.show(crate::query::QueryDialog::new(TITLE, text, &["&Yes", "&No"], 1, false, move |shell, answer, window, cx| {
+                if answer == Some(0) {
+                    shell.code_index_write(root, description, reindex, window, cx);
+                }
+            }).boxed());
+            cx.notify();
+        };
         match self.pressed {
-            Some(W_WRITE) => shell.code_index_write(self.root.clone(), self.description(), false, window, cx),
-            Some(W_REINDEX) => shell.code_index_write(self.root.clone(), self.description(), true, window, cx),
+            Some(W_WRITE) => write(false, shell, window, cx),
+            Some(W_REINDEX) => write(true, shell, window, cx),
             Some(W_AGENT) => shell.code_index_agent(&self.root, &self.name, &self.facts, window, cx),
             _ => {}
         }
@@ -414,15 +487,10 @@ impl McShell {
                     // Стан індексу дає сам lscode (LC-2.2): проєкт з описом —
                     // процес стартує, і перелік показує стан, коли прийде.
                     if facts.described.is_some() {
-                        this.lscode_with(root.clone(), Box::new(|_, _, _, cx| cx.notify()), window, cx);
+                        this.lscode_quiet(root.clone(), Box::new(|_, _, _, cx| cx.notify()), window, cx);
                     }
-                    let state = match (facts.described.is_some(), this.lscode_index(&root)) {
-                        (false, _) => "no description".to_string(),
-                        (true, Some(index)) => index.shown(),
-                        (true, None) => "starting lscode…".to_string(),
-                    };
                     let name = this.lscode_project_name(&root);
-                    let dialog = CodeIndexDialog::new(root, name, facts, state, this);
+                    let dialog = CodeIndexDialog::new(root, name, facts, this);
                     this.show_dialog(dialog);
                     cx.notify();
                 }
@@ -445,7 +513,7 @@ impl McShell {
     pub(crate) fn code_index(&mut self, _: &CodeIndex, window: &mut Window, cx: &mut Context<Self>) {
         match self.lscode_root() {
             Ok(root) => self.code_index_open(root, window, cx),
-            Err(_) if self.valise.is_some() => self.project_list(&ProjectList, window, cx),
+            Err(_) if self.binding.valise().is_some() => self.valise_list_at(crate::valises::Show::Projects(None), window, cx),
             Err(text) => {
                 self.modals.message(TITLE, text);
                 cx.notify();
@@ -482,17 +550,28 @@ impl McShell {
     /// Agent (LC-3.7): новий chat Claude Code проєкту з дорученням описати
     /// проєкт.
     fn code_index_agent(&mut self, root: &Path, name: &str, facts: &Facts, window: &mut Window, cx: &mut Context<Self>) {
+        // Усе, що знайшов скрипт фактів, і чого бракує — рядками «no …»
+        // (LC-3.2, LC-3.7, R-120); перелік той самий, що в діалозі.
         let mut found = Vec::new();
         if facts.cargo {
             found.push(format!("- Rust: Cargo.toml in the root, {} crates", facts.crates));
+        } else {
+            found.push("- Rust: no Cargo.toml".to_string());
         }
         match (facts.compdb.is_empty(), facts.compdb_hint()) {
             (false, _) => found.push(format!("- C/C++: compile_commands.json at {}", facts.compdb.join(", "))),
             (true, Some(_)) => found.push(format!("- C/C++: build files {} but no compile_commands.json", facts.build.join(", "))),
-            (true, None) => {}
+            (true, None) => found.push("- C/C++: no build files, no compile_commands.json".to_string()),
         }
-        if facts.markdown > 0 {
-            found.push(format!("- {} Markdown files", facts.markdown));
+        match facts.markdown {
+            0 => found.push("- no Markdown files".to_string()),
+            n => found.push(format!("- {n} Markdown files")),
+        }
+        let exclude = facts.exclude();
+        if exclude.is_empty() {
+            found.push("- nothing to exclude".to_string());
+        } else {
+            found.push(format!("- to exclude (from .gitignore and build directories): {}", exclude.join(" ")));
         }
         let prompt = format!(
             "Write the lscode project description `.lscode.json` in the root of this project ({}). \
@@ -500,7 +579,7 @@ Change nothing else, except what is needed to get compile_commands.json for C/C+
 The format:\n\n{}\n\nWhat ZMC found:\n{}\n",
             root.display(),
             LSCODE_DESCRIPTION,
-            if found.is_empty() { "- nothing it knows".to_string() } else { found.join("\n") }
+            found.join("\n")
         );
         let project = self.projects.iter().find(|p| Path::new(&p.dir) == root).map(|p| p.name.clone()).unwrap_or_else(|| name.to_string());
         self.start_chat(project, None, "Code index".into(), false, Some(prompt), window, cx);

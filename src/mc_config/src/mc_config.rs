@@ -36,19 +36,6 @@ pub struct Config {
     /// Runner і Runs (§37, §55.10).
     #[serde(default)]
     pub shell: Shell,
-    /// Клавіатура (SPEC §6.5a).
-    #[serde(default)]
-    pub keyboard: Keyboard,
-}
-
-/// Секція `[keyboard]` (SPEC §6.5a).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Keyboard {
-    /// Обмін Ctrl і Alt (I-6.13): міняє `control` і `alt` у модифікаторах
-    /// натиснутої клавіші до диспетчера keymap і до PTY.
-    pub swap_ctrl_alt: bool,
-    pub swap_fresh_prompt: bool,
 }
 
 /// Секція `[shell]`: Runner і Runs (SPEC §37 SH-4.8, SH-9.4).
@@ -82,17 +69,17 @@ pub struct Editor {
     /// У рядку стану — повний шлях файла, а не лише ім'я
     /// (`editor_state_full_filename` MC; типово, як у MC, вимкнено).
     pub state_full_filename: bool,
-    /// Перенос рядків по колонці (Ctrl+W; DR-051). Типово вимкнено, як у
+    /// Перенос рядків по колонці (Ctl-w; DR-051). Типово вимкнено, як у
     /// mcedit, де переносу нема.
     pub wrap: bool,
-    /// Після вставки блоку (F5, F6, Shift+Insert, Insert file) курсор — за
+    /// Після вставки блоку (F5, F6, Sht-Ins, Insert file) курсор — за
     /// вставленим (`cursor_after_inserted_block` MC; типово, як у MC, — ні).
     pub cursor_after_inserted_block: bool,
     /// Fake half tabs: у відступі стрілки, Backspace і Delete ходять кроком
     /// відступу (`fake_half_tabs` MC; типово, як у MC, увімкнено).
     pub fake_half_tabs: bool,
     /// Кодова сторінка файлів, що не читаються як UTF-8 (ім'я iconv). Інше —
-    /// Alt+E у редакторі.
+    /// Alt-e у редакторі.
     pub fallback_codepage: String,
     /// Ім'я копії Backup file (SPEC §45.5): `{name}`, `{n}`, `{date}`,
     /// `{time}`.
@@ -101,9 +88,9 @@ pub struct Editor {
     /// переводу рядка в кінці.
     pub check_posix_newline: bool,
     /// Підсвітка синтаксису в редакторі (`editor_syntax_highlighting` MC;
-    /// Ctrl+S перемикає для всіх редакторів).
+    /// Ctl-s перемикає для всіх редакторів).
     pub syntax_highlighting: bool,
-    /// Номери рядків у редакторі (`editor_line_state` MC; Alt+N перемикає
+    /// Номери рядків у редакторі (`editor_line_state` MC; Alt-n перемикає
     /// для всіх редакторів; типово, як у MC, вимкнено).
     pub line_numbers: bool,
     /// Поріг «File is too large» (`editor_filesize_threshold` MC, SPEC
@@ -204,7 +191,7 @@ pub struct Options {
     pub drop_menus: bool,
     /// `easy_patterns`: у масках типово shell-патерни.
     pub shell_patterns: bool,
-    /// `show_all_if_ambiguous`: список доповнень з першого Alt+Tab.
+    /// `show_all_if_ambiguous`: список доповнень з першого Alt-Tab.
     pub complete_show_all: bool,
     pub cd_symlinks: bool,
     /// Запитання про видалення стоїть на No.
@@ -374,10 +361,34 @@ pub struct Appearance {
     pub font_size: f32,
     /// Тема відрендереного Markdown — ім'я файла теми (`doc/MarkdownRender.md`).
     pub markdown_theme: String,
-    /// Теми, між якими перемикає Alt+M.
+    /// Теми, між якими перемикає Alt-m.
     pub markdown_themes: Vec<String>,
     /// Кегль тексту відрендереного Markdown, у пунктах.
     pub markdown_font_size: f32,
+    /// Характер прокрутки.
+    #[serde(default)]
+    pub scrolling: Scrolling,
+}
+
+/// Характер прокрутки (SPEC GL-6.1): як м'яко аркуш рушає (`start`) і
+/// як довго завмирає (`fade`), у мілісекундах, — окремо для колеса, стрілок і
+/// сторінки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scrolling {
+    pub wheel_start: u32,
+    pub wheel_fade: u32,
+    pub line_start: u32,
+    pub line_fade: u32,
+    pub page_start: u32,
+    pub page_fade: u32,
+    /// Скільки екранів за секунду гортає утримана клавіша сторінки.
+    pub page_speed: u32,
+}
+
+impl Default for Scrolling {
+    fn default() -> Self {
+        Self { wheel_start: 15, wheel_fade: 40, line_start: 15, line_fade: 40, page_start: 30, page_fade: 80, page_speed: 3 }
+    }
 }
 
 /// Кегль тексту Markdown за замовчуванням, у пунктах.
@@ -396,7 +407,6 @@ impl Default for Config {
             panelize: default_panelize(),
             editor: Editor::default(),
             shell: Shell::default(),
-            keyboard: Keyboard::default(),
         }
     }
 }
@@ -465,6 +475,7 @@ impl Default for Appearance {
             markdown_theme: "midnight".into(),
             markdown_themes: vec!["midnight".into(), "light".into()],
             markdown_font_size: DEFAULT_MARKDOWN_FONT_SIZE,
+            scrolling: Scrolling::default(),
         }
     }
 }

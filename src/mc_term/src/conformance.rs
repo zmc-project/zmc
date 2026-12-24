@@ -195,11 +195,13 @@ fn text(emulator: &dyn Emulator, line: u64) -> Option<String> {
 
 fn marks_basic(make: Maker) -> Result<(), String> {
     let mut emulator = make(80, 24);
-    let events = feed(&mut *emulator, b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07");
-    let mark = |kind, exit, row, col, line| Mark { kind, exit, row, col, grid_row: row as u64, line: Some(LineNo(line)) };
+    let events = feed(&mut *emulator, b"\x1b]133;A\x07$ \x1b]133;B;zmc=k;n=7\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07");
+    let mark = |kind, exit, row, col, line| Mark { kind, exit, key: None, prompt: None, row, col, grid_row: row as u64, line: Some(LineNo(line)) };
+    // Номер запрошення й ключ Shell — з параметрів мітки `B` (SL-3.3, R-10).
+    let b = Mark { key: Some("k".into()), prompt: Some(7), ..mark(MarkKind::B, None, 0, 2, 0) };
     ensure_eq!(
         marks(&events),
-        vec![mark(MarkKind::A, None, 0, 0, 0), mark(MarkKind::B, None, 0, 2, 0), mark(MarkKind::C, None, 1, 0, 1), mark(MarkKind::D, Some(0), 2, 0, 2)],
+        vec![mark(MarkKind::A, None, 0, 0, 0), b, mark(MarkKind::C, None, 1, 0, 1), mark(MarkKind::D, Some(0), 2, 0, 2)],
         "мітки"
     );
     Ok(())

@@ -45,9 +45,19 @@ pub trait Readable {
     fn end_line(&self) -> LineNo;
     fn lines(&self, from: LineNo, count: usize) -> Result<Vec<Vec<mc_term::Cell>>, mc_term::Gone>;
     fn view(&self) -> mc_term::View;
+    /// Кінцевий текст основного екрана (`mc_term::Emulator::final_lines`).
+    fn final_lines(&self) -> Vec<Vec<mc_term::Cell>> {
+        let first = self.first_line();
+        self.lines(first, (self.end_line().0 - first.0) as usize).unwrap_or_default()
+    }
     /// Номер стану (NF-2.1); джерело без номерів — 0.
     fn seq(&self) -> u64 {
         0
+    }
+    /// Непорожніх рядків основного екрана (DL-1.1).
+    fn filled_rows(&self) -> usize {
+        let rows = self.view().rows;
+        self.final_lines().iter().rev().take(rows).filter(|cells| cells.iter().any(|cell| !cell.c.is_whitespace())).count()
     }
 }
 
@@ -70,6 +80,12 @@ impl Readable for mc_term::Terminal {
     fn seq(&self) -> u64 {
         mc_term::Terminal::seq(self)
     }
+    fn final_lines(&self) -> Vec<Vec<mc_term::Cell>> {
+        mc_term::Terminal::final_lines(self)
+    }
+    fn filled_rows(&self) -> usize {
+        mc_term::Terminal::filled_rows(self)
+    }
 }
 
 impl Source {
@@ -88,9 +104,12 @@ struct Row {
     runs: Vec<u32>,
     wrap: bool,
     /// Місце в документі: логічний рядок і знак (SH-10.7).
-    line: u32,
+    line: u64,
     offset: u32,
 }
+
+/// Скільки стилів набирає таблиця кадрів, доки її не почнуть наново.
+const STYLE_RESET: usize = 32_000;
 
 /// Що надіслано одному полотну.
 #[derive(Default)]
@@ -109,6 +128,10 @@ struct Sent {
 /// надіслано, тож наступний кадр — повний.
 impl crate::slot::Current<screen_sink::Client> for Screens {
     fn current(&self, _: &Slot<screen_sink::Client>) {
+        // Дзвінок і буфер, що лишились від попереднього полотна, — не
+        // новому (R-42).
+        self.bell.set(false);
+        self.clipboard.take();
         *self.sent.borrow_mut() = Sent::default();
         self.in_flight.set(0);
         self.dirty.set(true);
@@ -143,6 +166,9 @@ pub struct Screens {
     /// щоб таймер старої не зняв нову.
     held: Cell<Option<u64>>,
     holds: Cell<u64>,
+    /// Знімок кінця полотну віддає власник (`deliver`), а не вихід програми:
+    /// Run спершу переводить номери знімка в рядки файла виводу (DR-431).
+    owner_delivers: Cell<bool>,
 }
 
 impl Screens {
@@ -161,6 +187,7 @@ impl Screens {
             title: RefCell::default(),
             new_title: RefCell::default(),
             bell: Cell::new(false),
+            owner_delivers: Cell::new(false),
             clipboard: RefCell::default(),
             held: Cell::new(None),
             holds: Cell::new(0),
@@ -230,20 +257,44 @@ impl Screens {
         self.schedule();
     }
 
-    /// Run скінчився: знімок екрана — синхронно, повз керування потоком і
+    /// Знімок кінця полотну віддасть власник (`deliver`).
+    pub fn owner_delivers(&self) {
+        self.owner_delivers.set(true);
+    }
+
+    /// Програма вийшла: знімок екрана — синхронно, повз керування потоком і
     /// таймер; полотну, що є, — останній кадр, і воно відпускається.
     /// Пізніше під'єднане полотно отримає той самий знімок (OP-8.13).
     pub fn finished(&self) {
+        self.snapshot();
+        self.deliver();
+    }
+
+    /// Знімок останнього екрана; кадрів з емулятора більше нема.
+    fn snapshot(&self) {
         // Вихід знімає затримку мосту (NF-4.2): останній кадр — одразу.
         self.held.set(None);
         let mut map = HashMap::new();
         let mut styles = Vec::new();
         let picture = self.picture(&mut map, &mut styles);
         let title = self.title(self.new_title.take());
+        let (bell, clipboard) = if self.sink.is_set() { (self.bell.take(), self.clipboard.take()) } else { (false, None) };
         if let Some(picture) = picture {
-            *self.last_frame.borrow_mut() = Some(LastFrame { picture, styles, title });
+            *self.last_frame.borrow_mut() = Some(LastFrame { picture, styles, title, bell: bell.into(), clipboard: clipboard.into() });
         }
-        // Свіжий знімок — полотну цілком.
+    }
+
+    /// Номери рядків знімка — в номери документа скінченого Run (DR-431).
+    pub fn renumber(&self, map: impl Fn(u64) -> u64) {
+        if let Some(last) = self.last_frame.borrow_mut().as_mut() {
+            for row in &mut last.picture.lines {
+                row.line = map(row.line);
+            }
+        }
+    }
+
+    /// Знімок — полотну цілком; полотно відпускається.
+    pub fn deliver(&self) {
         *self.sent.borrow_mut() = Sent::default();
         self.dirty.set(true);
         self.send();
@@ -310,9 +361,16 @@ impl Screens {
             // Полотно отримує знімок цілком: свої стилі й усі рядки.
             if sent.styles.is_empty() && sent.rows.is_empty() {
                 sent.styles = last.styles.iter().copied().collect();
-                return write_frame(&mut sent, last.picture.clone(), last.styles.clone(), last.title.clone(), false, None, frame);
+                return write_frame(&mut sent, last.picture.clone(), last.styles.clone(), last.title.clone(), last.bell.take(), last.clipboard.take(), frame);
             }
             return false;
+        }
+        // Номери стилів — u16: таблиця, що за довгу сесію набрала їх майже
+        // всі (truecolor-вивід), починається наново повним кадром, як на
+        // новому полотні; Pult на повному кадрі теж чистить свою (R-199).
+        // Межа — з запасом на стилі одного екрана.
+        if sent.styles.len() > STYLE_RESET {
+            *sent = Sent::default();
         }
         let mut new_styles = Vec::new();
         let Some(picture) = self.picture(&mut sent.styles, &mut new_styles) else { return false };
@@ -321,6 +379,12 @@ impl Screens {
     }
 
     /// Заголовок для кадру: нова зміна запам'ятовується, без неї — останній відомий.
+    /// Заголовок програми зараз: і той, якого кадр ще не забрав (полотна
+    /// нема — сесія без вікна, S-2.4).
+    pub fn current_title(&self) -> Option<String> {
+        self.new_title.borrow().clone().or_else(|| self.title.borrow().clone())
+    }
+
     fn title(&self, changed: Option<String>) -> Option<String> {
         if changed.is_some() {
             *self.title.borrow_mut() = changed;
@@ -331,11 +395,11 @@ impl Screens {
     /// Екран з джерела; джерела вже нема — `None`.
     fn picture(&self, styles: &mut HashMap<StyleKey, u16>, new_styles: &mut Vec<(StyleKey, u16)>) -> Option<Picture> {
         let mut buffer = self.buffer.borrow_mut();
-        let (first, seq) = self.source.borrow().with(|source| {
+        let seq = self.source.borrow().with(|source| {
             source.screen(&mut buffer);
-            (source.first_line(), source.seq())
+            source.seq()
         })?;
-        Some(picture(&buffer, first, seq, styles, new_styles))
+        Some(picture(&buffer, seq, styles, new_styles))
     }
 }
 
@@ -350,16 +414,27 @@ impl mc_term::ScreenListener for Screens {
         *self.new_title.borrow_mut() = Some(title);
     }
 
+    /// Дзвінок і запис у буфер обміну — подія для полотна, що є: без нього
+    /// вони не чекають, і полотно, під'єднане через години, не кладе
+    /// давній текст у буфер людини (R-42), як і знімок скінченого Run.
     fn bell(&self) {
-        self.bell.set(true);
+        if self.sink.is_set() {
+            self.bell.set(true);
+        }
     }
 
     fn clipboard(&self, text: String) {
-        *self.clipboard.borrow_mut() = Some(text);
+        if self.sink.is_set() {
+            *self.clipboard.borrow_mut() = Some(text);
+        }
     }
 
     fn exited(&self, _code: i32) {
-        self.finished();
+        if self.owner_delivers.get() {
+            self.snapshot();
+        } else {
+            self.finished();
+        }
     }
 }
 
@@ -380,16 +455,21 @@ struct LastFrame {
     picture: Picture,
     styles: Vec<(StyleKey, u16)>,
     title: Option<String>,
+    /// Дзвінок і запис у буфер обміну з останнього шматка: їх отримує лише
+    /// полотно, під'єднане на кінці, одним кадром, а пізніше полотно — ні
+    /// (R-64).
+    bell: std::cell::Cell<bool>,
+    clipboard: RefCell<Option<String>>,
 }
 
 /// Екран емулятора: стилі — номерами з `styles`, ще не відомі — і в
-/// `new_styles`. Протокол рахує логічні рядки від найстарішого наявного
-/// (TM-6.1): місце рядка — `LineNo − first`.
-fn picture(screen: &mc_term::Screen, first: LineNo, seq: u64, styles: &mut HashMap<StyleKey, u16>, new_styles: &mut Vec<(StyleKey, u16)>) -> Picture {
+/// `new_styles`. Місце рядка — наскрізний номер емулятора (TM-3.6, DR-431):
+/// з новим виводом він не змінюється, тож і рядок, що не змінився, не
+/// пересилається.
+fn picture(screen: &mc_term::Screen, seq: u64, styles: &mut HashMap<StyleKey, u16>, new_styles: &mut Vec<(StyleKey, u16)>) -> Picture {
     let mut lines = Vec::with_capacity(screen.rows.len());
     for row in &screen.rows {
-        let line = row.line.0.saturating_sub(first.0).min(u32::MAX as u64) as u32;
-        let mut out = Row { wrap: row.wrap, line, offset: row.offset, ..Row::default() };
+        let mut out = Row { wrap: row.wrap, line: row.line.0, offset: row.offset, ..Row::default() };
         let mut current: Option<Run> = None;
         let flush = |out: &mut Row, current: &mut Option<Run>| {
             if let Some(run) = current.take() {
@@ -397,7 +477,10 @@ fn picture(screen: &mc_term::Screen, first: LineNo, seq: u64, styles: &mut HashM
             }
         };
         for cell in &row.cells {
-            if cell.width == Width::Tail {
+            // Знаки кадру — за правилом документа (`Cell::chars`): друга
+            // половина широкого й порожня клітинка в кінці рядка, куди широкий
+            // не вліз, — не знаки (SH-10.7, R-41).
+            if cell.chars() == 0 {
                 continue;
             }
             let key = cell.style;
@@ -412,13 +495,15 @@ fn picture(screen: &mc_term::Screen, first: LineNo, seq: u64, styles: &mut HashM
             };
             let style = if key == StyleKey::default() { 0 } else { style };
             let kind = if !cell.extra.is_empty() {
-                RunKind::Combined
+                // Ширина кластера — з клітинки, а не з виду відрізка: друга
+                // половина широкого однаково пропускається (R-42).
+                if cell.width == Width::Two { RunKind::WideCombined } else { RunKind::Combined }
             } else if cell.width == Width::Two {
                 RunKind::Wide
             } else {
                 RunKind::Normal
             };
-            if kind == RunKind::Combined {
+            if matches!(kind, RunKind::Combined | RunKind::WideCombined) {
                 flush(&mut out, &mut current);
                 out.text.push(cell.c);
                 out.text.extend(cell.extra.iter());
@@ -592,7 +677,7 @@ mod tests {
         let mut write = |seq: u64| {
             let mut message = capnp::message::Builder::new_default();
             let frame = message.init_root::<mc_proto::opsbox_capnp::frame::Builder>();
-            let picture = picture(&screen, LineNo(0), seq, &mut HashMap::new(), &mut Vec::new());
+            let picture = picture(&screen, seq, &mut HashMap::new(), &mut Vec::new());
             let wrote = write_frame(&mut sent, picture, Vec::new(), None, false, None, frame);
             let seq = message.get_root_as_reader::<mc_proto::opsbox_capnp::frame::Reader>().map(|frame| frame.get_seq()).unwrap_or(0);
             (wrote, seq)
@@ -644,6 +729,10 @@ mod tests {
         });
     }
 
+    /// DR-431 (R-42): номер рядка наскрізний і після переповнення
+    /// прокрутки — кадр і `lines` кажуть про той самий рядок, номер, узятий
+    /// раніше, з новим виводом вказує на той самий рядок, а випалі рядки не
+    /// повертаються чужими.
     #[test]
     fn кадр_і_lines_рахують_однаково() {
         let emulator: RefCell<Box<dyn mc_term::Emulator>> = RefCell::new(mc_term::emulator(40, 10));
@@ -655,15 +744,40 @@ mod tests {
         emulator.borrow_mut().feed(&out);
         let first = emulator.first_line();
         assert!(first > LineNo(0));
-        let (lines, total) = crate::runner::doc_lines(&emulator, 0, 2);
-        assert_eq!(lines, vec![format!("L{}", first.0).into_bytes(), format!("L{}", first.0 + 1).into_bytes()]);
-        assert_eq!(total as u64, emulator.end_line().0 - first.0);
+        let found = crate::runner::doc_lines(&emulator, 0, (first.0 + 2) as usize);
+        assert_eq!(found.lines, vec![format!("L{}", first.0).into_bytes(), format!("L{}", first.0 + 1).into_bytes()], "з 0 — лише ті, що є");
+        assert_eq!((found.first, found.end), (first.0, emulator.end_line().0));
         let mut screen = mc_term::Screen::default();
         emulator.screen(&mut screen);
-        let picture = picture(&screen, first, 0, &mut HashMap::new(), &mut Vec::new());
-        for row in picture.lines.iter().filter(|row| !row.text.trim().is_empty()) {
-            let (line, _) = crate::runner::doc_lines(&emulator, row.line as usize, 1);
-            assert_eq!(String::from_utf8_lossy(&line[0]), row.text.trim_end(), "рядок {}", row.line);
+        let picture = picture(&screen, 0, &mut HashMap::new(), &mut Vec::new());
+        let rows: Vec<_> = picture.lines.iter().filter(|row| !row.text.trim().is_empty()).map(|row| (row.line, row.text.trim_end().to_string())).collect();
+        for (line, text) in &rows {
+            let found = crate::runner::doc_lines(&emulator, *line, 1);
+            assert_eq!(String::from_utf8_lossy(&found.lines[0]), *text, "рядок {line}");
         }
+        // Новий вивід: прокрутка вже повна, перші рядки випадають, а номер,
+        // узятий раніше, — той самий рядок.
+        let (line, text) = rows[0].clone();
+        emulator.borrow_mut().feed(b"\r\nmore1\r\nmore2\r\n");
+        assert!(emulator.first_line() > first, "прокрутка переповнена");
+        let found = crate::runner::doc_lines(&emulator, line, 1);
+        assert_eq!(String::from_utf8_lossy(&found.lines[0]), text, "той самий рядок за тим самим номером");
+        let gone = crate::runner::doc_lines(&emulator, first.0, 1);
+        assert!(gone.lines.is_empty() && gone.first > first.0, "випалий рядок — нема, а не чужий");
+    }
+
+    /// R-41: широкий знак, що не вліз в останній стовпець, переїжджає на
+    /// наступний рядок, а порожня клітинка за ним у кадрі — не знак.
+    #[test]
+    fn перенесений_широкий_без_зайвого_знака() {
+        let emulator: RefCell<Box<dyn mc_term::Emulator>> = RefCell::new(mc_term::emulator(5, 4));
+        emulator.borrow_mut().feed("abcd中x".as_bytes());
+        let mut screen = mc_term::Screen::default();
+        emulator.screen(&mut screen);
+        let picture = picture(&screen, 0, &mut HashMap::new(), &mut Vec::new());
+        assert_eq!(picture.lines[0].text, "abcd");
+        assert!(picture.lines[1].text.starts_with("中x"), "{:?}", picture.lines[1].text);
+        let found = crate::runner::doc_lines(&emulator, picture.lines[0].line, 1);
+        assert_eq!(String::from_utf8_lossy(&found.lines[0]), "abcd中x");
     }
 }

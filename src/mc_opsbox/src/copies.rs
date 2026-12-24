@@ -191,7 +191,7 @@ impl Copies {
 
     /// Звірка після повернення у свою сесію (§0.4, п. 6): копії вікна,
     /// яких вікно вже не тримає, — геть. До відповіді вікно копій не
-    /// створює (SPEC transitions TS-12.4).
+    /// створює (SPEC transitions TS-12.3).
     pub fn held(&self, held: &[u64]) {
         self.entries.borrow_mut().retain(|entry| match entry.holder {
             Holder::Window => held.contains(&entry.id),
@@ -214,12 +214,44 @@ impl Copies {
 /// Повертає змінені копії `AtEnd` на місце (той самий запис, що й Save,
 /// OP-1.8) і прибирає копії; невдале — копію лишено людині, і про це
 /// невдача. Оригінал, змінений відколи з нього зроблено копію, не
-/// переписується: невдача `Changed`, копія — людині (EN-4.1). Йде в пулі потоків: місце буває на сервері.
-pub async fn give_back(copies: Vec<OwnedCopy>) -> Vec<Failure> {
-    if copies.iter().all(|copy| copy.back.is_none()) {
-        return Vec::new();
+/// переписується: невдача `Changed`, копія — людині (EN-4.1).
+///
+/// Повернення починається одразу, у власному потоці ОС під квитком хаба
+/// (bigjob quit-debts QD-3.1, R-23): вихід Opsbox його чекає, а виконавець
+/// сесії, що закривається, не кидає його разом із копіями. Майбутнє — лише
+/// невдачі; кинуте — невдачі йдуть у журнал.
+pub fn give_back(copies: Vec<OwnedCopy>) -> impl std::future::Future<Output = Vec<Failure>> + 'static {
+    let reply = (!copies.iter().all(|copy| copy.back.is_none())).then(|| {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        give_back_tracked(copies, Some(tx));
+        rx
+    });
+    async move {
+        match reply {
+            Some(rx) => rx.await.unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
-    crate::vfs_calls::blocking(move || Ok::<_, VfsError>(give_back_now(copies))).await.unwrap_or_default()
+}
+
+/// Повернення у своєму потоці під квитком хаба; невдачі — тому, хто чекає,
+/// а нікому — у журнал.
+fn give_back_tracked(copies: Vec<OwnedCopy>, reply: Option<futures::channel::oneshot::Sender<Vec<Failure>>>) {
+    let returning = crate::hub::hub().returning();
+    let spawned = std::thread::Builder::new().name("opsbox-give-back".into()).spawn(move || {
+        let _returning = returning;
+        let failures = give_back_now(copies);
+        let unheard = match reply {
+            Some(reply) => reply.send(failures).err().unwrap_or_default(),
+            None => failures,
+        };
+        for failure in unheard {
+            log::warn!("copy of {:?} is not written back: {}; kept in {}", failure.place, failure.error, failure.kept.display());
+        }
+    });
+    if let Err(err) = spawned {
+        log::warn!("cannot start writing copies back: {err}");
+    }
 }
 
 /// `give_back` у цьому потоці: для власника, що падає поза виконавцем
@@ -240,7 +272,10 @@ pub fn give_back_now(copies: Vec<OwnedCopy>) -> Vec<Failure> {
             continue;
         }
         let source = VfsPath::Local(copy.path().to_path_buf());
-        let written = mc_vfs::block_on(mc_vfs::copy_file(&source, &back.place, mc_vfs::WriteMode::Replace, mc_vfs::TransferOptions::default(), &mc_vfs::Transfer::quiet()));
+        // Квиток — відбиток оригіналу (SPEC section-write SW-1.1): розділ
+        // Markdown без нього не пишеться.
+        let opts = mc_vfs::TransferOptions { seen: back.origin, ..mc_vfs::TransferOptions::default() };
+        let written = mc_vfs::block_on(mc_vfs::copy_file(&source, &back.place, mc_vfs::WriteMode::Replace, opts, &mc_vfs::Transfer::quiet()));
         if let Err(err) = written {
             failures.push(Failure { place: back.place, error: err.error, kept: copy.keep() });
         }
@@ -255,11 +290,7 @@ pub fn give_back_detached(copies: Vec<OwnedCopy>) {
     if copies.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new().name("opsbox-give-back".into()).spawn(move || {
-        for failure in give_back_now(copies) {
-            log::warn!("copy of {:?} is not written back: {}; kept in {}", failure.place, failure.error, failure.kept.display());
-        }
-    });
+    give_back_tracked(copies, None);
 }
 
 #[cfg(test)]

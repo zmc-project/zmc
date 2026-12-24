@@ -192,42 +192,6 @@ pub(crate) fn format_index(format: mc_panel::ListFormat) -> usize {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ids(p: &Parsed) -> Vec<String> {
-        p.cells
-            .iter()
-            .map(|(c, w, e)| match c {
-                Cell::Field(f, _, j) => format!("{f:?}:{w}{}{j:?}", if *e { "+" } else { "" }),
-                Cell::Bar => "|".into(),
-                Cell::Space => "_".into(),
-                Cell::Pad(_) => "pad".into(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn розбір_формату_mc() {
-        let p = parse("half 2 type name", false).unwrap();
-        assert!(!p.full);
-        assert_eq!(p.list_cols, 2);
-        assert_eq!(ids(&p), ["Type:1Left", "Name:12+Left"]);
-        let p = parse("full perm space >name:20+ | mtime", false).unwrap();
-        assert!(p.full);
-        assert_eq!(ids(&p), ["Perm:10Left", "_", "Name:20+Right", "|", "Mtime:12Right"]);
-        assert!(parse("half bogus", false).unwrap_err().starts_with("Unknown tag on display format: bogus"));
-    }
-
-    #[test]
-    fn ширини_як_use_display_format() {
-        let p = parse("half type name | size | mtime", false).unwrap();
-        // Панель 59 знакомісць: `usable = 59 - 1 - 1`.
-        assert_eq!(widths(&p.cells, 57), [1, 35, 1, 7, 1, 12]);
-    }
-}
-
 /// Пункти радіо `panel_listing_box`.
 const LIST_FORMATS: [&str; 4] = [
     "&Full file list",
@@ -419,4 +383,40 @@ impl crate::dialog::Dialog for ListingDialog {
     }
 
     crate::dialog::dialog_any!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(p: &Parsed) -> Vec<String> {
+        p.cells
+            .iter()
+            .map(|(c, w, e)| match c {
+                Cell::Field(f, _, j) => format!("{f:?}:{w}{}{j:?}", if *e { "+" } else { "" }),
+                Cell::Bar => "|".into(),
+                Cell::Space => "_".into(),
+                Cell::Pad(_) => "pad".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn розбір_формату_mc() {
+        let p = parse("half 2 type name", false).unwrap();
+        assert!(!p.full);
+        assert_eq!(p.list_cols, 2);
+        assert_eq!(ids(&p), ["Type:1Left", "Name:12+Left"]);
+        let p = parse("full perm space >name:20+ | mtime", false).unwrap();
+        assert!(p.full);
+        assert_eq!(ids(&p), ["Perm:10Left", "_", "Name:20+Right", "|", "Mtime:12Right"]);
+        assert!(parse("half bogus", false).unwrap_err().starts_with("Unknown tag on display format: bogus"));
+    }
+
+    #[test]
+    fn ширини_як_use_display_format() {
+        let p = parse("half type name | size | mtime", false).unwrap();
+        // Панель 59 знакомісць: `usable = 59 - 1 - 1`.
+        assert_eq!(widths(&p.cells, 57), [1, 35, 1, 7, 1, 12]);
+    }
 }

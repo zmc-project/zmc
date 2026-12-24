@@ -2,16 +2,24 @@
 //! один процес на обліковий запис (P-4.3).
 //!
 //! - `serve` — Opsbox;
-//! - `attach [СЕСІЯ]` — stdio ↔ сокет Opsbox, з запуском, якщо його нема;
-//!   номер сесії — повторне підключення до неї;
+//! - `ensure [--build ЗБІРКА]` — запустити Opsbox, якщо його нема, і
+//!   надрукувати шлях його сокета; `--build` — нова сесія для Pult цієї
+//!   збірки: Opsbox іншої збірки заміщає лише Pult збірки самого бінарника
+//!   (P-5.5, WB-4.1);
 //! - `version` — версія збірки.
+//!
+//! Запущений самим `ssh` як `SSH_ASKPASS`, він несе питання `ssh` тому, хто
+//! підключається (`mc_vfs::ssh`).
 
 fn main() -> anyhow::Result<()> {
+    if let Some(code) = mc_vfs::ssh::askpass() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["serve"] => mc_opsbox::serve(),
-        ["attach"] => mc_opsbox::attach(&std::env::current_exe()?, None),
-        ["attach", session] => mc_opsbox::attach(&std::env::current_exe()?, Some(session.parse()?)),
+        ["ensure"] => ensure(None),
+        ["ensure", "--build", build] => ensure(Some(build)),
         ["version"] => {
             println!("{}", mc_proto::BUILD);
             Ok(())
@@ -21,9 +29,17 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         ["-h" | "--help"] => {
-            println!("usage: zmc-opsbox serve|attach [SESSION]|version");
+            println!("usage: zmc-opsbox serve|ensure [--build BUILD]|version");
             Ok(())
         }
-        _ => anyhow::bail!("usage: zmc-opsbox serve|attach [SESSION]|version"),
+        _ => anyhow::bail!("usage: zmc-opsbox serve|ensure [--build BUILD]|version"),
     }
+}
+
+/// Свій бінарник на диску: `serve` — тієї збірки, що стоїть за шляхом зараз
+/// (DR-389).
+fn ensure(build: Option<&str>) -> anyhow::Result<()> {
+    let exe = mc_paths::install::exe().ok_or_else(|| anyhow::anyhow!("cannot find the zmc-opsbox binary"))?;
+    println!("{}", mc_opsbox::ensure(&exe, build)?.display());
+    Ok(())
 }

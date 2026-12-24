@@ -1,6 +1,6 @@
 //! `ops://` у таборі (doc/SPEC-zmc.md §30 розділ 14): бекенд
-//! провайдера `mc_vfs::ops`. На кожен хост — одне з'єднання табору: власний
-//! SSH табору, установка Opsbox там, `attach` у каналі exec і службова сесія
+//! провайдера `mc_vfs::ops`. На кожен хост — одне з'єднання табору: системний
+//! `ssh` табору, установка Opsbox там, його прокинутий сокет і службова сесія
 //! без валізи й shells (P-14.2, P-14.3). Об'єкти Cap'n Proto живуть в
 //! окремому потоці з'єднання; виклики провайдера приходять туди задачами.
 
@@ -14,10 +14,9 @@ use std::time::{Duration, Instant};
 use futures::future::LocalBoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use mc_session::Host;
-use mc_session::remote::{Exec, Ran, Streams};
 use mc_vfs::ops::BoxFut;
-use mc_vfs::sftp::{ExecEvent, Ssh};
-use mc_vfs::{ConnectError, DirEntry, Meta, Server, VfsError, VfsPath, VfsResult, WriteMode};
+use mc_vfs::ssh::{Questions, Ssh};
+use mc_vfs::{DirEntry, Meta, Server, VfsError, VfsPath, VfsResult, WriteMode};
 
 /// Скільки з'єднання живе без роботи (P-14.5).
 const IDLE: Duration = Duration::from_secs(5 * 60);
@@ -54,7 +53,8 @@ pub struct Backend {
     /// з'єднанням і на поверненні службової сесії підключаються наново.
     mirrors: Registry,
     /// Відкриття з'єднання — по одному на хост: виклик, що прийшов під час
-    /// відкриття, бере те саме з'єднання, а не відкриває друге.
+    /// відкриття, бере те саме з'єднання, а не відкриває друге. Замок
+    /// тримає потік з'єднання, доки не покладе клієнта в `clients` (AO-2.2).
     opening: Arc<Mutex<HashMap<Server, Arc<smol::lock::Mutex<()>>>>>,
     /// Хости, до яких іде повторне підключення.
     reconnecting: Arc<Mutex<HashSet<Server>>>,
@@ -86,6 +86,9 @@ struct HostOp {
     /// Операцію табору закінчено без з'єднання (людина скасувала її): хід і
     /// питання хоста нікому не йдуть, дзеркало лише доносить скасування.
     orphan: AtomicBool,
+    /// Рядки переліку, уже доставлені операції табору, — за всіма
+    /// підключеннями дзеркала (R-102).
+    failed_seen: mc_session::FailedSeen,
     cancel: mc_fileops::Cancel,
     progress: Progresses,
     requests: Requests,
@@ -285,25 +288,28 @@ async fn bridged<F: std::future::Future>(requests: Requests, start: impl FnOnce(
     }
 }
 
-/// Питання «Error» вікну операції табору з причиною, після відповіді —
-/// кінець з однією помилкою (PT-6.6): людина бачить причину тим самим
-/// діалогом, що й решту помилок операції.
-async fn ask_error(requests: &Requests, progress: &Progresses, text: String) {
+/// Питання «Error» вікну операції табору про невдале підключення
+/// (PT-6.6): тим самим діалогом, що й решта помилок операції, і Retry
+/// справді пробує знову (R-134). Відповідь закрито — Abort.
+async fn ask_connect(requests: &Requests, text: String) -> mc_fileops::OnError {
     let (reply, answer) = futures::channel::oneshot::channel();
     let _ = requests.unbounded_send(mc_fileops::Request::Error { text, reply });
-    let aborted = answer.await.is_ok_and(|answer| answer == mc_fileops::OnError::Abort);
-    let _ = progress.unbounded_send(mc_fileops::Progress::Finished { errors: 1, aborted });
+    answer.await.unwrap_or(mc_fileops::OnError::Abort)
+}
+
+/// Кінець операції табору з причиною, яку повтор не виправить (операції
+/// вже нема, PT-6.4): питання Skip чи Abort, після відповіді — кінець з
+/// однією помилкою. Retry тут не пропонується: повторювати нічого (R-134).
+async fn end_with_reason(requests: &Requests, progress: &Progresses, text: String) {
+    let (reply, answer) = futures::channel::oneshot::channel();
+    let _ = requests.unbounded_send(mc_fileops::Request::Query { kind: mc_fileops::QueryKind::Failed, text, reply });
+    let aborted = answer.await.is_ok_and(|answer| answer == 1);
+    let _ = progress.unbounded_send(mc_fileops::Progress::Finished { errors: 1, aborted, skipped: false });
 }
 
 /// Причина невдалого підключення для людини (PT-6.6), як у панелі.
-fn connect_text(server: &Server, err: &ConnectError) -> String {
-    let why = match err {
-        ConnectError::AuthFailed => "password required".to_string(),
-        ConnectError::UnknownHost { .. } => "the host key is not trusted".to_string(),
-        ConnectError::HostKeyChanged => "the host key has changed".to_string(),
-        ConnectError::Network(message) => message.clone(),
-    };
-    format!("Cannot connect to {}: {why}", server.label())
+fn connect_text(server: &Server, err: &VfsError) -> String {
+    format!("Cannot connect to {}: {err}", server.label())
 }
 
 impl Backend {
@@ -325,9 +331,9 @@ impl Backend {
         self.mirrored(server, mc_session::OpStart::Copy { sources, target, mode, masks, options }, cancel, progress, requests).await;
     }
 
-    /// Видалення на хості — там само.
-    pub async fn delete(&self, server: &Server, targets: Vec<VfsPath>, cancel: mc_fileops::Cancel, progress: Progresses, requests: Requests) {
-        self.mirrored(server, mc_session::OpStart::Delete { targets }, cancel, progress, requests).await;
+    /// Видалення на хості — там само, і в кошик того хоста.
+    pub async fn delete(&self, server: &Server, targets: Vec<VfsPath>, trash: bool, cancel: mc_fileops::Cancel, progress: Progresses, requests: Requests) {
+        self.mirrored(server, mc_session::OpStart::Delete { targets, trash }, cancel, progress, requests).await;
     }
 
     /// Операція табору на хості — дзеркалом (PT-6.4): запуск із ключем;
@@ -345,6 +351,7 @@ impl Backend {
             dispatched: AtomicBool::new(false),
             attached: AtomicBool::new(false),
             orphan: AtomicBool::new(false),
+            failed_seen: Default::default(),
             cancel: cancel.clone(),
             progress: progress.clone(),
             requests: requests.clone(),
@@ -353,12 +360,46 @@ impl Backend {
         if let Ok(mut mirrors) = self.mirrors.lock() {
             mirrors.entry(server.clone()).or_default().ops.push(op.clone());
         }
-        let client = match self.connected(server).await {
-            Ok(client) => client,
-            Err(err) => {
-                forget_op(&self.mirrors, server, &op);
-                ask_error(&requests, &progress, connect_text(server, &err)).await;
-                return;
+        // Підключення чекається разом зі скасуванням, тим самим тактом, що й
+        // цикл нижче (TS-1.5, PT-2.20): Abort до підключення закінчує
+        // операцію без питання про операцію, якої вже нема (R-177).
+        let client = loop {
+            let connecting = futures::FutureExt::fuse(self.connected(server));
+            futures::pin_mut!(connecting);
+            let connected = loop {
+                let look = futures::FutureExt::fuse(smol::Timer::after(CANCEL_LOOK));
+                futures::pin_mut!(look);
+                futures::select! {
+                    connected = connecting => break Some(connected),
+                    _ = look => {
+                        if cancel.is_cancelled() {
+                            break None;
+                        }
+                    }
+                }
+            };
+            match connected {
+                Some(Ok(client)) => break client,
+                Some(Err(err)) if !cancel.is_cancelled() => {
+                    // Поки питання висить, дзеркала в реєстрі нема: звірка
+                    // іншого з'єднання не запустить його повз відповідь.
+                    forget_op(&self.mirrors, server, &op);
+                    let answer = ask_connect(&requests, connect_text(server, &err)).await;
+                    if answer == mc_fileops::OnError::Retry && !cancel.is_cancelled() {
+                        if let Ok(mut mirrors) = self.mirrors.lock() {
+                            mirrors.entry(server.clone()).or_default().ops.push(op.clone());
+                        }
+                        continue;
+                    }
+                    let aborted = answer == mc_fileops::OnError::Abort || cancel.is_cancelled();
+                    let _ = progress.unbounded_send(mc_fileops::Progress::Finished { errors: 1, aborted, skipped: false });
+                    return;
+                }
+                _ => {
+                    forget_op(&self.mirrors, server, &op);
+                    let _ = progress.unbounded_send(mc_fileops::Progress::Finished { errors: 0, aborted: true, skipped: false });
+                    return;
+                }
             }
         };
         let (job_op, mirrors, job_server) = (op.clone(), self.mirrors.clone(), server.clone());
@@ -384,7 +425,7 @@ impl Backend {
                     // Abort без з'єднання (PT-2.20): вікно закривається
                     // одразу, дзеркало лишається, щоб донести скасування.
                     if !attached && cancel.is_cancelled() && !op.orphan.swap(true, Ordering::SeqCst) {
-                        let _ = progress.unbounded_send(mc_fileops::Progress::Finished { errors: 0, aborted: true });
+                        let _ = progress.unbounded_send(mc_fileops::Progress::Finished { errors: 0, aborted: true, skipped: false });
                         return;
                     }
                 }
@@ -443,7 +484,7 @@ impl Backend {
                 // як для будь-якого місця на ньому.
                 Err(err) => {
                     forget_watch(&this.mirrors, &server, &watch);
-                    watch.answer(Err(VfsError::Connect(err)));
+                    watch.answer(Err(err));
                     let _ = watch.changed.unbounded_send(mc_session::DirChange::Gone);
                     return Ok(());
                 }
@@ -510,16 +551,13 @@ impl Backend {
 
 }
 
-/// Власний SSH табору як канал команд для установки й `attach`.
-struct SshExec(Ssh);
-
 /// Чим табір дістається до Opsbox хоста.
 enum Channel {
-    /// Власний SSH табору: установка й `attach` у каналі exec.
+    /// Системний `ssh` табору: установка, запуск, прокинутий сокет.
     Ssh(Ssh),
     /// Тестовий канал (`ZMC_TEST_OPS_LOCAL`, PT-10.1): Opsbox «хоста» —
     /// цей самий бінарник на цій машині з власними каталогами в цьому
-    /// каталозі, без SSH і установки.
+    /// каталозі, без `ssh` і установки.
     Local(PathBuf),
 }
 
@@ -527,87 +565,36 @@ enum Channel {
 /// живе Opsbox «хоста». Поза тестами її нема.
 const LOCAL_TEST: &str = "ZMC_TEST_OPS_LOCAL";
 
-/// `zmc-opsbox attach` «хоста» тестового каналу: процес на цій машині з
-/// каталогами хоста в `root`.
-fn local_attach(root: &Path, resume: Option<u64>) -> Result<(mc_session::Connection, mc_session::Driver), String> {
-    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    let mut command = std::process::Command::new(exe);
-    command.arg("attach");
-    if let Some(id) = resume {
-        command.arg(id.to_string());
-    }
-    let mut child = command
+/// З'єднання з Opsbox «хоста» тестового каналу. Файл `cut` у його каталозі —
+/// обрив: з'єднання, що є, кінчається, а файл зникає.
+async fn local_host(root: &Path, resume: Option<u64>) -> Result<(mc_session::Connection, mc_session::Driver), String> {
+    use mc_session::socket;
+    let exe = mc_paths::install::exe().ok_or("cannot find the zmc-opsbox binary")?;
+    let out = smol::process::Command::new(exe)
+        .arg("ensure")
         .env("ZMC_TMPDIR", root.join("run"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env_remove(LOCAL_TEST)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .output()
+        .await
         .map_err(|err| err.to_string())?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err("no pipes".into());
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let socket::Knock::Same(stream) = socket::knock(Path::new(&path), socket::LOCAL_KNOCK).await else {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     };
-    let (connection, rpc) = mc_session::connect_stream(smol::Unblock::new(stdout), smol::Unblock::new(stdin));
-    let driver: mc_session::Driver = Box::pin(async move {
-        rpc.await;
-        let _ = child.kill();
-        let _ = smol::unblock(move || child.wait()).await;
-    });
-    Ok((connection, driver))
-}
-
-impl Exec for SshExec {
-    fn run<'a>(&'a self, command: &'a str, input: Option<Vec<u8>>) -> LocalBoxFuture<'a, Result<Ran, String>> {
-        Box::pin(async move {
-            let exec = self.0.exec(command).await.map_err(|err| err.to_string())?;
-            if let Some(input) = input {
-                for chunk in input.chunks(64 * 1024) {
-                    let _ = exec.stdin.unbounded_send(Some(chunk.to_vec()));
-                }
+    let (connection, driver) = socket::connection(socket::enter(stream, resume).await.map_err(|err| err.to_string())?);
+    let cut = root.join("cut");
+    let driver = async move {
+        let broken = async {
+            while std::fs::remove_file(&cut).is_err() {
+                smol::Timer::after(Duration::from_millis(20)).await;
             }
-            let _ = exec.stdin.unbounded_send(None);
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let mut end = mc_vfs::sftp::ExecEnd::Lost(mc_vfs::sftp::EXEC_LOST.to_string());
-            let mut events = exec.events;
-            while let Some(event) = events.next().await {
-                match event {
-                    ExecEvent::Stdout(bytes) => out.extend_from_slice(&bytes),
-                    ExecEvent::Stderr(bytes) => err.extend_from_slice(&bytes),
-                    ExecEvent::Exit(exit) => {
-                        end = exit;
-                        break;
-                    }
-                }
-            }
-            Ok((out, err, end))
-        })
-    }
-
-    fn stream<'a>(&'a self, command: &'a str) -> LocalBoxFuture<'a, Result<Streams, String>> {
-        Box::pin(async move {
-            let exec = self.0.exec(command).await.map_err(|err| err.to_string())?;
-            let (stdout_tx, stdout) = futures::channel::mpsc::unbounded();
-            let (stderr_tx, stderr) = futures::channel::mpsc::unbounded();
-            let mut events = exec.events;
-            let driver = Box::pin(async move {
-                while let Some(event) = events.next().await {
-                    match event {
-                        ExecEvent::Stdout(bytes) => {
-                            let _ = stdout_tx.unbounded_send(bytes);
-                        }
-                        ExecEvent::Stderr(bytes) => {
-                            let _ = stderr_tx.unbounded_send(bytes);
-                        }
-                        ExecEvent::Exit(_) => break,
-                    }
-                }
-            });
-            Ok(Streams { stdin: exec.stdin, stdout, stderr, driver })
-        })
-    }
+        };
+        futures::future::select(driver, std::pin::pin!(broken)).await;
+    };
+    Ok((connection, Box::pin(driver)))
 }
 
 /// Номер «вікна» служби (S-5.3, SC-4.3): свій на процес Opsbox, щоб сесія
@@ -656,23 +643,24 @@ impl Backend {
         }
     }
 
-    /// Черга відкриття з'єднання з хостом `server`.
-    fn gate(&self, server: &Server) -> Arc<smol::lock::Mutex<()>> {
-        self.opening.lock().map(|mut opening| opening.entry(server.clone()).or_default().clone()).unwrap_or_default()
+    /// Черга відкриття з'єднання з хостом `server`: замок, який відкриття
+    /// передає потоку з'єднання.
+    async fn turn(&self, server: &Server) -> Turn {
+        let gate = self.opening.lock().map(|mut opening| opening.entry(server.clone()).or_default().clone()).unwrap_or_default();
+        gate.lock_arc().await
     }
 
     /// З'єднання з хостом: наявне чи нове без питань (ключем); відкривається
     /// по одному на хост.
-    async fn connected(&self, server: &Server) -> Result<Client, ConnectError> {
+    async fn connected(&self, server: &Server) -> VfsResult<Client> {
         if let Some(client) = self.client(server) {
             return Ok(client);
         }
-        let gate = self.gate(server);
-        let _turn = gate.lock().await;
+        let turn = self.turn(server).await;
         if let Some(client) = self.client(server) {
             return Ok(client);
         }
-        self.open(server.clone(), None, false).await
+        self.open(server.clone(), &mc_vfs::ssh::nobody(), turn).await
     }
 
     /// Дзеркала хоста чекають з'єднання (обрив): підключатися наново, доки
@@ -699,11 +687,18 @@ impl Backend {
 
     async fn reconnecting_to(self, server: Server) {
         let mut pause = Duration::from_secs(1);
+        // Хост хоче людину (пароль, ключ): повтор без неї — лише ще одна
+        // невдала спроба в журналі sshd (PT-6.4, CE-4.7, R-63).
+        let mut wants_human = false;
         while self.needs_link(&server) {
             match self.connected(&server).await {
                 Ok(_) => break,
-                Err(ConnectError::Network(_)) => {}
-                Err(err) => self.watches_gone(&server, err),
+                Err(VfsError::ConnectAsks) => {
+                    self.watches_gone(&server);
+                    wants_human = true;
+                    break;
+                }
+                Err(_) => {}
             }
             smol::Timer::after(pause).await;
             pause = (pause * 2).min(RECONNECT_PAUSE);
@@ -711,8 +706,10 @@ impl Backend {
         if let Ok(mut reconnecting) = self.reconnecting.lock() {
             reconnecting.remove(&server);
         }
-        // З'єднання могло обірватись знову, поки прапорець ще стояв.
-        if self.needs_link(&server) {
+        // З'єднання могло обірватись знову, поки прапорець ще стояв. Хост,
+        // що хоче людину, — ні: операції чекають, доки людина підключиться
+        // сама чи скасує їх; наново почне наступний обрив чи нове дзеркало.
+        if !wants_human && self.needs_link(&server) {
             self.reconnect(&server);
         }
     }
@@ -729,22 +726,32 @@ impl Backend {
 
     /// Стеження хоста, що чекають з'єднання, — кінець (PT-6.7): панель
     /// перечитається й спитає людину сама.
-    fn watches_gone(&self, server: &Server, err: ConnectError) {
+    fn watches_gone(&self, server: &Server) {
         let (_, watches) = mirrors_of(&self.mirrors, server);
         for watch in watches.iter().filter(|watch| !watch.attached.load(Ordering::SeqCst)) {
             forget_watch(&self.mirrors, server, watch);
-            watch.answer(Err(VfsError::Connect(err.clone())));
+            watch.answer(Err(VfsError::ConnectAsks));
             let _ = watch.changed.unbounded_send(mc_session::DirChange::Gone);
         }
     }
 
-    /// З'єднання з хостом: SSH, установка, `attach`, службова сесія.
-    async fn open(&self, server: Server, password: Option<String>, trust: bool) -> Result<Client, ConnectError> {
+    /// З'єднання з хостом: `ssh`, установка, сокет Opsbox, службова сесія.
+    ///
+    /// Після `ssh` відкриття — дія потоку з'єднання, а не викликача (AO-2.1,
+    /// AO-2.2): потік бере службову сесію, сам кладе готового клієнта в
+    /// `clients` і лише тоді відпускає чергу хоста (`turn`) і віддає
+    /// готовність. Кинутий викликач (Abort, заміна запиту) нічого не рве —
+    /// з'єднання дістається наступним викликам (R-07).
+    async fn open(&self, server: Server, questions: &Questions, turn: Turn) -> VfsResult<Client> {
         let channel = match std::env::var_os(LOCAL_TEST) {
             Some(root) => Channel::Local(PathBuf::from(root)),
-            None => Channel::Ssh(Ssh::connect(&server, password, trust).await?),
+            None => {
+                let ssh = Ssh::to(&server);
+                ssh.open(questions).await?;
+                Channel::Ssh(ssh)
+            }
         };
-        let (ready_tx, ready) = futures::channel::oneshot::channel::<Result<String, String>>();
+        let (ready_tx, ready) = futures::channel::oneshot::channel::<Result<Client, String>>();
         let (jobs, received) = futures::channel::mpsc::unbounded::<Job>();
         let alive = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicUsize::new(0));
@@ -756,26 +763,22 @@ impl Backend {
         // Номер забирає з'єднання, коли спробує його взяти: з'єднання, що не
         // дійшло до сесії, лишає його наступному.
         let resume = self.sessions.lock().ok().and_then(|sessions| sessions.get(&server).copied());
-        let service = Service { alive: alive.clone(), busy: busy.clone(), done, resume, sessions: self.sessions.clone(), mirrors: self.mirrors.clone(), server: server.clone() };
+        let client = Client { jobs, alive: alive.clone(), busy: busy.clone(), machine: None };
+        let opening = Opening { client, clients: self.clients.clone(), _turn: turn };
+        let service = Service { alive, busy, done, resume, sessions: self.sessions.clone(), mirrors: self.mirrors.clone(), server: server.clone() };
         std::thread::Builder::new()
             .name(format!("ops {}", server.label()))
-            .spawn(move || connection(channel, received, ready_tx, service))
-            .map_err(|err| ConnectError::Network(err.to_string()))?;
+            .spawn(move || connection(channel, received, ready_tx, opening, service))
+            .map_err(|err| VfsError::Connect(err.to_string()))?;
         match ready.await {
-            Ok(Ok(machine)) => {
-                let client = Client { jobs, alive, busy, machine: Some(machine).filter(|id| !id.is_empty()) };
-                if let Ok(mut clients) = self.clients.lock() {
-                    clients.insert(server, client.clone());
-                }
-                Ok(client)
-            }
-            Ok(Err(message)) => Err(ConnectError::Network(message)),
-            Err(_) => Err(ConnectError::Network("the host process did not start".into())),
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(message)) => Err(VfsError::Connect(message)),
+            Err(_) => Err(VfsError::Connect("the host process did not start".into())),
         }
     }
 
     /// Виклик на хості: з'єднання — наявне чи нове без питань (ключем);
-    /// потрібні питання — помилка `Connect`, і Pult спитає людину (I-21.15a).
+    /// потрібні питання — помилка `ConnectAsks`, і Pult спитає людину (I-21.15a).
     fn call<T: Send + 'static>(
         &self,
         server: &Server,
@@ -783,7 +786,7 @@ impl Backend {
     ) -> BoxFut<T> {
         let (this, server) = (self.clone(), server.clone());
         Box::pin(async move {
-            let client = this.connected(&server).await.map_err(VfsError::Connect)?;
+            let client = this.connected(&server).await?;
             let (mut reply, answer) = futures::channel::oneshot::channel();
             // Виклик кинули (Abort у переглядачі, Pult зник) — задача в
             // потоці з'єднання теж кидається, а з нею й запит на хості:
@@ -804,6 +807,31 @@ impl Backend {
             client.jobs.unbounded_send(job).map_err(|_| gone())?;
             answer.await.map_err(|_| gone())?
         })
+    }
+}
+
+/// Черга відкриття хоста, взята викликачем і передана потоку з'єднання.
+type Turn = smol::lock::MutexGuardArc<()>;
+
+/// Відкриття, яке веде потік з'єднання (AO-2.2): клієнт, якого він покладе в
+/// `clients`, і черга хоста — її відпускає лише покладений клієнт чи кінець
+/// невдалого відкриття.
+struct Opening {
+    client: Client,
+    clients: Arc<Mutex<HashMap<Server, Client>>>,
+    _turn: Turn,
+}
+
+impl Opening {
+    /// Службова сесія взята: клієнт — у `clients`, черга хоста вільна.
+    /// Відправник задач тепер тримає лише реєстр (і викликачі), тож прибраний
+    /// звідти клієнт закриває з'єднання, як і раніше.
+    fn install(self, server: &Server, machine: String) -> Client {
+        let client = Client { machine: Some(machine).filter(|id| !id.is_empty()), ..self.client };
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.insert(server.clone(), client.clone());
+        }
+        client
     }
 }
 
@@ -830,22 +858,19 @@ impl Drop for Service {
 fn connection(
     channel: Channel,
     mut jobs: futures::channel::mpsc::UnboundedReceiver<Job>,
-    ready: futures::channel::oneshot::Sender<Result<String, String>>,
+    ready: futures::channel::oneshot::Sender<Result<Client, String>>,
+    opening: Opening,
     service: Service,
 ) {
     let executor = Rc::new(smol::LocalExecutor::new());
     let runner = executor.clone();
     let server = service.server.clone();
     let broken = smol::block_on(runner.run(async move {
-        let (_exec, attached) = match channel {
-            Channel::Ssh(ssh) => {
-                let exec = SshExec(ssh);
-                let attached = mc_session::remote::install_and_attach(&exec, &|command| command.to_string(), service.resume).await;
-                (Some(exec), attached)
-            }
-            Channel::Local(root) => (None, local_attach(&root, service.resume)),
+        let connected = match channel {
+            Channel::Ssh(ssh) => mc_session::remote::connect(&ssh, service.resume, &|_| {}).await,
+            Channel::Local(root) => local_host(&root, service.resume).await,
         };
-        let (connection, driver) = match attached {
+        let (connection, driver) = match connected {
             Ok(connected) => connected,
             Err(err) => {
                 let _ = ready.send(Err(err));
@@ -863,11 +888,10 @@ fn connection(
         // Сесія, покинута обривом, — та сама; її нема (Opsbox хоста
         // перезапускався, сесію закрито) — нова, а дзеркала старої дістають
         // кінець з причиною (SC-3.1, PT-6.4).
-        let asker: Rc<dyn mc_session::Asker> = Rc::new(mc_session::NoAsker);
         let mut taken = None;
         let mut resumed = None;
         if let Some(id) = service.resume {
-            match camp.take(mc_session::Take::Resume(id), window(), asker.clone()).await {
+            match camp.take(mc_session::Take::Resume(id), window()).await {
                 Ok(again) => {
                     taken = Some(again);
                     resumed = Some(Ok(()));
@@ -886,7 +910,7 @@ fn connection(
         }
         let taken = match taken {
             Some(taken) => taken,
-            None => match camp.take(mc_session::Take::New, window(), asker).await {
+            None => match camp.take(mc_session::Take::New, window()).await {
                 Ok(taken) => taken,
                 Err(err) => {
                     let _ = ready.send(Err(err.to_string()));
@@ -915,7 +939,10 @@ fn connection(
             })
         };
         spawn(Box::pin(reconcile(host.clone(), resumed, service.mirrors.clone(), service.server.clone(), spawn.clone())));
-        let _ = ready.send(Ok(camp.info().machine_id.clone()));
+        // Клієнта кладе сам потік: викликач, якого вже кинули, готовності не
+        // дочекається, а з'єднання й сесія лишаються наступним (R-07).
+        let client = opening.install(&service.server, camp.info().machine_id.clone());
+        let _ = ready.send(Ok(client));
         let mut last = Instant::now();
         let mut broken = false;
         loop {
@@ -934,9 +961,13 @@ fn connection(
                     break;
                 }
                 _ = tick => {
-                    // Операції табору тримають службову сесію й тоді, коли
-                    // їхнє дзеркало ще не підключене (PT-6.5).
-                    if busy.load(Ordering::SeqCst) == 0 && last.elapsed() > IDLE && mirrors_of(&service.mirrors, &service.server).0.is_empty() {
+                    // Простій рахується від кінця роботи (P-14.5): поки
+                    // задача йде (стеження панелі — довга) чи операція
+                    // табору тримає службову сесію, хоч її дзеркало ще не
+                    // підключене (PT-6.5), робота триває зараз.
+                    if busy.load(Ordering::SeqCst) != 0 || !mirrors_of(&service.mirrors, &service.server).0.is_empty() {
+                        last = Instant::now();
+                    } else if last.elapsed() > IDLE {
                         break;
                     }
                 }
@@ -950,7 +981,10 @@ fn connection(
             }
             return true;
         }
-        let close = camp.close_session(taken_id);
+        // Свою сесію закриває метод самої сесії: метод табору сесію, яку
+        // тримає це ж з'єднання, не закриває (SC-4.5), і вона лишилась би на
+        // хості покинутою на добу (R-39).
+        let close = host.close();
         let timeout = smol::Timer::after(Duration::from_millis(1500));
         futures::select! {
             _ = close.fuse() => {}
@@ -1045,9 +1079,9 @@ async fn run_op(host: Host, op: Arc<HostOp>, mirrors: Registry, server: Server) 
     let driven = if !op.dispatched.swap(true, Ordering::SeqCst) {
         let Some(start) = op.start.lock().ok().and_then(|mut start| start.take()) else { return };
         let got = op.clone();
-        bridged(requests, |asks| host.operations().start_keyed(start, op.key, op.cancel.clone(), progress, asks, move |id| got.set_id(id))).await
+        bridged(requests, |asks| host.operations().start_keyed(start, op.key, op.cancel.clone(), progress, asks, op.failed_seen.clone(), move |id| got.set_id(id))).await
     } else if let Some(id) = op.id() {
-        bridged(requests, |asks| host.operations().follow(id, op.cancel.clone(), progress, asks)).await
+        bridged(requests, |asks| host.operations().follow(id, op.cancel.clone(), progress, asks, op.failed_seen.clone())).await
     } else {
         // Запуск пішов, а номера нема: операцію знайде звірка за ключем.
         return;
@@ -1075,8 +1109,10 @@ async fn run_op(host: Host, op: Arc<HostOp>, mirrors: Registry, server: Server) 
 /// табору, після відповіді — кінець з помилкою.
 async fn give_up(op: Arc<HostOp>, mirrors: Registry, server: Server, text: String) {
     forget_op(&mirrors, &server, &op);
-    if !op.orphan.load(Ordering::SeqCst) {
-        ask_error(&op.requests, &op.progress, text).await;
+    // Кінець операції табору — один: хто перший позначив її закінченою
+    // (тут чи Abort без з'єднання в `mirrored`), той і шле (R-501).
+    if !op.orphan.swap(true, Ordering::SeqCst) {
+        end_with_reason(&op.requests, &op.progress, text).await;
     }
     let _ = op.events.unbounded_send(OpEvent::Ended);
 }
@@ -1132,17 +1168,16 @@ async fn attach_watch(host: Host, watch: Arc<HostWatch>, again: bool, mirrors: R
 }
 
 impl mc_vfs::ops::Backend for Backend {
-    fn connect(&self, server: &Server, password: Option<String>, trust: bool) -> mc_vfs::ops::ConnectFut {
+    fn connect(&self, server: &Server, questions: Questions) -> BoxFut<()> {
         let (this, server) = (self.clone(), server.clone());
         Box::pin(async move {
             // Живе з'єднання — те саме: нове закрило б службову сесію з
             // операціями й стеженнями, що в ній ідуть.
-            let gate = this.gate(&server);
-            let _turn = gate.lock().await;
+            let turn = this.turn(&server).await;
             if this.client(&server).is_some() {
                 return Ok(());
             }
-            this.open(server, password, trust).await.map(|_| ())
+            this.open(server, &questions, turn).await.map(|_| ())
         })
     }
 
@@ -1164,6 +1199,11 @@ impl mc_vfs::ops::Backend for Backend {
     fn read_range(&self, server: &Server, path: &VfsPath, offset: u64, count: usize) -> BoxFut<Vec<u8>> {
         let path = path.clone();
         self.call(server, move |host| Box::pin(host.files().read_range(&path, offset, count)))
+    }
+
+    fn is_sparse(&self, server: &Server, path: &VfsPath) -> BoxFut<bool> {
+        let path = path.clone();
+        self.call(server, move |host| Box::pin(host.files().is_sparse(&path)))
     }
 
     fn open_target(&self, server: &Server, path: &VfsPath, how: WriteMode, sync: bool, sparse: bool, create_mode: Option<u32>) -> BoxFut<Box<dyn mc_vfs::ops::RemoteTarget>> {
@@ -1206,8 +1246,23 @@ impl mc_vfs::ops::Backend for Backend {
                         // байтів, `ByteSink.end`).
                         Command::Write(chunk, reply) if first => {
                             first = false;
-                            early.chunks.push(writer.write(&chunk).boxed_local());
-                            let _ = reply.send(Ok(()));
+                            // Шматки — по 64 КіБ і тут (P-5.3, R-237): до
+                            // відповіді запису йде лише перший, а решта першого
+                            // шматка насоса — після неї.
+                            let (head, rest) = chunk.split_at(chunk.len().min(PIECE));
+                            early.chunks.push(writer.write(head).boxed_local());
+                            if rest.is_empty() {
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                let mut sent = early.settle().await;
+                                for piece in rest.chunks(PIECE) {
+                                    if sent.is_err() {
+                                        break;
+                                    }
+                                    sent = writer.write(piece).await;
+                                }
+                                let _ = reply.send(sent);
+                            }
                         }
                         Command::Write(chunk, reply) => {
                             let mut sent = early.settle().await;
@@ -1298,42 +1353,38 @@ impl mc_vfs::ops::Backend for Backend {
     }
 
     fn tree_size(&self, server: &Server, path: &VfsPath) -> BoxFut<(u64, usize)> {
-        // Файл хоста: `du` і лічба файлів — на хості, без обходу мережею
-        // (P-14.3). Архів, що там лежить, — його індексом, каталог за
-        // каталогом (TS-8.1).
-        let VfsPath::Local(local) = path else {
-            let root = path.clone();
-            return self.call(server, move |host| {
-                Box::pin(async move {
-                    let (mut bytes, mut count) = (0u64, 0usize);
-                    let mut dirs = vec![root];
-                    while let Some(dir) = dirs.pop() {
-                        for entry in host.panel().read_dir(&dir, true).await?.entries {
-                            if entry.meta.is_dir() {
-                                dirs.push(dir.join(&entry.name));
-                            } else {
-                                bytes += entry.meta.size;
-                                count += 1;
-                            }
-                        }
-                    }
-                    Ok((bytes, count))
-                })
-            });
+        // Файл хоста: підрахунок на хості, без обходу мережею (P-14.3), тим
+        // самим правилом, що локально й на SFTP (HR-2.1, R-79). Архів, що там
+        // лежить, ім'я не в UTF-8 (у команду shell не лягає, R-94) чи хост
+        // без `find -printf` — обхід каталог за каталогом (TS-8.1).
+        let command = match path {
+            VfsPath::Local(local) => local.to_str().map(|local| mc_vfs::sftp::tree_size_command(&mc_vfs::sftp::shell_quote(local))),
+            _ => None,
         };
-        let quoted = mc_vfs::sftp::shell_quote(&local.to_string_lossy());
-        let command = format!("du -sb -- {quoted} && find {quoted} ! -type d | wc -l");
+        let root = path.clone();
         self.call(server, move |host| {
             Box::pin(async move {
-                let (out, _, code) = host.launch().capture(&command, Path::new("/")).await?;
-                let out = String::from_utf8_lossy(&out);
-                let mut lines = out.lines();
-                let bytes = lines.next().and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse().ok());
-                let count = lines.next().and_then(|l| l.trim().parse().ok());
-                match (code, bytes, count) {
-                    (Some(0), Some(bytes), Some(count)) => Ok((bytes, count)),
-                    _ => Err(VfsError::Protocol("du failed on the host".into())),
+                if let Some(command) = command
+                    && let Ok((out, _, _)) = host.launch().capture(&command, Path::new("/")).await
+                    && let Some(size) = mc_vfs::sftp::parse_tree_size(&out)
+                {
+                    return Ok(size);
                 }
+                let (mut bytes, mut count) = (0u64, 0usize);
+                let mut dirs = vec![root];
+                while let Some(dir) = dirs.pop() {
+                    // Нечитаний підкаталог пропускається, як локально.
+                    let Ok(listing) = host.panel().read_dir(&dir, true).await else { continue };
+                    for entry in listing.entries {
+                        if entry.meta.is_dir() {
+                            dirs.push(dir.join(&entry.name));
+                        } else {
+                            bytes += entry.meta.size;
+                            count += 1;
+                        }
+                    }
+                }
+                Ok((bytes, count))
             })
         })
     }
@@ -1350,7 +1401,7 @@ impl mc_vfs::ops::Backend for Backend {
     fn machine_id(&self, server: &Server) -> BoxFut<Option<String>> {
         let (this, server) = (self.clone(), server.clone());
         Box::pin(async move {
-            let client = this.connected(&server).await.map_err(VfsError::Connect)?;
+            let client = this.connected(&server).await?;
             Ok(client.machine)
         })
     }
@@ -1370,7 +1421,7 @@ impl mc_vfs::ops::Backend for Backend {
 
 /// Відповідь запису й перший шматок, послані до неї (PT-6.18).
 struct Early {
-    start: Option<LocalBoxFuture<'static, VfsResult<u64>>>,
+    start: Option<mc_session::Reply<VfsResult<u64>>>,
     /// Хост відмовив у записі: причина з відповіді.
     refused: Option<VfsError>,
     chunks: Vec<LocalBoxFuture<'static, VfsResult<()>>>,
@@ -1481,6 +1532,7 @@ enum ViewCommand {
     Probe(Reply<crate::view::Probe>),
     Lines(Reply<u64>),
     Window(u64, u32, Reply<mc_session::FileWindow>),
+    Markdown(mc_markdown::At, u32, u32, u64, Reply<mc_markdown::Answer>),
 }
 
 /// Відповідь на виклик — коли вона є; табір кинув виклик — запит на хості
@@ -1505,6 +1557,7 @@ impl ViewCommand {
             ViewCommand::Search(pattern, options, from, to, codepage, reply) => answer(reply, file.search(&pattern, &options, from, to, &codepage)).boxed_local(),
             ViewCommand::Lines(reply) => answer(reply, file.lines()).boxed_local(),
             ViewCommand::Window(pos, after, reply) => answer(reply, file.window(pos, after)).boxed_local(),
+            ViewCommand::Markdown(at, before, after, known, reply) => answer(reply, file.markdown(&at, before, after, known, false)).boxed_local(),
             ViewCommand::Probe(reply) => {
                 let probe = file.probe();
                 answer(reply, async move { probe.await.map(host_probe) }).boxed_local()
@@ -1558,6 +1611,10 @@ impl HostView {
 
     pub fn window(&self, pos: u64, after: u32) -> BoxFut<mc_session::FileWindow> {
         self.ask(|reply| ViewCommand::Window(pos, after, reply))
+    }
+
+    pub fn markdown(&self, at: mc_markdown::At, before: u32, after: u32, known: u64) -> BoxFut<mc_markdown::Answer> {
+        self.ask(|reply| ViewCommand::Markdown(at, before, after, known, reply))
     }
 
     pub fn probe(&self) -> BoxFut<crate::view::Probe> {

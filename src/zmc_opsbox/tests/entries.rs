@@ -7,7 +7,8 @@
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
-use std::rc::Rc;
+mod common;
+
 
 use mc_session::document::EntryHow;
 use mc_session::{CampLink, Found, Host, Take};
@@ -57,27 +58,22 @@ impl Opsbox {
         std::env::temp_dir().join(format!("zmc-{}", self.id))
     }
 
-    /// `attach` і рукостискання.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, std::process::Child) {
+    /// З'єднання і рукостискання.
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, common::Wire) {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        let mut child = command
+        command.arg("ensure");
+        command
             .env("ZMC_TMPDIR", self.run_dir())
-            .env("XDG_STATE_HOME", self.state_dir())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+            .env("XDG_STATE_HOME", self.state_dir());
+        let mut child = common::enter(&mut command, None);
+        let (connection, driver) = child.connection();
         ex.spawn(driver).detach();
         (CampLink::hello_as(connection, "laptop", mc_proto::BUILD).await.unwrap(), child)
     }
 }
 
 async fn host(camp: &CampLink) -> Host {
-    camp.take(Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap().host
+    camp.take(Take::New, 1).await.unwrap().host
 }
 
 /// Прогін тесту: Opsbox, сесія і каталог файлів.
@@ -89,6 +85,21 @@ fn run(test: impl AsyncFnOnce(Host, std::path::PathBuf)) {
     smol::block_on(ex.run(async {
         let (camp, _child) = opsbox.connect(&ex).await;
         test(host(&camp).await, dir).await;
+    }));
+}
+
+/// Два вікна того самого Opsbox: дві сесії, у кожної свій список пунктів.
+fn run_two(test: impl AsyncFnOnce(Host, Host, std::path::PathBuf)) {
+    let opsbox = Opsbox::new();
+    let dir = opsbox.dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let ex = smol::LocalExecutor::new();
+    smol::block_on(ex.run(async {
+        let (camp, _child) = opsbox.connect(&ex).await;
+        let (camp2, _child2) = opsbox.connect(&ex).await;
+        let first = host(&camp).await;
+        let second = camp2.take(Take::New, 2).await.unwrap().host;
+        test(first, second, dir).await;
     }));
 }
 
@@ -252,24 +263,28 @@ fn replica_text(opened: &mc_session::document::Opened) -> text::Buffer {
 
 /// PT-5.12: Save As у файл, відкритий іншим пунктом без правок, — відповідь
 /// запису несе репліку того документа для пункту екрана: текст, знімок і
-/// об'єкт документа, правка на якому доходить до іншого пункту, — без
-/// окремого `open`.
+/// об'єкт документа, правка на якому доходить до пункту іншої сесії, — без
+/// окремого `open`. Пункт тієї самої сесії на тому місці знято тим самим
+/// кроком (EK-1.3, SPEC save-end SE-4.1): номер — у відповіді, документ живе
+/// пунктом, що перейшов.
 #[test]
 fn save_as_joined_зі_станом() {
     use futures::StreamExt as _;
     use mc_session::document::{Event, SaveOptions, Saved};
-    run(async |host, dir| {
+    run_two(async |host, other, dir| {
         let (from, to) = (dir.join("from.txt"), dir.join("to.txt"));
         std::fs::write(&from, "новий\n").unwrap();
         std::fs::write(&to, "старий\n").unwrap();
-        let open = async |path: &std::path::Path| {
+        let open = async |host: &Host, path: &std::path::Path| {
             let Found { object, reply } = host.documents().add(&place(path), EntryHow::Edit);
             let opened = object.open("", 0).await.unwrap();
             (reply.await.unwrap().0, opened)
         };
-        let (a, (_, document_a, _, _)) = open(&from).await;
-        let (b, (_, _document_b, _sender_b, mut events_b)) = open(&to).await;
+        let (a, (_, document_a, _, _)) = open(&host, &from).await;
+        let (b, _opened_b) = open(&host, &to).await;
+        let (c, (_, _document_c, _sender_c, mut events_c)) = open(&other, &to).await;
         let saved = document_a.save_as(&VfsPath::Local(to.clone()), 0, &SaveOptions { check_modified: true }).await.unwrap();
+        assert_eq!(saved.dropped(), [b], "двійник цієї сесії знято");
         let Saved::Joined(joined) = saved else { panic!("чекали Joined, а не {saved:?}") };
         let (opened, document, _events) = joined.replica().expect("репліка в самій відповіді");
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "новий\n");
@@ -277,21 +292,86 @@ fn save_as_joined_зі_станом() {
         let mut buffer = replica_text(&opened);
         assert_eq!(buffer.text(), "новий\n", "репліка — документа, у який влився запис");
         let list = host.documents().list().await.unwrap();
-        let info = list.iter().find(|info| info.entry == a).unwrap();
-        assert_eq!((info.place.clone(), info.others), (place(&to), 1), "пункт a — на тому документі, спільному з b");
-        // Правка через об'єкт документа з відповіді доходить до пункту b:
+        assert_eq!(list.iter().map(|info| (info.entry, info.place.clone(), info.others)).collect::<Vec<_>>(), [(a, place(&to), 1)], "на місці один пункт сесії; документ спільний із пунктом іншої сесії");
+        let list = other.documents().list().await.unwrap();
+        assert_eq!(list.iter().map(|info| info.entry).collect::<Vec<_>>(), [c], "іншої сесії не зачеплено");
+        // Правка через об'єкт документа з відповіді доходить до пункту c:
         // документ той самий.
         let op = buffer.edit([(0..0, "+")]);
         document.edit(&[op], &[1]).await;
         loop {
-            match events_b.next().await.expect("подія пункту b") {
+            match events_c.next().await.expect("подія пункту c") {
                 Event::Ops(_) => break,
                 _ => continue,
             }
         }
-        for entry in [a, b] {
-            host.documents().entry(entry).close(true, None).await.unwrap();
+        host.documents().entry(a).close(true, None).await.unwrap();
+        other.documents().entry(c).close(true, None).await.unwrap();
+    });
+}
+
+/// EK-1.3, SPEC save-end SE-4.1: Save As у файл, відкритий у цій сесії F3 без
+/// буфера, — пункт, що перейшов, на місці один, а пункт перегляду знято тим
+/// самим кроком; пункт іншої сесії на тому самому місці лишається.
+#[test]
+fn save_as_знімає_пункт_перегляду_цієї_сесії() {
+    use mc_session::document::{SaveOptions, Saved};
+    run_two(async |host, other, dir| {
+        let (from, to) = (dir.join("from.txt"), dir.join("to.txt"));
+        std::fs::write(&from, "новий\n").unwrap();
+        std::fs::write(&to, "старий\n").unwrap();
+        let Found { object: entry_a, reply } = host.documents().add(&place(&from), EntryHow::Edit);
+        let (_, document_a, _, _) = entry_a.open("", 0).await.unwrap();
+        let (a, _) = reply.await.unwrap();
+        let (viewed, _) = host.documents().add(&place(&to), EntryHow::View).reply.await.unwrap();
+        let (kept, _) = other.documents().add(&place(&to), EntryHow::View).reply.await.unwrap();
+        let saved = document_a.save_as(&VfsPath::Local(to.clone()), 0, &SaveOptions { check_modified: true }).await.unwrap();
+        assert!(matches!(saved, Saved::Saved(_)), "{saved:?}");
+        assert_eq!(saved.dropped(), [viewed]);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "новий\n");
+        let list = host.documents().list().await.unwrap();
+        assert_eq!(list.iter().map(|info| (info.entry, info.place.clone())).collect::<Vec<_>>(), [(a, place(&to))]);
+        let list = other.documents().list().await.unwrap();
+        assert_eq!(list.iter().map(|info| info.entry).collect::<Vec<_>>(), [kept]);
+        // Запис на своє місце нікого не знімає.
+        let saved = document_a.save(&SaveOptions { check_modified: true }).await.unwrap();
+        assert!(saved.dropped().is_empty());
+        host.documents().entry(a).close(true, None).await.unwrap();
+    });
+}
+
+/// MD-9.3, SPEC section-write SW-1.4: F4 на розділі Markdown — правка, що
+/// дописала заголовок того самого рівня, записується, а наступне збереження
+/// відмовляє (і з «Save anyway»), а не пише весь текст у першу частину.
+#[test]
+fn f4_розділу_після_розпаду_відмовляє() {
+    use mc_session::document::{SaveOptions, Saved};
+    run(async |host, dir| {
+        let file = dir.join("doc.md");
+        std::fs::write(&file, "# A\nперший\n# B\nдругий\n").unwrap();
+        let root = VfsPath::Markdown { file: Box::new(VfsPath::Local(file.clone())), inner: String::new() };
+        host.panel().read_dir(&root, true).await.unwrap();
+        let section = DocPlace::Path(root.join("01 A.md"));
+        let Found { object: edit, reply } = host.documents().add(&section, EntryHow::Edit);
+        let (opened, document, _, _) = edit.open("", 0).await.unwrap();
+        let entry = reply.await.unwrap().0;
+        let mut buffer = replica_text(&opened);
+        let end = buffer.len();
+        let op = buffer.edit([(end..end, "# Next\nще\n")]);
+        document.edit(&[op], &[1]).await;
+        let saved = document.save(&SaveOptions { check_modified: true }).await.unwrap();
+        assert!(matches!(saved, Saved::Saved(_)), "{saved:?}");
+        let split = "# A\nперший\n# Next\nще\n# B\nдругий\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), split);
+        let end = buffer.len();
+        let op = buffer.edit([(end..end, "і ще\n")]);
+        document.edit(&[op], &[2]).await;
+        for check_modified in [true, false] {
+            let refused = document.save(&SaveOptions { check_modified }).await;
+            assert!(matches!(&refused, Err(VfsError::Io(text)) if text.contains("no longer where it was")), "{refused:?}");
         }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), split, "документ не змінено");
+        host.documents().entry(entry).close(true, None).await.unwrap();
     });
 }
 
@@ -317,6 +397,34 @@ fn показ_файла_з_буфером_над_знімком() {
         let bytes = shown.read(0, 0).await.unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "+рядок\r\nдругий\r\n", "знімок — з правкою, з переносами файла");
         assert_eq!(viewed.probe.size, "+рядок\r\nдругий\r\n".len() as u64);
+        assert_eq!(viewed.codepage, "", "документ у UTF-8");
+        // Частини Markdown — теж зі знімка (MR-1.3).
+        let mc_markdown::Answer::Parts(parts) = shown.markdown(&mc_markdown::At::Line(0), 0, 99, 0, false).await.unwrap() else { panic!() };
+        assert_eq!(parts.text.concat(), "+рядок\r\nдругий\r\n");
+        view.close(false, None).await.unwrap();
+        edit.close(true, None).await.unwrap();
+    });
+}
+
+/// SPEC instant-open FO-2.3, FO-11.2 (B-180): знімок документа не в UTF-8
+/// закодовано його сторінкою, і відповідь перегляду її називає — вікно над
+/// знімком декодується нею, а не простим переглядачем.
+#[test]
+fn знімок_не_в_utf8_зі_сторінкою_документа() {
+    run(async |host, dir| {
+        let file = dir.join("cp.txt");
+        // «Привіт» у CP1251.
+        std::fs::write(&file, [0xCF, 0xF0, 0xE8, 0xE2, 0xB3, 0xF2, b'\n']).unwrap();
+        let Found { object: edit, reply } = host.documents().add(&place(&file), EntryHow::Edit);
+        edit.open("CP1251", 0).await.unwrap();
+        reply.await.unwrap();
+        let Found { object: view, reply } = host.documents().add(&place(&file), EntryHow::View);
+        reply.await.unwrap();
+        let Found { object: shown, reply: viewed } = view.view();
+        let viewed = viewed.await.unwrap();
+        assert!(viewed.buffered);
+        assert_eq!(viewed.codepage, "CP1251");
+        assert_eq!(shown.read(0, 0).await.unwrap(), vec![0xCF, 0xF0, 0xE8, 0xE2, 0xB3, 0xF2, b'\n'], "знімок — у сторінці документа");
         view.close(false, None).await.unwrap();
         edit.close(true, None).await.unwrap();
     });

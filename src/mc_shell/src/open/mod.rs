@@ -17,10 +17,13 @@ use super::*;
 mod edit;
 mod screen;
 mod view;
+pub(crate) mod aim;
 pub(crate) mod stages;
 pub(crate) mod window;
 
-pub(crate) use screen::{AfterSave, Body, FileMode, FileScreen, FileView, GotoBy};
+pub(crate) use screen::{Body, Doc, FileMode, FileScreen, FileView, GotoBy, Holder, Shown};
+pub(crate) use aim::Aim;
+pub(crate) use window::{Asked, Placed, WinText};
 
 /// Набір наперед відкриття (SPEC instant-open FO-6): від F3 чи F4 до першого
 /// кадру файла клавіші належать файлу — стають у чергу й віддаються його
@@ -50,7 +53,7 @@ pub(crate) struct TypeaheadHold {
 
 impl TypeaheadHold {
     /// Клавіші вікна відтепер ідуть у чергу цього відкриття.
-    fn new(state: Rc<RefCell<FileTypeahead>>) -> Self {
+    pub(crate) fn new(state: Rc<RefCell<FileTypeahead>>) -> Self {
         let token = HOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         *state.borrow_mut() = FileTypeahead::Pending(token, Vec::new());
         Self { state, token }
@@ -65,11 +68,24 @@ impl TypeaheadHold {
         }
     }
 
+    /// Чи скасовано відкриття: Esc чи вже новіше відкриття з набором
+    /// наперед (стан після Esc перейшов до нього, opening OP-2.2, R-129).
+    pub(crate) fn cancelled(&self) -> bool {
+        self.watch().cancelled()
+    }
+
+    /// Спостерігач скасування для другої половини того самого відкриття
+    /// (OP-2.1): черги він не тримає.
+    pub(crate) fn watch(&self) -> TypeaheadWatch {
+        TypeaheadWatch { state: self.state.clone(), token: self.token }
+    }
+
     /// Екран файла став (FO-6.2): черга — йому, наступним кадром.
-    /// Відкриття скасоване Esc — `false`, екран не ставиться.
+    /// Відкриття скасоване Esc чи витіснене новішим — `false`, екран не
+    /// ставиться.
     pub(crate) fn place(self, window: &mut Window) -> bool {
         match self.take() {
-            Some(FileTypeahead::Cancelled(_)) => false,
+            Some(FileTypeahead::Cancelled(_)) | None => false,
             Some(FileTypeahead::Pending(_, keys)) if !keys.is_empty() => {
                 window.on_next_frame(move |window, cx| {
                     for key in keys {
@@ -86,7 +102,22 @@ impl TypeaheadHold {
     /// кидається (FO-6.3). Відкриття скасоване Esc — `false`, продовження не
     /// буде (FO-6.2).
     pub(crate) fn release(self) -> bool {
-        !matches!(self.take(), Some(FileTypeahead::Cancelled(_)))
+        matches!(self.take(), Some(FileTypeahead::Pending(..)))
+    }
+}
+
+/// Чи скасовано відкриття з набором наперед (`TypeaheadHold::watch`).
+pub(crate) struct TypeaheadWatch {
+    state: Rc<RefCell<FileTypeahead>>,
+    token: u64,
+}
+
+impl TypeaheadWatch {
+    pub(crate) fn cancelled(&self) -> bool {
+        match &*self.state.borrow() {
+            FileTypeahead::Pending(token, _) => *token != self.token,
+            FileTypeahead::Cancelled(_) | FileTypeahead::Idle => true,
+        }
     }
 }
 
@@ -107,11 +138,12 @@ pub(crate) type Then = Box<dyn FnOnce(&mut McShell, u64, &mut Window, &mut Conte
 pub(crate) enum Open {
     /// Найкращий показ (SPEC I-18.10) з дією `mc.ext.ini`.
     View,
-    /// View raw (Shift+F3): завжди текстом, з дією `mc.ext.ini`.
+    /// Текстом, без дії `mc.ext.ini`, Markdown і картинок: View raw
+    /// (Sht-F3), View file і `%view` без команди й без прапорців (FO-5.1).
     Raw,
     /// Редагування.
     Edit,
-    /// Простий переглядач з режимами (Runs, `%view`, View file), без
+    /// Простий переглядач з режимами (Runs, `%view` з HEX чи nroff), без
     /// `mc.ext.ini`.
     Text(ViewerSetup),
     /// Простий переглядач над уже прочитаним (дані `zmc-cmd`) чи над виводом
@@ -137,9 +169,10 @@ pub(crate) enum Top {
 /// Де стати у відкритому файлі.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum At {
-    /// Каретка редактора.
-    Caret(mc_text::column::TextPos),
-    /// Верхній рядок показу.
+    /// Каретка редактора — місце у файлі, а не точка буфера: у вікні файла
+    /// їх переводить вікно (SPEC first-stage-edit FS-1.3).
+    Caret(mc_textfile::place::FilePlace),
+    /// Верхній рядок показу: рядок файла чи зміщення у файлі.
     Top(Top),
 }
 
@@ -155,7 +188,7 @@ pub(crate) struct OpenRequest {
     /// «File is too large» уже підтверджено.
     pub confirmed: bool,
     /// Пункт списку сесії, який показує запит (bigjob screen-cache EK-2.2):
-    /// узятий з Alt+` чи щойно доданий `open_file`.
+    /// узятий з Alt-` чи щойно доданий `open_file`.
     pub claim: Option<EntryClaim>,
     /// Екран, на який лягає показ (OP-5.2): файл законно буває на двох
     /// екранах (FL-4.3). `None` — уже відкритий екран цього файла чи новий.
@@ -442,9 +475,9 @@ impl McShell {
         self.claim_key(request)
     }
 
-    /// Сторінка для файла не в UTF-8 (`fallback_codepage`); далі Alt+E.
+    /// Сторінка для файла не в UTF-8 (`fallback_codepage`); далі Alt-e.
     pub(super) fn fallback_codepage(&self) -> String {
-        if mc_editor::Charset::named(&self.conf.config().editor.fallback_codepage).is_some() {
+        if matches!(mc_editor::Charset::named(&self.conf.config().editor.fallback_codepage), Ok(Some(_))) {
             self.conf.config().editor.fallback_codepage.clone()
         } else {
             "ISO-8859-1".to_string()
@@ -454,10 +487,16 @@ impl McShell {
     /// Відповідь на «File is too large»: Yes — відкрити, No — відкриття не
     /// буде.
     pub(crate) fn answer_edit_large(&mut self, yes: bool, request: Shared, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(request) = request.take() else { return };
-        if yes {
-            self.open_file(request.confirmed(true), window, cx);
+        let Some(mut request) = request.take() else { return };
+        if !yes {
+            return;
         }
+        // Пункт запиту, поки висіло питання, закрили: відкриття — наново, без
+        // номера пункту, а не тихо ніщо (SB-4.1, R-495).
+        if !self.claim_key(&mut request) {
+            request.claim = None;
+        }
+        self.open_file(request.confirmed(true), window, cx);
     }
 
     /// Екран пункту `entry` списку сесії.
@@ -489,7 +528,8 @@ impl McShell {
         if let Some(old) = file.bind_entry(key)
             && Some(old.number()) != file.entry()
         {
-            cx.spawn(async move |_, _| old.close(false, None).await).detach();
+            let close = old.close(false, None);
+            cx.spawn(async move |_, _| close.await).detach();
         }
     }
 

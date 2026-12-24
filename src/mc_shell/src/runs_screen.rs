@@ -4,20 +4,27 @@
 //! рядки підвантажуються там, куди гортають. Унизу — Prompt. Повний вивід — у
 //! Viewer.
 
+use std::ops::Range;
+
 use gpui::{MouseMoveEvent, MouseUpEvent};
+use mc_scroll::Glide;
 use mc_session::run::RunState;
 use mc_termview::canvas::{grid_cell, sgr_cells};
 use mc_text::sgr;
 
 use super::*;
 use crate::runs::{FOLD, ShellScreen};
+use crate::runscroll::Scroller;
+use crate::scrolling::{Shift, above, paces};
 
 /// Стан Main log вікна.
 #[derive(Default)]
 pub(crate) struct MainLog {
-    /// Прокрутка: на скільки рядків угору від кінця.
-    pub scroll: usize,
-    /// Позначений запис (Alt+[ / Alt+]).
+    /// Місце: на скільки рядків угору від кінця. Новий вивід зсуває вигляд: це
+    /// не жест.
+    scroll: usize,
+    glide: Glide,
+    /// Позначений запис (Alt-[ / Alt-]).
     pub mark: Option<u64>,
     /// Пошук: останній текст і де знайдено.
     pub search: Option<(String, u64, u32)>,
@@ -27,34 +34,101 @@ pub(crate) struct MainLog {
 
 impl MainLog {
     /// Новий Run (SH-9.6): журнал — на кінці, позначка — геть, як позиція
-    /// історії Prompt після команди. Alt+[ знову починає з найновішого
+    /// історії Prompt після команди. Alt-[ знову починає з найновішого
     /// запису, F3 без позначки — останній довгий вивід.
     pub(crate) fn follow(&mut self) {
-        self.scroll = 0;
+        self.stand(0);
         self.mark = None;
+    }
+
+    /// Стати на назване місце (GL-2.6).
+    fn stand(&mut self, scroll: usize) {
+        self.scroll = scroll;
+        self.glide.stop();
+    }
+
+    /// Зсув людини; `max` — найбільша прокрутка.
+    fn shift(&mut self, shift: Shift, max: usize) {
+        let scroll = &mut self.scroll;
+        shift.apply(&mut self.glide, |by| {
+            let from = (*scroll).min(max) as i64;
+            let to = (from - by).clamp(0, max as i64);
+            *scroll = to as usize;
+            from - to
+        });
+        let (back, ahead) = (max - self.scroll, self.scroll);
+        self.glide.limit(back as f64, ahead as f64);
+    }
+
+    pub(crate) fn glide(&mut self) -> &mut Glide {
+        &mut self.glide
     }
 }
 
 /// Підвантажений шматок повного виводу Run.
 struct Full {
     id: u64,
-    /// Рядок виводу `start` — перший у `lines`.
-    start: usize,
+    /// Рядки виводу, по які ходили; перший — `lines[0]`.
+    asked: Range<usize>,
     lines: Vec<Vec<u8>>,
     loading: bool,
 }
 
-/// Буфер повного виводу — не більше стількох екранів рядків.
-const FULL_SCREENS: usize = 3;
+/// Рядки Main log. Повний вивід Run лише лічиться: рядків у ньому буває мільйон, а
+/// кадрові потрібен екран.
+struct LogRows {
+    /// Усе, крім повного виводу.
+    rows: Vec<Row>,
+    /// Run з повним виводом і рядки журналу, які він займає.
+    full: Option<(u64, Range<usize>)>,
+}
+
+/// Що стоїть у рядку журналу.
+#[derive(Debug, PartialEq)]
+enum At<'a> {
+    Row(&'a Row),
+    /// Рядок повного виводу.
+    Line(usize),
+}
+
+impl LogRows {
+    fn len(&self) -> usize {
+        self.rows.len() + self.full.as_ref().map_or(0, |(_, lines)| lines.len())
+    }
+
+    fn at(&self, index: usize) -> Option<At<'_>> {
+        match &self.full {
+            Some((_, lines)) if lines.contains(&index) => Some(At::Line(index - lines.start)),
+            Some((_, lines)) if index >= lines.end => self.rows.get(index - lines.len()).map(At::Row),
+            _ => self.rows.get(index).map(At::Row),
+        }
+    }
+
+    /// Рядок журналу, у якому стоїть `rows[index]`.
+    fn place(&self, index: usize) -> usize {
+        match &self.full {
+            Some((_, lines)) if index >= lines.start => index + lines.len(),
+            _ => index,
+        }
+    }
+}
+
+/// Рядки повного виводу, що мають бути під рукою: місце й показане, як воно на
+/// `up` рядків вище, з екраном по обидва боки.
+fn log_needs(lines: &Range<usize>, start: usize, up: i64, room: usize) -> Range<usize> {
+    let shown = start.saturating_add_signed(-up as isize);
+    let from = start.min(shown).saturating_sub(room).clamp(lines.start, lines.end);
+    let to = (start.max(shown) + room * 2).clamp(lines.start, lines.end);
+    from - lines.start..to - lines.start
+}
 
 /// Рядок Main log.
+#[derive(Debug, PartialEq)]
 enum Row {
     /// Запрошення й команда; `true` — позначений запис.
     Header(u64, String, String, bool),
     /// Рядок виводу з SGR; `true` — знайдений F7 (SH-9.7).
     Output(Vec<u8>, bool),
-    /// Рядок повного виводу, ще не підвантажений: Run і номер рядка.
-    Pending(u64, usize),
     /// Крапки згорнутого виводу: Run, скільки рядків сховано.
     Fold(u64, u32),
     /// Тьмяна примітка: `exit N`, `running`.
@@ -80,30 +154,27 @@ impl McShell {
         }
         let room = self.screen_rows(window).saturating_sub(1).max(1);
         let rows = self.main_log_rows();
-        let (start, end) = main_log_window(rows.len(), room, self.session.shell.main_log_mut().scroll);
-        // Видиме разом з екраном над і під ним.
-        let near = start.saturating_sub(room)..(end + room).min(rows.len());
-        let missing: Vec<usize> = rows[near].iter().filter_map(|row| match row {
-            Row::Pending(run, index) if *run == id => Some(*index),
-            _ => None,
-        }).collect();
-        let (Some(&first), Some(&last)) = (missing.first(), missing.last()) else { return };
+        let (start, _) = main_log_window(rows.len(), room, self.session.shell.main_log().scroll);
+        let (up, _) = above(&self.session.shell.main_log().glide, &self.metrics);
+        let Some((_, lines)) = &rows.full else { return };
+        let needs = log_needs(lines, start, up, room);
+        let has = self.session.shell.main_log().full.as_ref().map_or(0..0, |full| full.asked.clone());
+        if needs.is_empty() || (has.start <= needs.start && needs.end <= has.end) {
+            return;
+        }
+        // Ще екран запасу: інакше кожен рядок руху ходив би по новий шматок.
+        let asked = needs.start.saturating_sub(room)..(needs.end + room).min(lines.len());
         let Some(run) = self.session.shell.runs.get(id) else { return };
-        let total = run.lines() as usize;
-        let want = room * FULL_SCREENS;
-        let middle = (first + last) / 2;
-        let from = middle.saturating_sub(want / 2).min(total.saturating_sub(want));
-        let count = want.min(total - from);
         let handle = run.handle().clone();
         match self.session.shell.main_log_mut().full.as_mut() {
             Some(full) => full.loading = true,
-            None => self.session.shell.main_log_mut().full = Some(Full { id, start: 0, lines: Vec::new(), loading: true }),
+            None => self.session.shell.main_log_mut().full = Some(Full { id, asked: 0..0, lines: Vec::new(), loading: true }),
         }
         cx.spawn(async move |this, cx| {
-            let lines = handle.lines(from as u32, count as u32).await;
+            let lines = handle.lines(asked.start as u64, asked.len() as u32).await;
             this.update(cx, |this, cx| {
                 let lines = match lines {
-                    Ok((lines, _)) => lines,
+                    Ok(found) => found.lines,
                     Err(err) => {
                         log::warn!("output of run {id}: {err}");
                         if let Some(full) = this.session.shell.main_log_mut().full.as_mut() {
@@ -113,7 +184,7 @@ impl McShell {
                     }
                 };
                 if let Some(full) = this.session.shell.main_log_mut().full.as_mut().filter(|full| full.id == id) {
-                    full.start = from;
+                    full.asked = asked;
                     full.lines = lines;
                     full.loading = false;
                 }
@@ -129,13 +200,16 @@ impl McShell {
         self.session.shell.main_log_mut().follow();
     }
 
-    /// Останній Run, що скінчився, — його вивід повністю (SH-9.5 з PRD 0.31).
+    /// Останній Run, що скінчився, — за часом кінця, а не старту: Run'и йдуть
+    /// паралельно (SH-9.5 з PRD 0.31, shown SH-4.1, R-125). Його вивід —
+    /// повністю.
     fn main_log_full(&self) -> Option<u64> {
-        self.session.shell.runs.list.iter().rev().find(|run| run.finished().is_some()).filter(|run| run.lines() > FOLD && run.has_output()).map(|run| run.id())
+        self.session.shell.runs.list.iter().rev().filter_map(|run| run.finished().map(|end| (end.ended_at, run))).max_by_key(|(ended_at, _)| *ended_at).map(|(_, run)| run).filter(|run| run.lines() > FOLD && run.has_output()).map(|run| run.id())
     }
 
-    fn main_log_rows(&self) -> Vec<Row> {
-        let full = self.main_log_full();
+    fn main_log_rows(&self) -> LogRows {
+        let last = self.main_log_full();
+        let mut full = None;
         let found = |run: u64, index: usize| self.session.shell.main_log().search.as_ref().is_some_and(|(_, r, l)| *r == run && *l as usize == index);
         let mut rows = Vec::new();
         for run in &self.session.shell.runs.list {
@@ -152,15 +226,8 @@ impl McShell {
                 }
                 _ => {}
             }
-            if Some(run.id()) == full {
-                let buffer = self.session.shell.main_log().full.as_ref().filter(|f| f.id == run.id());
-                for index in 0..run.lines() as usize {
-                    let line = buffer.and_then(|f| index.checked_sub(f.start).and_then(|at| f.lines.get(at)));
-                    rows.push(match line {
-                        Some(line) => Row::Output(line.clone(), found(run.id(), index)),
-                        None => Row::Pending(run.id(), index),
-                    });
-                }
+            if Some(run.id()) == last {
+                full = Some((run.id(), rows.len()..rows.len() + run.lines() as usize));
             } else if run.has_output() {
                 rows.extend(run.head().iter().enumerate().map(|(index, line)| Row::Output(line.clone(), found(run.id(), index))));
                 if run.lines() > FOLD {
@@ -171,11 +238,11 @@ impl McShell {
                 }
             }
             match run.finished() {
-                Some(finished) if finished.exit != 0 => rows.push(Row::Note(format!("exit {}", finished.exit))),
+                Some(finished) if finished.exit.failed() => rows.push(Row::Note(crate::runs::exit_text(&finished.exit, "exit"))),
                 _ => {}
             }
         }
-        rows
+        LogRows { rows, full }
     }
 
     /// Main log на весь екран: записи й Prompt унизу.
@@ -184,7 +251,16 @@ impl McShell {
         let columns = self.window_columns(window);
         let room = screen_rows.saturating_sub(1);
         let rows = self.main_log_rows();
-        let (start, end) = main_log_window(rows.len(), room, self.session.shell.main_log().scroll);
+        let (start, _) = main_log_window(rows.len(), room, self.session.shell.main_log().scroll);
+        // Малюється показане: воно відстає від місця (GL-5.3).
+        let (up, over) = above(&self.session.shell.main_log().glide, &self.metrics);
+        let start = start.saturating_add_signed(-up as isize);
+        let found = |index: usize| {
+            let search = self.session.shell.main_log().search.as_ref();
+            search.zip(rows.full.as_ref()).is_some_and(|((_, run, line), (id, _))| run == id && *line as usize == index)
+        };
+        let buffer = self.session.shell.main_log().full.as_ref();
+        let buffer = buffer.filter(|buffer| rows.full.as_ref().is_some_and(|(id, _)| *id == buffer.id));
         let palette = &self.theme.palette;
         let mut cells = Vec::new();
         let dim = sgr::Style { flags: sgr::DIM, ..sgr::Style::default() };
@@ -200,46 +276,78 @@ impl McShell {
             }
         };
         let mut folds = Vec::new();
-        for (row, item) in rows[start..end].iter().enumerate() {
+        // Клавіша підказок — з keymap (SPEC key-place KP-2.7).
+        let view = crate::keyplace::key(&RunsView, &self.screen_place());
+        let with_view = |text: &str| match &view {
+            Some(key) => format!(" {key} {text} "),
+            None => format!(" {text} "),
+        };
+        for row in 0..=room {
+            let line;
+            let item = match rows.at(start + row) {
+                Some(At::Row(item)) => item,
+                Some(At::Line(index)) => {
+                    // Ще не підвантажений — порожній.
+                    let Some(text) = buffer.and_then(|buffer| buffer.lines.get(index.checked_sub(buffer.asked.start)?)) else { continue };
+                    line = Row::Output(text.clone(), found(index));
+                    &line
+                }
+                None => break,
+            };
             match item {
-                Row::Header(_, prompt, cmd, marked) => plain(&run_header(prompt, cmd, columns), row, sgr::Style { flags: sgr::BOLD, ..sgr::Style::default() }, *marked, &mut cells),
+                Row::Header(id, prompt, cmd, marked) => {
+                    // Позначений запис — підказка F3 праворуч (B-164): Run,
+                    // що працює, F3 показує його Run screen, скінчений — вивід
+                    // у Viewer (SH-9.6).
+                    let hint = marked.then(|| with_view(if self.session.shell.run_screen(*id) { "screen" } else { "output" }));
+                    let hint_width = hint.as_deref().map_or(0, mc_text::display_width);
+                    let room = if columns > hint_width + 16 { columns - hint_width } else { columns };
+                    plain(&run_header(prompt, cmd, room), row, sgr::Style { flags: sgr::BOLD, ..sgr::Style::default() }, *marked, &mut cells);
+                    if let Some(hint) = hint.filter(|_| room < columns) {
+                        for (k, c) in hint.chars().enumerate() {
+                            cells.push(grid_cell(row, room + k, &c.to_string(), false, dim, false, palette));
+                        }
+                    }
+                }
                 Row::Output(line, true) => plain(&sgr::strip(line), row, sgr::Style::default(), true, &mut cells),
                 Row::Output(line, false) => {
                     sgr_cells(line, row, 0, palette, &mut cells);
                     cells.retain(|cell| cell.row != row || cell.column < columns);
                 }
                 Row::Fold(id, hidden) => {
-                    plain(&format!("… {hidden} lines — F3"), row, dim, false, &mut cells);
+                    let fold = match &view {
+                        Some(key) => format!("… {hidden} lines — {key}"),
+                        None => format!("… {hidden} lines"),
+                    };
+                    plain(&fold, row, dim, false, &mut cells);
                     folds.push((row, *id));
                 }
                 Row::Note(text) => plain(text, row, dim, false, &mut cells),
-                Row::Pending(..) => {}
             }
         }
-        let grid = mc_termview::grid_element(cells, None, &self.metrics);
+        let grid = crate::strip::term_grid(cells, None, &self.metrics, &self.theme.palette);
         let line_height = self.metrics.line_height;
         let fold_targets = folds.clone();
         let log = div()
             .relative()
             .w_full()
             .h(line_height * room as f32)
+            .overflow_hidden()
             .bg(palette.default_bg)
-            .child(grid.size_full())
+            .child(div().absolute().left_0().top(-over).w_full().h(line_height * (room + 1) as f32).child(grid.size_full()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    let row = (f32::from(event.position.y) / f32::from(line_height)) as usize;
+                    let row = ((event.position.y + over) / line_height) as usize;
                     if let Some((_, id)) = fold_targets.iter().find(|(r, _)| *r == row) {
                         this.view_run_output(*id, window, cx);
                     }
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
-                let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
-                if lines > 0. {
-                    this.session.shell.main_log_mut().scroll = (this.session.shell.main_log_mut().scroll + 3).min(this.main_log_max_scroll(window));
-                } else if lines < 0. {
-                    this.session.shell.main_log_mut().scroll = this.session.shell.main_log_mut().scroll.saturating_sub(3);
+                if let Some(shift) = this.hand.wheel(crate::scrolling::wheel_delta(event), 3., &this.metrics, &paces(cx)) {
+                    let max = this.main_log_max_scroll(window);
+                    this.session.shell.main_log_mut().shift(shift, max);
                 }
                 cx.notify();
             }));
@@ -247,7 +355,7 @@ impl McShell {
     }
 
     /// Поле Prompt шириною `width`: набраний рядок, кнопка історії, миша
-    /// (`input_mouse_callback`); посеред Ctrl+R — підпис пошуку й знайдене.
+    /// (`input_mouse_callback`); посеред Ctl-r — підпис пошуку й знайдене.
     pub(crate) fn prompt_field(&self, width: usize, focused: bool) -> AnyElement {
         let style = self.theme.commandline;
         if let Some((label, found)) = self.prompt.search_line() {
@@ -268,20 +376,26 @@ impl McShell {
         // `input_mouse_callback`: клік ставить курсор на знак під мишею, клік
         // по кнопці `[^]` — список історії.
         let this = self.this.clone();
-        mc_widget::on_cell_down(field, &self.metrics, move |column, _, _, window, cx| {
-            this.update(cx, |shell, cx| {
-                if history && column + 3 >= width {
-                    shell.command_history_list(&CommandHistory, window, cx);
-                } else {
-                    shell.prompt.line_mut().click(column);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
+        // Протягування — позначене в рядку; жест розпізнає вікно (I-4.17e).
+        mc_widget::on_cell_select(
+            field,
+            &self.metrics,
+            move |column, _, _, window, cx| {
+                this.update(cx, |shell, cx| {
+                    if history && column + 3 >= width {
+                        shell.command_history_list(&CommandHistory, window, cx);
+                    } else {
+                        shell.prompt.line_mut().click(column);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            },
+            Some(crate::selection::SelectTarget::Prompt.tag()),
+        )
     }
 
-    /// Alt+[ / Alt+] (SH-9.6): позначка на попередній чи наступний запис.
+    /// Alt-[ / Alt-] (SH-9.6): позначка на попередній чи наступний запис.
     pub(crate) fn main_log_mark(&mut self, delta: isize, cx: &mut Context<Self>) {
         let ids: Vec<u64> = self.session.shell.runs.list.iter().map(|run| run.id()).collect();
         if ids.is_empty() {
@@ -296,8 +410,8 @@ impl McShell {
         self.session.shell.main_log_mut().mark = Some(ids[next]);
         // Позначений запис — на екран: прокрутка до його рядка.
         let rows = self.main_log_rows();
-        if let Some(row) = rows.iter().position(|row| matches!(row, Row::Header(id, _, _, _) if *id == ids[next])) {
-            self.session.shell.main_log_mut().scroll = rows.len().saturating_sub(row + 1).saturating_sub(5);
+        if let Some(row) = rows.rows.iter().position(|row| matches!(row, Row::Header(id, _, _, _) if *id == ids[next])).map(|index| rows.place(index)) {
+            self.session.shell.main_log_mut().stand(rows.len().saturating_sub(row + 1).saturating_sub(5));
         }
         cx.notify();
     }
@@ -311,19 +425,66 @@ impl McShell {
             .mark
             .or_else(|| self.session.shell.runs.list.iter().rev().find(|run| run.lines() > FOLD).map(|run| run.id()))
             .or_else(|| self.session.shell.runs.list.last().map(|run| run.id()));
-        if let Some(id) = id {
-            self.view_run_output(id, window, cx);
+        let Some(id) = id else { return };
+        // Run, що працює, — його Run screen (ST-4.8): живий вивід, де можна
+        // відповісти програмі й натиснути Ctl-c; файл виводу ще не повний
+        // (B-165). Скінчений — Viewer з виводом.
+        if self.session.shell.run_screen(id) {
+            self.session.shell.main_log_mut().mark = Some(id);
+            self.show_shell_screen(ShellScreen::Run(id));
+            cx.notify();
+            return;
         }
+        self.view_run_output(id, window, cx);
     }
 
     /// Viewer з виводом Run (SH-9.8).
     pub(crate) fn view_run_output(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_run_output_back(id, true, window, cx);
+    }
+
+    /// Те саме; `back` — закриття Viewer веде в Runs (SH-9.8), інакше Run
+    /// відпускається разом із Viewer (SL-10.3). Viewer тримає Run від
+    /// запиту (RH-1.3): екран, що став, — його номер; запит, кинутий без
+    /// екрана, — тримача нема.
+    pub(crate) fn view_run_output_back(&mut self, id: u64, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, command)) = self.run_log(id) else { return };
-        self.session.shell.main_log_mut().mark = Some(id);
-        self.session.shell.set_viewing(Some(id), false);
+        if back {
+            self.session.shell.main_log_mut().mark = Some(id);
+        }
+        let Some(run) = self.session.shell.runs.get_mut(id) else { return };
+        run.set_viewer(Some(crate::runs::OutputView { screen: None, back }));
         self.leave_terminal(window, cx);
-        self.open_file(run_output_request(path, command), window, cx);
-        self.session.shell.set_viewing(Some(id), true);
+        let (reply, shown) = crate::open::OpenReply::new();
+        let mut request = run_output_request(path, command).then(move |this, screen, _, cx| {
+            if let Some(run) = this.session.shell.runs.get_mut(id) {
+                run.set_viewer(Some(crate::runs::OutputView { screen: Some(screen), back }));
+            }
+            cx.notify();
+        });
+        request.reply = Some(reply);
+        cx.spawn(async move |this, cx| {
+            if shown.await.is_err() {
+                this.update(cx, |this, cx| {
+                    if let Some(run) = this.session.shell.runs.get_mut(id).filter(|run| run.viewer().is_some_and(|view| view.screen.is_none())) {
+                        run.set_viewer(None);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+        self.open_file(request, window, cx);
+    }
+
+    /// Run, чий вивід показує активний екран (SH-9.8, RH-1.3).
+    pub(crate) fn viewed_run(&self) -> Option<u64> {
+        if self.session.shell.shown().is_some() {
+            return None;
+        }
+        let active = self.active_screen();
+        self.session.shell.runs.list.iter().find(|run| run.viewer().is_some_and(|view| view.screen == Some(active))).map(|run| run.id())
     }
 
     /// Файл виводу Run і його команда.
@@ -332,9 +493,12 @@ impl McShell {
         Some((run.log()?.clone(), run.cmd().replace('\n', " ↵ ")))
     }
 
-    /// Alt+[ / Alt+] у Viewer з виводом: вивід попереднього чи наступного Run.
+    /// Alt-[ / Alt-] у Viewer з виводом: вивід попереднього чи наступного
+    /// Run. Лише коли активний екран — Viewer виводу (SH-9.8, R-117); інакше
+    /// `false`, і клавіша йде далі. Закриття веде туди ж, куди вело б
+    /// закриття поточного.
     pub(crate) fn view_run_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(current) = self.session.shell.viewing_run() else { return false };
+        let Some(current) = self.viewed_run() else { return false };
         let ids: Vec<u64> = self.session.shell.runs.list.iter().filter(|run| run.log().is_some()).map(|run| run.id()).collect();
         let Some(at) = ids.iter().position(|id| *id == current) else { return false };
         let next = at as isize + delta;
@@ -342,13 +506,16 @@ impl McShell {
             return true;
         }
         let id = ids[next as usize];
-        let Some((path, command)) = self.run_log(id) else { return true };
-        self.session.shell.set_viewing(Some(current), false);
+        if self.run_log(id).is_none() {
+            return true;
+        }
+        let back = self.session.shell.runs.get(current).and_then(|run| run.viewer()).is_some_and(|view| view.back);
+        // Поточний Viewer закривається не в Runs, а в сусідній вивід.
+        if let Some(run) = self.session.shell.runs.get_mut(current) {
+            run.set_viewer(None);
+        }
         self.close_active(window, cx);
-        self.session.shell.set_viewing(Some(id), false);
-        self.session.shell.main_log_mut().mark = Some(id);
-        self.open_file(run_output_request(path, command), window, cx);
-        self.session.shell.set_viewing(Some(id), true);
+        self.view_run_output_back(id, back, window, cx);
         true
     }
 
@@ -358,10 +525,12 @@ impl McShell {
         let max = self.main_log_max_scroll(window);
         let m = &keystroke.modifiers;
         match keystroke.key.as_str() {
-            "pageup" if !m.control && !m.alt => self.session.shell.main_log_mut().scroll = (self.session.shell.main_log_mut().scroll + page).min(max),
-            "pagedown" if !m.control && !m.alt => self.session.shell.main_log_mut().scroll = self.session.shell.main_log_mut().scroll.min(max).saturating_sub(page),
-            "home" if m.control => self.session.shell.main_log_mut().scroll = max,
-            "end" if m.control => self.session.shell.main_log_mut().scroll = 0,
+            key @ ("pageup" | "pagedown") if !m.control && !m.alt => {
+                let shift = self.hand.page(key == "pagedown", page, page + 1, &paces(cx));
+                self.session.shell.main_log_mut().shift(shift, max);
+            }
+            "home" if m.control => self.session.shell.main_log_mut().stand(max),
+            "end" if m.control => self.session.shell.main_log_mut().stand(0),
             _ => return false,
         }
         cx.notify();
@@ -369,7 +538,7 @@ impl McShell {
     }
 
     /// Найбільша прокрутка Main log: перший рядок журналу вгорі екрана.
-    /// Інакше Ctrl+Home і колесо за верх давали «мертву зону», з якої PgDn
+    /// Інакше Ctl-Home і колесо за верх давали «мертву зону», з якої PgDn
     /// не виводив.
     fn main_log_max_scroll(&self, window: &Window) -> usize {
         let room = self.screen_rows(window).saturating_sub(1).max(1);
@@ -386,19 +555,20 @@ impl McShell {
         // Без Runner (сесія ще не готова до запусків) шукати нема в чому.
         let work = move |session: mc_session::Session| async move {
             match session.runner() {
-                Some(runner) => Some(runner.search(&wanted, from_run, from_line).await),
-                None => None,
+                Some(runner) => runner.search(&wanted, from_run, from_line).await.map(Some),
+                None => Ok(None),
             }
         };
         // Знайдене — у Main log тієї самої сесії.
         let main_log = self.shell_target(ShellScreen::Runs);
         self.call_result_in(main_log, crate::call::Call::action(), work, move |this, found, window, cx| {
-                let Some(found) = found else { return };
+                let found = found.or(|err| {
+                    this.modals.error(format!("Cannot search the output\n{err}"));
+                    crate::call::Handled::Shown
+                });
+                let Some(Some(found)) = found else { return };
                 match found {
-                    Err(err) => {
-                        this.modals.error(format!("Cannot search the output\n{err}"));
-                    }
-                    Ok(Some((run, line))) => {
+                    Some((run, line)) => {
                         this.session.shell.main_log_mut().search = Some((text, run, line));
                         this.session.shell.main_log_mut().mark = Some(run);
                         let full = this.main_log_full() == Some(run);
@@ -408,14 +578,20 @@ impl McShell {
                         } else {
                             this.main_log_mark(0, cx);
                             // На екран — сам знайдений рядок, а не заголовок запису.
+                            // У повному виводі — за номером рядка (R-173):
+                            // підвантаження довкола видимого дотягне й сам рядок.
                             let rows = this.main_log_rows();
-                            if let Some(row) = rows.iter().position(|row| matches!(row, Row::Output(_, true))) {
+                            let at = match &rows.full {
+                                Some((id, lines)) if *id == run => Some(lines.start + line as usize),
+                                _ => rows.rows.iter().position(|row| matches!(row, Row::Output(_, true))).map(|index| rows.place(index)),
+                            };
+                            if let Some(row) = at {
                                 let room = this.screen_rows(window).saturating_sub(1).max(1);
-                                this.session.shell.main_log_mut().scroll = rows.len().saturating_sub(row + 1).saturating_sub(room / 2);
+                                this.session.shell.main_log_mut().stand(rows.len().saturating_sub(row + 1).saturating_sub(room / 2));
                             }
                         }
                     }
-                    Ok(None) => {
+                    None => {
                         this.session.shell.main_log_mut().search = None;
                         this.modals.message("Search", crate::editsearch::NOT_FOUND);
                     }
@@ -444,7 +620,7 @@ impl McShell {
         };
         let focused = self.focus.is_focused(window) && !self.input_layer().blocked();
         let scrolled = shell.scroll().filter(|scroll| scroll.ready);
-        let shift = scrolled.map_or(0., |scroll| scroll.offset);
+        let shift = scrolled.map_or(px(0.), |scroll| scroll.view(&self.metrics).1);
         // Prompt на screen: курсор — його, а не програми.
         let prompt = (scrolled.is_none() && self.prompt_at() == Some(crate::shelllayer::PromptAt::Shell(id))).then(|| shell.prompt_place());
         let (cells, cursor) = match scrolled {
@@ -475,23 +651,28 @@ impl McShell {
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(-shift))
+                    .top(-shift)
                     .w_full()
                     .h(line_height * rows as f32)
-                    .child(mc_termview::grid_element(cells, cursor, &self.metrics).size_full()),
+                    .child(crate::strip::term_grid(cells, cursor, &self.metrics, &self.theme.palette))
+                    // Протягування без Sht — виділення термінала чи звіт
+                    // програмі (B-189).
+                    .child(mc_widget::screen::record_own_drag()),
             )
+            .child(self.terminal_drag_listener(cx))
             .children(prompt)
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
                 let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
                 if lines != 0. {
                     let at = this.screen_cell(event.position);
-                    this.shell_wheel(id, at, event.delta, lines > 0., cx);
+                    this.shell_wheel(id, at, crate::scrolling::wheel_delta(event), lines > 0., cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.shell_mouse(id, event.position, true, event.modifiers.shift, cx);
+                    this.terminal_press(Scroller::Shell(id), event.position, height);
                 }),
             )
             .on_mouse_up(
@@ -501,8 +682,8 @@ impl McShell {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    this.shell_drag(id, event.position, height, event.modifiers.shift, cx);
+                if event.pressed_button == Some(MouseButton::Left) && this.terminal_drag.is_none() {
+                    this.shell_drag(id, event.position, event.modifiers.shift, cx);
                 }
             }));
         div().size_full().flex().flex_col().bg(self.theme.palette.default_bg).child(grid).into_any_element()
@@ -516,7 +697,7 @@ impl McShell {
         let focused = self.focus.is_focused(window) && !self.input_layer().blocked();
         // Прокрутка назад (SH-10.6): рядки буфера, зсунуті на піксель.
         let scrolled = run.scroll().filter(|scroll| scroll.ready);
-        let shift = scrolled.map_or(0., |scroll| scroll.offset);
+        let shift = scrolled.map_or(px(0.), |scroll| scroll.view(&self.metrics).1);
         let (cells, cursor) = match scrolled {
             Some(scroll) => (self.scroll_cells(scroll, self.window_columns(window), self.screen_rows(window), run.selection()).into_iter().map(|(cell, _)| cell).collect(), None),
             None => run.canvas().cells(&self.theme.palette, focused, run.selection()),
@@ -533,15 +714,20 @@ impl McShell {
                 div()
                     .absolute()
                     .left_0()
-                    .top(px(-shift))
+                    .top(-shift)
                     .w_full()
                     .h(line_height * rows as f32)
-                    .child(mc_termview::grid_element(cells, cursor, &self.metrics).size_full()),
+                    .child(crate::strip::term_grid(cells, cursor, &self.metrics, &self.theme.palette))
+                    // Протягування без Sht — виділення термінала чи звіт
+                    // програмі (B-189).
+                    .child(mc_widget::screen::record_own_drag()),
             )
+            .child(self.terminal_drag_listener(cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.run_mouse(id, event.position, true, event.modifiers.shift, cx);
+                    this.terminal_press(Scroller::Run(id), event.position, height);
                 }),
             )
             .on_mouse_up(
@@ -551,137 +737,67 @@ impl McShell {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    this.run_drag(id, event.position, height, event.modifiers.shift, cx);
+                if event.pressed_button == Some(MouseButton::Left) && this.terminal_drag.is_none() {
+                    this.run_drag(id, event.position, event.modifiers.shift, cx);
                 }
             }))
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
                 let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
                 if lines != 0. {
                     let at = this.screen_cell(event.position);
-                    this.run_wheel(id, at, event.delta, lines > 0., cx);
+                    this.run_wheel(id, at, crate::scrolling::wheel_delta(event), lines > 0., cx);
                 }
             }));
         div().size_full().flex().flex_col().bg(self.theme.palette.default_bg).child(grid).into_any_element()
     }
 
     /// Клітинка екрана під мишею: рядок і колонка.
-    fn screen_cell(&self, position: gpui::Point<Pixels>) -> (usize, usize) {
+    pub(crate) fn screen_cell(&self, position: gpui::Point<Pixels>) -> (usize, usize) {
         let (line_height, cell_width) = (f32::from(self.metrics.line_height), f32::from(self.metrics.cell_width));
         ((f32::from(position.y).max(0.) / line_height) as usize, (f32::from(position.x).max(0.) / cell_width) as usize)
     }
 
-    /// Точка документа під мишею (SH-10.7): у прокрутці — з урахуванням зсуву й
-    /// переносів, на живому екрані — з місць рядків кадру.
-    fn run_doc_point(&self, id: u64, position: gpui::Point<Pixels>) -> Option<mc_termview::canvas::DocPoint> {
-        let run = self.session.shell.runs.get(id)?;
-        match run.scroll().filter(|scroll| scroll.ready) {
-            Some(scroll) => {
-                let shifted = gpui::point(position.x, position.y + px(scroll.offset));
-                self.scroll_point(scroll, self.session.shell.runs.size.0 as usize, self.screen_cell(shifted))
-            }
-            None => run.canvas().point_at(self.screen_cell(position)),
-        }
-    }
-
     /// Миша на Run screen: звіт програмі, якщо вона просила (на живому екрані й
-    /// без Shift), інакше виділення.
+    /// без Sht), інакше виділення.
     pub(crate) fn run_mouse(&mut self, id: u64, position: gpui::Point<Pixels>, pressed: bool, shift: bool, cx: &mut Context<Self>) {
         let at = self.screen_cell(position);
-        let point = self.run_doc_point(id, position);
+        let point = self.terminal_point(Scroller::Run(id), position);
         let Some(run) = self.session.shell.runs.get_mut(id) else { return };
         if !shift
             && run.scroll().is_none()
             && let Some(bytes) = run.canvas().mouse_report(at, 0, pressed, false)
         {
-            let handle = run.handle().clone();
-            cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
+            run.handle().input(&bytes);
             return;
         }
+        // Протягнуте лишається виділеним для явної команди копіювання: у
+        // PRIMARY — лише Sht-протягування, виділенням вікна (B-189).
         if pressed {
             run.set_selection(point.map(|p| (p, p)));
-        } else if run.selection().is_some_and(|(a, b)| a != b) {
-            // Протягування — у PRIMARY, як термінал (I-4.20, B-071); у буфер
-            // обміну — лише явна команда копіювання.
-            self.copy_selection(id, true, cx);
-        } else {
+        } else if !run.selection().is_some_and(|(a, b)| a != b) {
             run.set_selection(None);
         }
         cx.notify();
     }
 
-    /// Протягування: виділення до точки під мишею; за краєм вікна — гортання.
-    pub(crate) fn run_drag(&mut self, id: u64, position: gpui::Point<Pixels>, height: Pixels, shift: bool, cx: &mut Context<Self>) {
+    /// Протягування: виділення до точки під мишею.
+    pub(crate) fn run_drag(&mut self, id: u64, position: gpui::Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
         let at = self.screen_cell(position);
         let live_report = self.session.shell.runs.get(id).is_some_and(|run| run.scroll().is_none()) && !shift;
         if live_report
             && let Some(run) = self.session.shell.runs.get(id)
             && let Some(bytes) = run.canvas().mouse_report(at, 0, true, true)
         {
-            let handle = run.handle().clone();
-            cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
+            run.handle().input(&bytes);
             return;
         }
-        if position.y < px(0.) {
-            self.run_scroll_wheel(id, gpui::ScrollDelta::Pixels(gpui::point(px(0.), self.metrics.line_height)), cx);
-        } else if position.y > height {
-            self.run_scroll_wheel(id, gpui::ScrollDelta::Pixels(gpui::point(px(0.), -self.metrics.line_height)), cx);
-        }
-        let point = self.run_doc_point(id, position);
+        let point = self.terminal_point(Scroller::Run(id), position);
         if let Some(run) = self.session.shell.runs.get_mut(id)
             && let (Some((start, _)), Some(point)) = (run.selection(), point)
         {
             run.set_selection(Some((start, point)));
             cx.notify();
         }
-    }
-
-    /// Виділене — у буфер обміну (SH-10.7): текст береться з документа. Рядки,
-    /// що цілком на полотні чи в буфері прокрутки, — звідти, решта — `Run.lines`.
-    /// Логічний рядок — без `\n` усередині, пробіли в кінці — геть.
-    pub(crate) fn copy_selection(&mut self, id: u64, primary: bool, cx: &mut Context<Self>) {
-        let Some(run) = self.session.shell.runs.get(id) else { return };
-        let Some((a, b)) = run.selection() else { return };
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let mut known = run.canvas().line_texts();
-        if let Some(scroll) = run.scroll() {
-            for (index, line) in scroll.lines.iter().enumerate() {
-                known.entry(scroll.start + index).or_insert_with(|| mc_text::sgr::strip(line));
-            }
-        }
-        let missing = (start.line..=end.line).any(|line| !known.contains_key(&line));
-        let handle = run.handle().clone();
-        cx.spawn(async move |_, cx| {
-            if missing {
-                let (lines, _) = handle.lines(start.line as u32, (end.line - start.line + 1) as u32).await.unwrap_or_else(|err| {
-                    log::warn!("run lines for copy: {err}");
-                    Default::default()
-                });
-                for (index, line) in lines.iter().enumerate() {
-                    known.entry(start.line + index).or_insert_with(|| mc_text::sgr::strip(line));
-                }
-            }
-            let mut out = Vec::new();
-            for line in start.line..=end.line {
-                let text = known.get(&line).cloned().unwrap_or_default();
-                let chars: Vec<char> = text.chars().collect();
-                let from = if line == start.line { start.ch.min(chars.len()) } else { 0 };
-                let to = if line == end.line { (end.ch + 1).min(chars.len()) } else { chars.len() };
-                let piece: String = chars[from..to.max(from)].iter().collect();
-                out.push(piece.trim_end().to_string());
-            }
-            let text = out.join("\n");
-            if !text.is_empty() {
-                cx.update(|cx| {
-                    if primary {
-                        cx.write_to_primary(gpui::ClipboardItem::new_string(text));
-                    } else {
-                        mc_clipboard::write_text(text, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn run_wheel(&mut self, id: u64, at: (usize, usize), delta: gpui::ScrollDelta, up: bool, cx: &mut Context<Self>) {
@@ -699,13 +815,12 @@ impl McShell {
             };
             arrow.repeat(3)
         } else if !modes.contains(mc_termview::canvas::Modes::ALT_SCREEN) {
-            self.run_scroll_wheel(id, delta, cx);
+            self.scroll_wheel(Scroller::Run(id), delta, cx);
             return;
         } else {
             return;
         };
-        let handle = run.handle().clone();
-        cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
+        run.handle().input(&bytes);
     }
 }
 
@@ -751,17 +866,27 @@ fn run_output_request(path: std::path::PathBuf, command: String) -> crate::open:
 /// команду, що й сама не влазить, обрізає кінець рядка. Той самий рядок —
 /// рядок команди Run у strip (shell-layer-strip ST-3.4).
 pub(crate) fn run_header(prompt: &str, cmd: &str, columns: usize) -> String {
-    let (prompt_width, cmd_width) = (mc_text::display_width(prompt), mc_text::display_width(cmd));
-    if prompt_width + cmd_width <= columns {
-        return format!("{prompt}{cmd}");
-    }
-    // Запрошенню лишається хоч трохи: `user@host:…dir$ ` має бути впізнаваним.
-    let room = columns.saturating_sub(cmd_width).max(PROMPT_MIN.min(prompt_width));
-    format!("{}{cmd}", mc_text::truncate_middle(prompt, room))
+    mc_textfile::column::command_line(prompt, cmd, columns)
 }
 
-/// Найменше знакомісць запрошення в заголовку запису.
-const PROMPT_MIN: usize = 16;
+/// Рядок команди Run клітинками сітки, жирним, як його пише в terminal
+/// Opsbox (ST-3.4, DR-436): strip малює ним рядок команди, поки полотно
+/// його не має — до першого кадру чи після того, як рядок виїхав (R-134,
+/// R-135).
+pub(crate) fn run_header_cells(prompt: &str, cmd: &str, columns: usize, palette: &mc_theme::Palette) -> Vec<mc_termview::GridCell> {
+    let bold = sgr::Style { flags: sgr::BOLD, ..sgr::Style::default() };
+    let mut cells = Vec::new();
+    let mut column = 0;
+    for c in run_header(prompt, cmd, columns).chars() {
+        let width = mc_text::char_width(c).max(1);
+        if column + width > columns {
+            break;
+        }
+        cells.push(grid_cell(0, column, &c.to_string(), width == 2, bold, false, palette));
+        column += width;
+    }
+    cells
+}
 
 #[cfg(test)]
 mod tests {
@@ -788,7 +913,34 @@ mod tests {
         assert_eq!(mc_text::display_width(&row), 30);
     }
 
-    /// Позначка Alt+[ не переживає нової команди: новий Run знімає її і
+    #[test]
+    fn рядки_журналу_з_повним_виводом() {
+        let note = |text: &str| Row::Note(text.into());
+        // Дві примітки, вивід на п'ять рядків, ще примітка.
+        let log = LogRows { rows: vec![note("a"), note("b"), note("c")], full: Some((7, 2..7)) };
+        assert_eq!(log.len(), 8);
+        assert_eq!(log.at(1), Some(At::Row(&note("b"))));
+        assert_eq!(log.at(2), Some(At::Line(0)));
+        assert_eq!(log.at(6), Some(At::Line(4)));
+        assert_eq!(log.at(7), Some(At::Row(&note("c"))));
+        assert_eq!(log.at(8), None);
+        assert_eq!((log.place(1), log.place(2)), (1, 7));
+    }
+
+    /// Під рукою і місце, і показане, де б воно не було, з екраном по обидва
+    /// боки.
+    #[test]
+    fn під_рукою_і_місце_і_показане() {
+        let lines = 10..1010;
+        assert_eq!(log_needs(&lines, 500, 0, 20), 470..530);
+        assert_eq!(log_needs(&lines, 500, 60, 20), 410..530, "показане вище за місце");
+        assert_eq!(log_needs(&lines, 500, -60, 20), 470..590, "показане нижче за місце");
+        assert_eq!(log_needs(&lines, 0, 0, 20), 0..30);
+        assert_eq!(log_needs(&lines, 1005, 0, 20), 975..1000);
+        assert!(log_needs(&lines, 1100, 0, 20).is_empty());
+    }
+
+    /// Позначка Alt-[ не переживає нової команди: новий Run знімає її і
     /// повертає журнал на кінець.
     #[test]
     fn новий_run_знімає_позначку() {

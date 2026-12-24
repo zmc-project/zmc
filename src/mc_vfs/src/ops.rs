@@ -9,20 +9,19 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
-use crate::{ConnectError, DirEntry, Meta, Server, VfsError, VfsPath, VfsResult, WriteMode};
+use crate::ssh::Questions;
+use crate::{DirEntry, Meta, Server, VfsError, VfsPath, VfsResult, WriteMode};
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = VfsResult<T>> + Send>>;
 /// Вільне й загальне місце.
 pub type FreeFut = Pin<Box<dyn Future<Output = Option<(u64, u64)>> + Send>>;
-/// Підключення.
-pub type ConnectFut = Pin<Box<dyn Future<Output = Result<(), ConnectError>> + Send>>;
 
 /// Opsbox хостів за `ops://`: підключення й файлові виклики. Місця — як їх
 /// бачить хост (`on_host`): файл на хості чи архів, що там лежить (TS-8.1).
 pub trait Backend: Send + Sync {
-    /// Підключитися: пароль і довіра до ключа — від людини через Pult, як
-    /// для SFTP (I-21.15a).
-    fn connect(&self, server: &Server, password: Option<String>, trust: bool) -> ConnectFut;
+    /// Підключитися: питання `ssh` — через `questions`, як для SFTP
+    /// (I-21.15a).
+    fn connect(&self, server: &Server, questions: Questions) -> BoxFut<()>;
     fn read_dir(&self, server: &Server, path: &VfsPath) -> BoxFut<Vec<DirEntry>>;
     fn metadata(&self, server: &Server, path: &VfsPath, follow: bool) -> BoxFut<Meta>;
     fn read_link(&self, server: &Server, path: &VfsPath) -> BoxFut<PathBuf>;
@@ -51,9 +50,13 @@ pub trait Backend: Send + Sync {
     fn canonicalize(&self, server: &Server, path: &VfsPath) -> BoxFut<String>;
     /// Ключ машини хоста з рукостискання (`/etc/machine-id`, EN-7.1).
     fn machine_id(&self, server: &Server) -> BoxFut<Option<String>>;
+    /// Чи файл хоста розріджений (EN-2.1, R-133); не знає — ні.
+    fn is_sparse(&self, _server: &Server, _path: &VfsPath) -> BoxFut<bool> {
+        Box::pin(async { Ok(false) })
+    }
     /// Чи можна писати місце на хості (SPEC §45.2).
     fn writable(&self, server: &Server, path: &VfsPath) -> BoxFut<crate::Writable>;
-    /// Користувачі й групи хоста — списки діалогу chown (TS-9.2).
+    /// Користувачі й групи хоста — списки діалогу chown (TS-9.4).
     fn owner_tables(&self, server: &Server) -> BoxFut<OwnerTables>;
 }
 
@@ -84,11 +87,11 @@ pub(crate) fn backend() -> VfsResult<&'static dyn Backend> {
     BACKEND.get().map(|b| b.as_ref()).ok_or(VfsError::Unsupported)
 }
 
-/// Підключення (P-14.2); без бекенда — помилка мережі.
-pub async fn connect(server: &Server, password: Option<String>, trust: bool) -> Result<(), ConnectError> {
+/// Підключення (P-14.2); без бекенда нема куди.
+pub async fn connect(server: &Server, questions: Questions) -> VfsResult<()> {
     match BACKEND.get() {
-        Some(backend) => backend.connect(server, password, trust).await,
-        None => Err(ConnectError::Network("ops:// works only in the host process".into())),
+        Some(backend) => backend.connect(server, questions).await,
+        None => Err(VfsError::Connect("ops:// works only in the host process".into())),
     }
 }
 
@@ -105,7 +108,7 @@ pub fn on_host(path: &VfsPath) -> Option<(Server, VfsPath)> {
 
 /// Місце хоста `ops://` для шляху на ньому.
 pub(crate) fn host_local(path: &str) -> VfsPath {
-    VfsPath::Local(PathBuf::from(path))
+    VfsPath::Local(crate::name::to_path(path))
 }
 
 /// Хто виконує операцію над місцями (bigjob entities EN-3): той, хто
@@ -126,7 +129,9 @@ pub enum Executor {
 pub fn executor(paths: &[&VfsPath]) -> Executor {
     fn place(path: &VfsPath) -> Option<(Server, VfsPath)> {
         match path {
-            VfsPath::Ops { server, path } => Some((server.clone(), VfsPath::Local(PathBuf::from(path)))),
+            // Ім'я на хості — назад байтами, як `host_local` (DR-414,
+            // stored-path SP-2.2, R-94).
+            VfsPath::Ops { server, path } => Some((server.clone(), host_local(path))),
             VfsPath::Archive { file, inner } => {
                 let (server, file) = place(file)?;
                 Some((server, VfsPath::Archive { file: Box::new(file), inner: inner.clone() }))
@@ -150,12 +155,12 @@ pub fn executor(paths: &[&VfsPath]) -> Executor {
 }
 
 /// Місце, що його дав Opsbox хоста `server`, — назад у простір `ops://`
-/// цього хоста; обернене до `on_host` (TS-8.2): файл архіву й документа
+/// цього хоста; обернене до `on_host` (TS-8.1): файл архіву й документа
 /// загортається рекурсивно. Сервер чи інший хост у відповіді хоста — не його
 /// місце, а помилка.
 pub fn from_host(server: &Server, path: VfsPath) -> VfsResult<VfsPath> {
     match path {
-        VfsPath::Local(local) => Ok(VfsPath::Ops { server: server.clone(), path: local.to_string_lossy().into_owned() }),
+        VfsPath::Local(local) => Ok(VfsPath::Ops { server: server.clone(), path: crate::name::encode(local.as_os_str().as_encoded_bytes()) }),
         VfsPath::Archive { file, inner } => Ok(VfsPath::Archive { file: Box::new(from_host(server, *file)?), inner }),
         VfsPath::Markdown { file, inner } => Ok(VfsPath::Markdown { file: Box::new(from_host(server, *file)?), inner }),
         VfsPath::Sftp { .. } | VfsPath::Ops { .. } => Err(VfsError::Protocol("the host answered with a place of another machine".into())),
@@ -165,6 +170,15 @@ pub fn from_host(server: &Server, path: VfsPath) -> VfsResult<VfsPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn місце_хоста_вертає_байти_імені() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = crate::name::encode(b"/srv/\xc4\xd2\xd5\xc7");
+        let server = Server { user: None, host: "h".into(), port: None };
+        let Some((_, VfsPath::Local(local))) = on_host(&VfsPath::Ops { server, path: name }) else { panic!("not a host place") };
+        assert_eq!(local.as_os_str().as_bytes(), b"/srv/\xc4\xd2\xd5\xc7");
+    }
 
     fn server(text: &str) -> Server {
         let VfsPath::Sftp { server, .. } = VfsPath::parse(&format!("sftp://{text}/")).unwrap() else { panic!() };

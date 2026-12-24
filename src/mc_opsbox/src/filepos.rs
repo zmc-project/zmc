@@ -18,12 +18,10 @@ use mc_textfile::FilePos;
 /// Ключ файла в історії й позиціях (B-123): локальний — шлях, решта —
 /// адреса (`sftp://…`), як її бачить людина. Складає його Opsbox з місця
 /// пункту (PT-5.11).
+/// Форма — оборотна (`VfsPath::stored`): два імена не в UTF-8 не ділять
+/// запису (stored-path SP-1.2, R-214).
 pub fn key(path: &mc_vfs::VfsPath) -> String {
-    use std::os::unix::ffi::OsStrExt as _;
-    match path {
-        mc_vfs::VfsPath::Local(local) => String::from_utf8_lossy(local.as_os_str().as_bytes()).into_owned(),
-        other => other.display(),
-    }
+    path.stored().into_string()
 }
 
 fn db() -> Option<&'static Mutex<Connection>> {
@@ -79,11 +77,13 @@ pub fn load(path: &str) -> anyhow::Result<FilePos> {
 }
 
 /// `save_file_position`: запис свіжий; позиція «на початку» без закладок
-/// запис прибирає; усього — не більше `MAX_ENTRIES`.
+/// запис прибирає; усього — не більше `MAX_ENTRIES`. «На початку» — і
+/// зміщенням: вигляд вікна посеред першого рядка пише рядок 1 і зміщення
+/// вглиб, і такий запис лишається (screen-state SS-1.2, R-09).
 pub fn save(path: &str, pos: &FilePos) -> anyhow::Result<()> {
     let db = db().ok_or_else(|| anyhow::anyhow!("filepos database"))?;
     let connection = db.lock().map_err(|_| anyhow::anyhow!("filepos database"))?;
-    if pos.line == 1 && pos.column == 0 && pos.bookmarks.is_empty() {
+    if pos.line == 1 && pos.column == 0 && pos.offset == 0 && pos.bookmarks.is_empty() {
         return connection.exec_bound::<&str>("DELETE FROM filepos WHERE path = ?")?(path);
     }
     let updated = connection

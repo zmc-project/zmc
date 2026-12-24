@@ -24,6 +24,10 @@ use crate::slot::Slot;
 
 /// Скільки чекати першої мітки `B` (SL-3.4): `.bashrc`, що робить `exec fish`
 /// чи питає щось, запрошення з мітками не дасть.
+/// Скільки хід команди мосту чекає мітки `C` чи запрошення, поки ввід іде в
+/// буфер (SL-3.8).
+const TURN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Скільки чекати першого запису відповіді мосту (SL-4.6): bash у readline
@@ -86,15 +90,32 @@ pub struct Shells {
 /// Попередження про bash до 5.1 (DR-295, `doc/COMPATIBILITY.md`).
 const OLD_BASH: &str = "bash on this machine is older than 5.1:\nyour PROMPT_COMMAND is ignored in Shell, so direnv, zoxide, starship\nand the like do not run there. See the bash section of\n/usr/share/doc/zmc/COMPATIBILITY.md";
 
-/// Bash машини старший за 5.1 (`BASH_VERSINFO`); не з'ясовано — ні.
+/// Версія bash машини (`BASH_VERSINFO`), з'ясована раз на процес; не
+/// з'ясовано (bash нема) — `None`.
+fn bash_version() -> Option<(u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = std::process::Command::new("bash").args(["-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut parts = text.split_whitespace().filter_map(|part| part.parse::<u32>().ok());
+        Some((parts.next()?, parts.next()?))
+    })
+}
+
+/// Найстаріший bash, з яким Shell і Parent shell працюють узагалі:
+/// `${змінна@a}` і `PS0` з'явилися в 4.4 (DR-432).
+const BASH_MIN: (u32, u32) = (4, 4);
+
+/// Bash машини старший за `BASH_MIN` — чому Shell і Parent shell не
+/// стартують (DR-432, `doc/COMPATIBILITY.md`).
+pub(crate) fn bash_too_old() -> Option<String> {
+    let (major, minor) = bash_version().filter(|version| *version < BASH_MIN)?;
+    Some(format!("bash {major}.{minor} is too old, bash {}.{} or newer is required", BASH_MIN.0, BASH_MIN.1))
+}
+
+/// Bash машини старший за 5.1; не з'ясовано — ні.
 fn bash_before_5_1() -> bool {
-    let Ok(out) = std::process::Command::new("bash").args(["-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"]).output() else { return false };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.split_whitespace().filter_map(|part| part.parse::<u32>().ok());
-    match (parts.next(), parts.next()) {
-        (Some(major), Some(minor)) => (major, minor) < (5, 1),
-        _ => false,
-    }
+    bash_version().is_some_and(|version| version < (5, 1))
 }
 
 impl Shells {
@@ -154,8 +175,18 @@ impl Shells {
 
     /// Новий Shell (SL-3.1): bash у псевдотерміналі розміром screen, у
     /// каталозі `dir` (на VFS чи неіснуючому — домашній), з файлами людини й
-    /// частиною ZMC після них (SL-3.2).
-    pub fn open(&self, request: OpenRequest) -> std::io::Result<Rc<ShellCore>> {
+    /// частиною ZMC після них (SL-3.2). Вид відмови вирішує крок: `NotFound`
+    /// — лише bash, якого нема (PT-3.1, CE-4.2), `NotStarted` — bash, що
+    /// міток не дасть; решта кроків — `Io` з текстом.
+    pub fn open(&self, request: OpenRequest) -> Result<Rc<ShellCore>, mc_vfs::VfsError> {
+        self.open_steps(request).map_err(|failed| match failed {
+            Failed::NoBash => mc_vfs::VfsError::NotFound,
+            Failed::Unsupported(reason) => mc_vfs::VfsError::NotStarted(format!("The shell did not start: {reason}")),
+            Failed::Io(err) => mc_vfs::VfsError::Io(format!("Cannot start the shell: {err}")),
+        })
+    }
+
+    fn open_steps(&self, request: OpenRequest) -> Result<Rc<ShellCore>, Failed> {
         // Повтор ключа (PT-2.13): той самий Shell новому приймачу, зі знімком.
         if let Some(shell) = self.find_key(request.key) {
             if let (Some(sink), Some(owner)) = (request.sink, request.owner) {
@@ -165,7 +196,12 @@ impl Shells {
         }
         // Без міток Shell не стартує (SL-2.3).
         if !mc_term::emulator(2, 1).supports().marks {
-            return Err(std::io::Error::other("The terminal emulator does not support shell marks"));
+            return Err(Failed::Io(std::io::Error::other("The terminal emulator does not support shell marks")));
+        }
+        // Bash до 4.4 міток не дасть: Shell не відкривається, і причина —
+        // справжня, а не «нема запрошення» (DR-432).
+        if let Some(reason) = bash_too_old() {
+            return Err(Failed::Unsupported(reason));
         }
         let id = self.next.get() + 1;
         self.next.set(id);
@@ -175,14 +211,24 @@ impl Shells {
         let (histfile, shellrc) = self.valise_files();
         let seed = std::fs::read(&histfile).unwrap_or_default();
         mc_paths::atomic::write_atomic(&files.history, &seed)?;
-        let rc = mc_subshell::shell_rcfile(shellrc.as_deref(), &files.history, &files.dir, &self.dir.join("zmc-complete.bash"), &self.dir.join("zmc-shell.bash"));
+        // Ключ своїх міток OSC 133 (R-10): bash кладе його в кожну мітку, а
+        // мітки програм у цьому терміналі його не мають.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos());
+        let mark_key = format!("{:x}", nanos ^ (u128::from(std::process::id()) << 64) ^ u128::from(id));
+        let rc = mc_subshell::shell_rcfile(shellrc.as_deref(), &files.history, &files.dir, &self.dir.join("zmc-complete.bash"), &self.dir.join("zmc-shell.bash"), &mark_key, crate::cmd_dir().as_deref());
         mc_paths::atomic::write_atomic(&files.rc, rc.as_bytes())?;
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
         let dir = if request.dir.is_dir() { request.dir.clone() } else { home };
         let mut env = self.env.borrow().clone();
         env.push(("ZMC_SHELL".into(), id.to_string()));
+        // Логічний шлях каталогу старту: без `PWD` bash бере фізичний з
+        // `getcwd`, і каталог-симлінк панелі перескочив би на ціль (PT-3.10,
+        // R-136).
+        if let Some(pwd) = dir.to_str() {
+            env.push(("PWD".into(), pwd.into()));
+        }
         env.extend(crate::runner::terminal_env());
-        let shell = ShellCore::spawn(id, files, dir, env, request, histfile, self.me.borrow().clone())?;
+        let shell = ShellCore::spawn(id, files, dir, env, request, histfile, mark_key, self.me.borrow().clone())?;
         self.list.borrow_mut().push(shell.clone());
         // Старий bash — одне попередження на сесію (DR-295).
         if !self.old_bash_told.get() && bash_before_5_1() {
@@ -195,6 +241,22 @@ impl Shells {
     /// Bash вийшов: Shell зникає зі списку сесії.
     fn remove(&self, id: u64) {
         self.list.borrow_mut().retain(|shell| shell.id != id);
+    }
+}
+
+/// Крок відкриття Shell, що не вдався (CE-4.2).
+enum Failed {
+    /// `exec` bash не знайшов програми: каталог старту перевірено раніше.
+    NoBash,
+    /// Bash не дасть міток (DR-432).
+    Unsupported(String),
+    /// Решта кроків: файли Shell, FIFO, псевдотермінал.
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for Failed {
+    fn from(err: std::io::Error) -> Self {
+        Failed::Io(err)
     }
 }
 
@@ -382,6 +444,8 @@ pub struct LastCommand {
 /// Один Shell.
 pub struct ShellCore {
     pub id: u64,
+    /// Ключ своїх міток OSC 133 (`zmc=<ключ>`, R-10).
+    mark_key: String,
     /// Ключ запиту `Shells.open` (PT-2.13).
     pub key: RequestKey,
     files: ShellFiles,
@@ -410,12 +474,18 @@ pub struct ShellCore {
     rows: Cell<u16>,
     /// Каталог з останньої OSC 7 — логічний `$PWD` bash (PT-3.10).
     osc_cwd: RefCell<Option<PathBuf>>,
+    /// Каталог, який просить прихований `cd` у своєму ході: кандидат імені на
+    /// мітці `B` (PC-7.1).
+    asked_dir: RefCell<Option<PathBuf>>,
     /// Хід `command` чи `hide`, що чекає мітки (PT-3.5).
     turn: RefCell<Option<futures::channel::oneshot::Sender<TurnEnd>>>,
     /// Ті, хто чекає першого запрошення (хід, що настав під час старту).
     ready: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
     /// Старт не дав мітки за 15 с: група bash отримала `SIGKILL` (PT-3.9).
     start_killed: Cell<bool>,
+    /// Shell закрила людина (`close`): вихід — `exited`, навіть до першого
+    /// запрошення, бо це кінець, якого просили (PT-3.21, R-33).
+    closed_by_owner: Cell<bool>,
     /// Набране, поки мітка `B` попереду (PT-3.13): піде на ній.
     typed: RefCell<Vec<u8>>,
     /// Скільки останніх байтів `typed` набрано вже після мітки `D`
@@ -438,13 +508,19 @@ pub struct ShellCore {
     /// обох міток збігаються (PT-3.11).
     prompt_top: Cell<u64>,
     prompt_bottom: Cell<u64>,
-    /// Міток `A` поспіль від останньої `B` і рядок сітки першої з них:
-    /// справжнє запрошення дає дві, перемальовування — одну (SL-3.3).
-    a_run: Cell<usize>,
+    /// Рядок сітки першої мітки `A` від останньої `B`: верх запрошення.
     a_top: Cell<Option<u64>>,
-    /// Команда цього циклу вже мала мітку `C` (пішла виконуватись): запрошення
-    /// з однією `A` після неї — справжнє, а не перемальовування (SL-3.3,
-    /// випадок присвоєння `PROMPT_COMMAND`).
+    /// Номер запрошення з останньої мітки `B` (SL-3.3): інший номер — заново
+    /// надруковане запрошення, той самий — перемальовування рядка readline.
+    prompt_number: Cell<Option<u64>>,
+    /// Логічний рядок першої мітки `A` поточного запрошення: кінець меж
+    /// рядка, якого bash не виконав (PT-3.26, R-145).
+    prompt_top_line: Cell<u64>,
+    /// Знаків у логічному рядку мітки `B` у мить мітки — запрошення: після
+    /// нього readline пише рядок команди (SL-6.5, R-59).
+    prompt_chars: Cell<usize>,
+    a_top_line: Cell<Option<u64>>,
+    /// Команда цього циклу вже мала мітку `C` (пішла виконуватись).
     seen_c: Cell<bool>,
     /// Кінець команди вже надіслано (мітка `D`): без неї `became_free`
     /// надсилає кінець із кодом 0 — команда без коду виходу (SL-3.3).
@@ -494,14 +570,19 @@ impl mc_term::ScreenListener for Listener {
 }
 
 impl ShellCore {
-    fn spawn(id: u64, files: ShellFiles, dir: PathBuf, env: Vec<(String, String)>, request: OpenRequest, valise_history: PathBuf, shells: Weak<Shells>) -> std::io::Result<Rc<Self>> {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(id: u64, files: ShellFiles, dir: PathBuf, env: Vec<(String, String)>, request: OpenRequest, valise_history: PathBuf, mark_key: String, shells: Weak<Shells>) -> Result<Rc<Self>, Failed> {
         use mc_term::ScreenListener as _;
         let screen = Screens::new();
         let listener = Rc::new(Listener { screens: screen.clone(), shell: RefCell::default() });
         let args = vec!["--rcfile".to_string(), files.rc.to_string_lossy().into_owned(), "-i".to_string()];
         let command = mc_term::Command { program: "bash".into(), args, dir: dir.clone(), env, cols: request.cols.max(2), rows: request.rows.max(1) };
         let options = mc_term::Options { listener: listener.clone(), filter: None, palette: request.palette.clone() };
-        let (terminal, events, drive) = mc_term::Terminal::spawn(command, options)?;
+        // Програми нема — це про сам bash: каталог старту вже перевірено.
+        let (terminal, events, drive) = mc_term::Terminal::spawn(command, options).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => Failed::NoBash,
+            _ => Failed::Io(err),
+        })?;
         screen.set_source(Source::Terminal(Rc::downgrade(&terminal)));
         let pid = terminal.pid();
         // FIFO відкрито на читання й запис (`O_RDWR`), щоб читання не бачило
@@ -514,6 +595,7 @@ impl ShellCore {
         let (reader_alive, reader_stop) = futures::channel::oneshot::channel();
         let shell = Rc::new(Self {
             id,
+            mark_key,
             key: request.key,
             files,
             pid,
@@ -531,9 +613,11 @@ impl ShellCore {
             last: RefCell::default(),
             rows: Cell::new(request.rows.max(1)),
             osc_cwd: RefCell::default(),
+            asked_dir: RefCell::default(),
             turn: RefCell::default(),
             ready: RefCell::default(),
             start_killed: Cell::new(false),
+            closed_by_owner: Cell::new(false),
             typed: RefCell::default(),
             typed_after: Cell::new(0),
             ended: Cell::new(false),
@@ -542,8 +626,11 @@ impl ShellCore {
             sending: Cell::new(false),
             prompt_top: Cell::new(0),
             prompt_bottom: Cell::new(0),
-            a_run: Cell::new(0),
             a_top: Cell::new(None),
+            prompt_number: Cell::new(None),
+            prompt_top_line: Cell::new(0),
+            prompt_chars: Cell::new(0),
+            a_top_line: Cell::new(None),
             seen_c: Cell::new(false),
             finished_sent: Cell::new(false),
             prompt: Cell::new(PromptPlace::default()),
@@ -590,6 +677,8 @@ impl ShellCore {
         self.exited.get().is_none()
     }
 
+    /// Остання команда; номери рядків — наскрізні, як усюди в протоколі
+    /// (TM-3.6, DR-431).
     pub fn last(&self) -> LastCommand {
         self.last.borrow().clone()
     }
@@ -602,6 +691,7 @@ impl ShellCore {
         self.cwd.borrow().clone()
     }
 
+    /// Місце Prompt у номерах протоколу (TM-6.1).
     pub fn prompt(&self) -> PromptPlace {
         self.prompt.get()
     }
@@ -660,7 +750,7 @@ impl ShellCore {
         }
     }
 
-    /// Ctrl+D на порожньому Prompt (SL-5.9): у pty повз правило SL-3.8.
+    /// Ctl-d на порожньому Prompt (SL-5.9): у pty повз правило SL-3.8.
     pub fn eof(&self) {
         if let Some(term) = self.term.borrow().as_ref() {
             term.write(b"\x04");
@@ -669,8 +759,13 @@ impl ShellCore {
 
     /// Сигнальна клавіша (PT-2.39): команді, що йде, — за правилом драйвера
     /// термінала; вільному Shell — байт клавіші набраним наперед, як решта
-    /// вводу (SL-3.8).
+    /// вводу (SL-3.8). На ході мосту до мітки `C` — у pty: скасування самої
+    /// команди, як у терміналі, і bash не лишається в PS2 без виходу (SL-3.8,
+    /// R-135).
     pub fn control(&self, key: mc_term::Control) {
+        if !self.accepting.get() && self.state.get() == State::Busy && !self.seen_c.get() && !self.ended.get() {
+            self.release_input();
+        }
         if !self.accepting.get() {
             self.input(&[key.byte()]);
             return;
@@ -700,8 +795,8 @@ impl ShellCore {
     }
 
     /// Логічні рядки емулятора (SL-3.7), як `Run.lines`.
-    pub fn lines(&self, from: usize, count: usize) -> (Vec<Vec<u8>>, usize) {
-        self.term.borrow().as_ref().map_or((Vec::new(), 0), |term| crate::runner::doc_lines(&**term, from, count))
+    pub fn lines(&self, from: u64, count: usize) -> crate::runner::DocLines {
+        self.term.borrow().as_ref().map_or(crate::runner::DocLines { lines: Vec::new(), first: 0, end: 0 }, |term| crate::runner::doc_lines(&**term, from, count))
     }
 
     /// Закрити (SL-12.5): вільний — одразу; зайнятий — лише з `force`.
@@ -710,6 +805,7 @@ impl ShellCore {
         if self.busy() && !force {
             return true;
         }
+        self.closed_by_owner.set(true);
         self.signal(libc::SIGHUP);
         false
     }
@@ -717,18 +813,20 @@ impl ShellCore {
     // --- Мітки (SL-3.4) ----------------------------------------------------
 
     fn on_mark(&self, mark: mc_term::Mark) {
+        // Мітки без свого ключа ставить програма в цьому терміналі (fish,
+        // starship, оболонка на хості за `ssh`): для Shell це вивід команди,
+        // а не стан bash (SL-3.4, R-10).
+        if mark.key.as_deref() != Some(self.mark_key.as_str()) {
+            return;
+        }
         let line = mark.line.map_or(0, |line| line.0);
         match mark.kind {
-            // Запрошення, яке друкує bash сам (справжнє нове), дає дві мітки
-            // `A` поспіль — від `__zmc_pre` і від обгортки `PS1` (SL-3.3);
-            // перемальовування рядка readline після `bind -x` — лише одну
-            // (мітка з `PS1`). Так справжнє запрошення відрізняється від
-            // перемальовування, що теж закінчується `B`.
+            // Перша мітка `A` від останньої `B` — верх запрошення (SL-4.5).
             MarkKind::A => {
-                if self.a_run.get() == 0 {
+                if self.a_top.get().is_none() {
                     self.a_top.set(Some(mark.grid_row));
+                    self.a_top_line.set(Some(line));
                 }
-                self.a_run.set(self.a_run.get() + 1);
             }
             MarkKind::C => {
                 // Прихований `cd` команди не виконує: мітка `C` у його ході —
@@ -764,12 +862,15 @@ impl ShellCore {
                 }
             }
             MarkKind::B => {
-                // Справжнє нове запрошення дає дві мітки `A` (SL-3.3). Коли
-                // команда перепризначила `PROMPT_COMMAND`, `__zmc_pre` цей
-                // цикл не виконався — лишилась одна `A`, зате `C` уже була:
-                // після команди це теж справжнє запрошення.
-                let a = self.a_run.replace(0);
-                let real = a >= 2 || (a >= 1 && self.seen_c.get());
+                // Справжнє нове запрошення (SL-3.3) — з номером, якого ще не
+                // було: bash розкрив `PS1` заново. Той самий номер —
+                // перемальовування рядка readline. Без номера (людина
+                // вимкнула `promptvars`) справжнє лише після команди.
+                let real = match mark.prompt {
+                    Some(number) => self.prompt_number.replace(Some(number)) != Some(number),
+                    None => self.seen_c.get(),
+                };
+                let top_line = self.a_top_line.take();
                 // Рядок запрошення знову намальовано — притримані на ході
                 // мосту кадри йдуть (NF-4.1). Прихований `cd` стирає старе
                 // запрошення вже після перемальовування, тож його хід — до
@@ -780,8 +881,12 @@ impl ShellCore {
                 let top = self.a_top.take();
                 let row = mark.row as u16;
                 let place = PromptPlace { row, col: mark.col as u16, line };
+                if let Some(term) = self.term.borrow().as_ref() {
+                    let at = mc_term::LineNo(line);
+                    self.prompt_chars.set(term.text(mc_term::DocPoint { line: at, ch: 0 }, mc_term::DocPoint { line: at, ch: usize::MAX }).chars().count());
+                }
                 match self.state.get() {
-                    // Вільний і далі: перемальовування (зміна розміру, Ctrl+L)
+                    // Вільний і далі: перемальовування (зміна розміру, функція мосту)
                     // лише оновлює місце Prompt і верхній рядок запрошення
                     // (R-02); те саме місце (після кожної функції мосту) —
                     // нічого (PT-3.3). Багаторядкове запрошення readline
@@ -800,7 +905,7 @@ impl ShellCore {
                         }
                     }
                     // Справжнє нове запрошення (SL-3.4).
-                    _ if real => self.became_free(place, mark.grid_row, top),
+                    _ if real => self.became_free(place, mark.grid_row, top, top_line),
                     // Перемальовування перед командою (readline після
                     // `bind -x`): ще не нове запрошення.
                     _ => {}
@@ -809,14 +914,45 @@ impl ShellCore {
         }
     }
 
+    /// Ввід — у pty, а набране за хід — першим (SL-3.8).
+    fn release_input(&self) {
+        self.accepting.set(true);
+        let typed = std::mem::take(&mut *self.typed.borrow_mut());
+        self.typed_after.set(0);
+        if !typed.is_empty()
+            && let Some(term) = self.term.borrow().as_ref()
+        {
+            term.write(&typed);
+        }
+    }
+
     /// Мітка `C`: команда отримує номер (PT-2.11, PT-3.6) і стає останньою.
     fn command_started(&self, line: u64) {
         self.accepting.set(true);
         self.ended.set(false);
+        // Набране між командою мосту й міткою `C` — уже ввід команди
+        // (SL-3.8): у pty першим, перед тим, що прийде далі, тож непрочитане
+        // програмою стане в набране наперед по порядку (R-273).
+        let typed = std::mem::take(&mut *self.typed.borrow_mut());
+        self.typed_after.set(0);
+        if !typed.is_empty()
+            && let Some(term) = self.term.borrow().as_ref()
+        {
+            term.write(&typed);
+        }
         let number = self.numbered.get() + 1;
         self.numbered.set(number);
         self.running.set(Some((number, line)));
-        *self.last.borrow_mut() = LastCommand { number, line: self.cmd.borrow().clone(), finished: None, start: line, key: self.cmd_key.get() };
+        // Текст команди — рядок мосту, а набраної на screen Shell — рядок
+        // readline від запрошення до мітки `C` (SL-6.5, SL-13.2, R-59).
+        let mut text = self.cmd.borrow().clone();
+        if text.is_empty()
+            && let Some(term) = self.term.borrow().as_ref()
+        {
+            let from = mc_term::DocPoint { line: mc_term::LineNo(self.prompt.get().line), ch: self.prompt_chars.get() };
+            text = term.text(from, mc_term::DocPoint { line: mc_term::LineNo(line), ch: 0 }).trim().replace('\n', " ");
+        }
+        *self.last.borrow_mut() = LastCommand { number, line: text, finished: None, start: line, key: self.cmd_key.get() };
         self.send_started(number, line);
         // Хід `command` кінчається на мітці `C` (PT-3.5).
         if let Some(turn) = self.turn.borrow_mut().take() {
@@ -835,8 +971,8 @@ impl ShellCore {
 
     /// Справжня мітка `B`: bash надрукував запрошення і чекає команди
     /// (SL-3.4). `bottom` — рядок сітки мітки `B`, `top` — першої мітки `A`
-    /// цього запрошення (SL-4.5, PT-3.11).
-    fn became_free(&self, place: PromptPlace, bottom: u64, top: Option<u64>) {
+    /// цього запрошення (SL-4.5, PT-3.11), `top_line` — її логічний рядок.
+    fn became_free(&self, place: PromptPlace, bottom: u64, top: Option<u64>, top_line: Option<u64>) {
         // Команда виконалась (була `C`), а кінець не надіслано (мітки `D`
         // цей цикл не було — присвоєння `PROMPT_COMMAND`, SL-3.3): кінець із
         // кодом 0, щоб модель Run завжди мала кінець.
@@ -855,6 +991,7 @@ impl ShellCore {
         self.cmd_key.set(RequestKey::default());
         self.prompt_top.set(top.unwrap_or(bottom).min(bottom));
         self.prompt_bottom.set(bottom);
+        self.prompt_top_line.set(top_line.unwrap_or(place.line).min(place.line));
         self.prompt.set(place);
         if let Some(cwd) = self.logical_cwd() {
             *self.cwd.borrow_mut() = cwd;
@@ -874,19 +1011,23 @@ impl ShellCore {
         }
     }
 
-    /// Каталог bash — логічний `$PWD` з OSC 7, якщо він називає той самий
-    /// каталог, що `/proc/<pid>/cwd`, чи каталог видалено; інакше — шлях із
-    /// `/proc` (PT-3.10).
+    /// Каталог bash (PT-3.10, SPEC prompt-commitment PC-7): ім'я міняється,
+    /// лише коли змінився сам каталог. Кандидати — узгоджене ім'я (на ході
+    /// прихованого `cd` — каталог, який просили, інакше те, що Shell уже має)
+    /// і OSC 7; перший, що називає `/proc/<pid>/cwd`, — каталог, жоден —
+    /// шлях із `/proc`. Каталог видалено — OSC 7.
     fn logical_cwd(&self) -> Option<PathBuf> {
-        let proc_cwd = format!("/proc/{}/cwd", self.pid);
+        let proc_cwd = PathBuf::from(format!("/proc/{}/cwd", self.pid));
         let real = std::fs::read_link(&proc_cwd).ok();
-        if let Some(osc) = self.osc_cwd.borrow().clone() {
-            let deleted = real.as_ref().is_some_and(|path| path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"));
-            if deleted || same_dir(&osc, Path::new(&proc_cwd)) {
-                return Some(osc);
-            }
+        let osc = self.osc_cwd.borrow().clone();
+        if let Some(osc) = &osc
+            && real.as_ref().is_some_and(|path| path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"))
+        {
+            return Some(osc.clone());
         }
-        real
+        let agreed = self.asked_dir.borrow().clone().unwrap_or_else(|| self.cwd.borrow().clone());
+        let candidates: Vec<PathBuf> = [Some(agreed), osc].into_iter().flatten().filter(|path| !path.as_os_str().is_empty()).collect();
+        confirm_dir(candidates, proc_cwd, real.as_deref()).or(real)
     }
 
     /// Рядки запрошення — від першої `A` до `B` за рядками сітки (SL-4.5,
@@ -1015,17 +1156,23 @@ impl ShellCore {
         spawn_local(async move {
             let _turn = this.queue.lock().await;
             // Кинутий до свого ходу виклик у bash не пишеться (PT-2.7): ні
-            // його, ні повтору того самого ключа ніхто вже не чекає.
-            let canceled = match &alone {
+            // його, ні повтору того самого ключа ніхто вже не чекає. Хід
+            // настає записом, тож перевірка — ще й після `begin`, що чекає
+            // старту Shell (AO-2.4, R-290).
+            let canceled = |this: &Self, alone: &Option<futures::channel::oneshot::Sender<CommandOutcome>>| match alone {
                 Some(send) => send.is_canceled(),
                 None => this.keyed.borrow().iter().find(|(known, _)| *known == key).is_none_or(|(_, waiters)| waiters.iter().all(|send| send.is_canceled())),
             };
-            if canceled {
+            if canceled(&this, &alone) {
                 reply(&mut alone, CommandOutcome::Refused(Refusal::Gone));
                 return;
             }
             if let Err(refusal) = this.begin().await {
                 reply(&mut alone, CommandOutcome::Refused(refusal));
+                return;
+            }
+            if canceled(&this, &alone) {
+                reply(&mut alone, CommandOutcome::Refused(Refusal::Gone));
                 return;
             }
             let kind: &[u8] = if service { b"service" } else { b"command" };
@@ -1041,10 +1188,29 @@ impl ShellCore {
             *this.cmd.borrow_mut() = line;
             this.cmd_key.set(key);
             this.send_sequence(SEQ_COMMAND);
+            // Межа ходу без `C` (SL-3.8, R-135): bash чекає продовження (PS2)
+            // чи повернув рядок без мітки — ввід іде в pty, і людина відповідає
+            // чи перериває, а не дивиться на мертвий Shell.
+            let weak = Rc::downgrade(&this);
+            spawn_local(async move {
+                smol::Timer::after(TURN_LIMIT).await;
+                if let Some(this) = weak.upgrade()
+                    && this.state.get() == State::Busy
+                    && !this.seen_c.get()
+                    && !this.accepting.get()
+                    && this.cmd_key.get() == key
+                {
+                    this.release_input();
+                }
+            });
             let outcome = match end.await {
                 Ok(TurnEnd::Started(number)) => CommandOutcome::Started(number),
+                // Межі — до першого рядка нового запрошення, а не до рядка
+                // мітки `B`: інакше верхні рядки багаторядкового запрошення
+                // Pult вважав би повідомленням bash (PT-3.26, R-145).
                 Ok(TurnEnd::Prompt(prompt)) => {
-                    let to = prompt.place.line.max(from);
+                    log::info!("shell {}: bash did not run the line", this.id);
+                    let to = this.prompt_top_line.get().max(from);
                     CommandOutcome::NotRun { prompt, from, to }
                 }
                 Err(_) => CommandOutcome::Refused(Refusal::Gone),
@@ -1064,14 +1230,33 @@ impl ShellCore {
     where
         F: Future<Output = Option<PathBuf>> + 'static,
     {
-        let (send, receive) = futures::channel::oneshot::channel();
+        let (mut send, receive) = futures::channel::oneshot::channel();
         let this = self.clone();
+        // Номер останньої команди в мить приходу: людина, що встигла виконати
+        // свою команду на screen Shell, поки `hide` чекав черги, — bash уже не
+        // там, куди панель звіряла, і `hide` відмовляє «зайнятий» (PC-6.4,
+        // R-524).
+        let numbered = self.numbered.get();
         spawn_local(async move {
             let _turn = this.queue.lock().await;
             if send.is_canceled() {
                 return;
             }
-            let Some(dir) = dir.await else {
+            // Каталог читається разом зі скасуванням виклику: на завислій ФС
+            // читання не кінчається, і кинутий `hide` (Esc у Pult кидає
+            // перехід разом із ним) інакше тримав би чергу мосту назавжди
+            // (R-31). До запису в bash кидок — «скасований до ходу» (PT-2.7).
+            let dir = {
+                let cancelled = send.cancellation();
+                futures::pin_mut!(cancelled);
+                let dir = futures::FutureExt::fuse(dir);
+                futures::pin_mut!(dir);
+                futures::select! {
+                    dir = dir => dir,
+                    _ = futures::FutureExt::fuse(cancelled) => return,
+                }
+            };
+            let Some(dir) = dir else {
                 let _ = send.send(HideOutcome::Refused(Refusal::NoDir));
                 return;
             };
@@ -1080,6 +1265,14 @@ impl ShellCore {
             }
             if let Err(refusal) = this.begin().await {
                 let _ = send.send(HideOutcome::Refused(refusal));
+                return;
+            }
+            // Кинутий за час старту Shell — теж до ходу (AO-2.4, R-290).
+            if send.is_canceled() {
+                return;
+            }
+            if this.numbered.get() != numbered {
+                let _ = send.send(HideOutcome::Refused(Refusal::Busy));
                 return;
             }
             let rows = this.prompt_rows().to_string();
@@ -1092,10 +1285,16 @@ impl ShellCore {
                 return;
             }
             let end = this.await_turn();
+            log::info!("shell {} cd {}", this.id, dir.display());
             this.state.set(State::Hidden);
+            *this.asked_dir.borrow_mut() = Some(dir.clone());
             this.send_sequence(SEQ_HIDE);
-            let outcome = match end.await {
-                Ok(TurnEnd::Prompt(prompt)) => HideOutcome::Done { entered: prompt.cwd == dir || same_dir(&prompt.cwd, &dir), prompt },
+            let end = end.await;
+            this.asked_dir.borrow_mut().take();
+            // Ім'я каталогу Shell — каталог, який просили, коли він його
+            // називає (PC-7.1), тож «увійшов» — текстова рівність (R-129).
+            let outcome = match end {
+                Ok(TurnEnd::Prompt(prompt)) => HideOutcome::Done { entered: prompt.cwd == dir, prompt },
                 Ok(TurnEnd::Started(_)) | Err(_) => HideOutcome::Refused(Refusal::Gone),
             };
             let _ = send.send(outcome);
@@ -1137,7 +1336,12 @@ impl ShellCore {
                     futures::select! {
                         record = rest => match record.flatten() {
                             Some(record) if matches!(record.kind, Kind::Reply | Kind::File) => Bridge::Reply(record.body),
-                            Some(_) => Bridge::Refused(Refusal::NoAnswer),
+                            // `killed` — наше ж скасування (SIGTERM), не вада.
+                            Some(record) if record.kind == Kind::Killed => Bridge::Refused(Refusal::NoAnswer),
+                            Some(record) => {
+                                log::warn!("opsbox: Shell {}: доповнення скінчилось записом {:?} замість відповіді", this.id, record.kind);
+                                Bridge::Refused(Refusal::NoAnswer)
+                            }
                             None => {
                                 log::warn!("opsbox: Shell {}: доповнення не скінчилось за {COMPLETE_TIMEOUT:?} — скасовано", this.id);
                                 cancel.kill();
@@ -1160,12 +1364,32 @@ impl ShellCore {
         if cancel.cancelled() {
             return Err(Refusal::Gone);
         }
-        self.begin().await?;
+        // Відмова мосту — у журнал з видом і причиною (B-193): з неї одної
+        // людина не бачить, чому Shell перестав відповідати. «Зайнятий» —
+        // звичайний стан, не вада.
+        let what = fields.first().map(|kind| String::from_utf8_lossy(kind).into_owned()).unwrap_or_default();
+        if let Err(refusal) = self.begin().await {
+            if refusal != Refusal::Busy {
+                log::warn!("opsbox: Shell {}: запит «{what}» — {refusal:?} до ходу (bash живий: {})", self.id, self.alive());
+            }
+            return Err(refusal);
+        }
+        // Хід настає записом: скасований за час старту Shell не пишеться
+        // (AO-2.4).
+        if cancel.cancelled() {
+            return Err(Refusal::Gone);
+        }
         let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-        let nonce = self.write_request(&fields).ok_or(Refusal::Gone)?;
+        let Some(nonce) = self.write_request(&fields) else {
+            log::warn!("opsbox: Shell {}: запит «{what}» не записався у файл запиту", self.id);
+            return Err(Refusal::Gone);
+        };
         let mut waiter = self.replies.wait(nonce);
         self.send_sequence(SEQ_SERVE);
-        let first = self.first_record(&mut waiter).await.ok_or(Refusal::NoAnswer)?;
+        let Some(first) = self.first_record(&mut waiter).await else {
+            log::warn!("opsbox: Shell {}: запит «{what}» — bash не відповів на послідовність мосту за {CALL_TIMEOUT:?} (живий: {})", self.id, self.alive());
+            return Err(Refusal::NoAnswer);
+        };
         if first.kind == Kind::Pid {
             cancel.started(first.pid());
         }
@@ -1208,22 +1432,25 @@ impl ShellCore {
 
     fn send_place(&self, place: PromptPlace) {
         let seq = self.screen.seq();
+        let line = place.line;
         self.sink.call(move |sink| {
             let mut request = sink.place_request();
             let mut params = request.get();
             params.set_row(place.row);
             params.set_col(place.col);
-            params.set_line(place.line);
+            params.set_line(line);
             params.set_seq(seq);
             request.send().promise
         });
     }
 
     fn send_started(&self, number: u64, line: u64) {
-        send_started(&self.sink, number, line, self.screen.seq());
+        log::info!("shell {} #{number} started: {}", self.id, self.last.borrow().line);
+        send_started(&self.sink, number, line, self.screen.seq(), &self.last.borrow().line);
     }
 
     fn send_finished(&self, number: u64, code: i32, from: u64, to: u64) {
+        log::info!("shell {} #{number} finished: code {code}", self.id);
         send_finished(&self.sink, number, code, from, to, self.screen.seq());
     }
 
@@ -1239,7 +1466,7 @@ impl ShellCore {
         }
         let len = bytes.len();
         let typed = self.unsent_typed.get().min(len) as u32;
-        let Some((_, sent)) = self.sink.ask(move |sink| {
+        let Some((epoch, sent)) = self.sink.ask(move |sink| {
             let mut request = sink.typeahead_request();
             request.get().set_bytes(&bytes);
             request.get().set_typed(typed);
@@ -1259,7 +1486,12 @@ impl ShellCore {
                 unsent.drain(..n);
                 this.unsent_typed.set(this.unsent_typed.get().min(unsent.len()));
             }
-            if this.sink.is_set() {
+            // Невдалу доставку — лише новому приймачу: той, що не відповів,
+            // уже знятий, а повтор йому крутився б без паузи (SPEC
+            // prompt-commitment PC-3.4, R-523). Новий приймач отримав би
+            // набране й сам — знімком, — але знімок не шле, поки ця доставка
+            // в дорозі.
+            if delivered || this.sink.epoch().is_some_and(|now| now != epoch) {
                 this.flush_typeahead();
             }
         });
@@ -1279,11 +1511,12 @@ impl ShellCore {
             return;
         }
         self.exited.set(Some(code));
+        log::info!("shell {} exited: code {code}, state {:?}", self.id, self.state.get());
         self.term.borrow_mut().take();
         // Хід, що чекав мітки, і ті, хто чекав запрошення, — `gone`.
         self.turn.borrow_mut().take();
         self.ready.borrow_mut().clear();
-        if self.state.get() == State::Starting {
+        if self.state.get() == State::Starting && !self.closed_by_owner.get() {
             let killed = self.start_killed.get();
             self.sink.call(move |sink| {
                 let mut request = sink.failed_request();
@@ -1312,13 +1545,31 @@ impl ShellCore {
     }
 }
 
-/// Два шляхи називають той самий каталог (пристрій і inode).
-fn same_dir(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
+/// Межа підтвердження імені каталогу через `stat` (PC-7.2, R-131).
+const CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Перший із `candidates`, що називає каталог `proc_cwd` (PC-7.2): текст, що
+/// збігся з `real` (`read_link` `/proc`), відповідає сам, без `stat`; інакше
+/// пристрій і inode порівнюються в окремому потоці з межею `CONFIRM_LIMIT` —
+/// на завислій ФС кандидат не підтверджено, а сесія не висне.
+fn confirm_dir(candidates: Vec<PathBuf>, proc_cwd: PathBuf, real: Option<&Path>) -> Option<PathBuf> {
+    if let Some(found) = candidates.iter().find(|path| Some(path.as_path()) == real) {
+        return Some(found.clone());
     }
+    if candidates.is_empty() {
+        return None;
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(target) = std::fs::metadata(&proc_cwd) else {
+            let _ = send.send(None);
+            return;
+        };
+        let found = candidates.into_iter().find(|path| std::fs::metadata(path).is_ok_and(|meta| meta.dev() == target.dev() && meta.ino() == target.ino()));
+        let _ = send.send(found);
+    });
+    receive.recv_timeout(CONFIRM_LIMIT).ok().flatten()
 }
 
 /// Шлях з OSC 7 (`file://host/path`): від першого `/` після хоста, з
@@ -1371,12 +1622,14 @@ fn write_prompt(mut out: mc_proto::opsbox_capnp::prompt_state::Builder<'_>, stat
 
 /// `seq` у подіях — номер стану terminal, на якому Opsbox її обробив
 /// (NF-2.4); 0 — знімок для нового приймача.
-fn send_started(slot: &Slot<shell_sink::Client>, number: u64, line: u64, seq: u64) {
+fn send_started(slot: &Slot<shell_sink::Client>, number: u64, line: u64, seq: u64, text: &str) {
+    let text = text.to_string();
     slot.call(move |sink| {
         let mut request = sink.started_request();
         request.get().set_command(number);
         request.get().set_line(line);
         request.get().set_seq(seq);
+        request.get().set_text(text.as_str());
         request.send().promise
     });
 }
@@ -1420,33 +1673,34 @@ fn send_seen(slot: &Slot<shell_sink::Client>, seen: &Seen) {
     }
 }
 
-/// Знімок Shell для нового приймача (SPEC §40.1, PT-3.14): заголовок;
+/// Знімок Shell для нового приймача (SPEC §40.1, PT-3.14): заголовок, і
+/// порожній теж;
 /// `started` і `finished` останньої команди, якщо вона скінчилась; за
 /// станом — запрошення чи початок команди, що йде; повний екран, питання;
 /// невидане набране наперед.
 impl crate::slot::Current<shell_sink::Client> for ShellCore {
     fn current(&self, slot: &Slot<shell_sink::Client>) {
+        // Заголовок — і порожній: знімок передає стан, а порожній —
+        // «програма заголовок скинула» (R-203); Pult підписує тоді каталогом.
         let title = self.title.borrow().clone();
-        if !title.is_empty() {
-            slot.call(move |sink| {
-                let mut request = sink.title_request();
-                request.get().set_text(title.as_str());
-                request.send().promise
-            });
-        }
-        let last = self.last.borrow().clone();
+        slot.call(move |sink| {
+            let mut request = sink.title_request();
+            request.get().set_text(title.as_str());
+            request.send().promise
+        });
+        let last = self.last();
         if let Some((code, from, to)) = last.finished {
-            send_started(slot, last.number, last.start, 0);
+            send_started(slot, last.number, last.start, 0, &last.line);
             send_finished(slot, last.number, code, from, to, 0);
         }
         match self.state.get() {
             State::Starting => {}
-            State::Free | State::Hidden => send_prompt(slot, &PromptState { place: self.prompt.get(), cwd: self.cwd(), seq: 0 }),
+            State::Free | State::Hidden => send_prompt(slot, &PromptState { place: self.prompt(), cwd: self.cwd(), seq: 0 }),
             State::Busy => {
                 if let Some((number, line)) = self.running.get()
                     && last.finished.is_none()
                 {
-                    send_started(slot, number, line, 0);
+                    send_started(slot, number, line, 0, &last.line);
                 }
             }
         }
@@ -1568,11 +1822,8 @@ impl shells::Server for ShellsImpl {
             key: convert::read_key(params.get_key()),
         };
         let opened = match &self.shells {
-            // Bash нема (exec не вдався синхронно) — `notFound` (PT-3.1).
-            Ok(shells) => shells.open(request).map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => mc_vfs::VfsError::NotFound,
-                _ => mc_vfs::VfsError::Io(format!("Cannot start the shell: {err}")),
-            }),
+            // Вид відмови — за кроком відкриття (PT-3.1, CE-4.2).
+            Ok(shells) => shells.open(request),
             Err(reason) => Err(mc_vfs::VfsError::Io(reason.clone())),
         };
         let owner = self.owner;
@@ -1744,10 +1995,12 @@ impl shell::Server for ShellImpl {
 
     async fn lines(self: capnp::capability::Rc<Self>, params: shell::LinesParams, mut results: shell::LinesResults) -> Result<(), capnp::Error> {
         let params = params.get()?;
-        let (lines, total) = self.shell.lines(params.get_from() as usize, params.get_count() as usize);
-        results.get().set_total(total as u32);
-        let mut list = results.get().init_lines(lines.len() as u32);
-        for (index, line) in lines.iter().enumerate() {
+        let found = self.shell.lines(params.get_from(), params.get_count() as usize);
+        let mut out = results.get();
+        out.set_first(found.first);
+        out.set_end(found.end);
+        let mut list = out.init_lines(found.lines.len() as u32);
+        for (index, line) in found.lines.iter().enumerate() {
             list.set(index as u32, line);
         }
         Ok(())
@@ -1802,13 +2055,13 @@ mod tests {
     #[test]
     fn мітки_ps1_після_префікса() {
         let script = format!(
-            "__zmc_dir=/nonexistent\n__zmc_complete_bash=/dev/null\n{SHELL_BASH}\n\
+            "__zmc_dir=/nonexistent\n__zmc_complete_bash=/dev/null\n__zmc_mark=k1\n{SHELL_BASH}\n\
              PS1='\\u$ '; __zmc_post\n\
              PS1=\"(venv) $PS1\"; __zmc_post\n\
              printf '%s' \"$PS1\"\n"
         );
         let out = std::process::Command::new("bash").args(["--norc", "--noprofile", "-c", &script]).stderr(std::process::Stdio::null()).output().unwrap();
         let ps1 = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(ps1, "\\[\x1b]133;A\x07\\](venv) \\u$ \\[\x1b]133;B\x07\\]");
+        assert_eq!(ps1, "\\[\x1b]133;A;zmc=k1\x07\\](venv) \\u$ \\[\x1b]133;B;zmc=k1;n=$((__zmc_prompt_n+=1))\x07\\]");
     }
 }

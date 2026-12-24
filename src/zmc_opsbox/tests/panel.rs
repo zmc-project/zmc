@@ -8,7 +8,8 @@
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
-use std::rc::Rc;
+mod common;
+
 
 use futures::StreamExt as _;
 use mc_session::shell::{CommandOutcome, HideOutcome, Refused, ShellEvent, ShellSpec};
@@ -58,23 +59,18 @@ impl Opsbox {
         std::env::temp_dir().join(format!("zmc-{}", self.id))
     }
 
-    /// `attach` і рукостискання.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, std::process::Child) {
+    /// З'єднання і рукостискання.
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, common::Wire) {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        let mut child = command
+        command.arg("ensure");
+        command
             .env("HOME", self.dir())
             .env("ZMC_TMPDIR", self.run_dir())
             .env("XDG_STATE_HOME", self.state_dir())
             .env_remove("PROMPT_COMMAND")
-            .env_remove("HISTFILE")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+            .env_remove("HISTFILE");
+        let mut child = common::enter(&mut command, None);
+        let (connection, driver) = child.connection();
         ex.spawn(driver).detach();
         (CampLink::hello_as(connection, "laptop", mc_proto::BUILD).await.unwrap(), child)
     }
@@ -88,13 +84,12 @@ fn run(test: impl AsyncFnOnce(Host, std::path::PathBuf)) {
     std::fs::write(dir.join(".bashrc"), "PS1='$ '\n").unwrap();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (camp, mut child) = opsbox.connect(&ex).await;
-        let host = camp.take(Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap().host;
+        let (camp, child) = opsbox.connect(&ex).await;
+        let host = camp.take(Take::New, 1).await.unwrap().host;
         test(host.clone(), dir).await;
         let _ = host.close().await;
         drop(camp);
-        let _ = child.kill();
-        let _ = child.wait();
+        child.cut();
     }));
 }
 

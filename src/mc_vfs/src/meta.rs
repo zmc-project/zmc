@@ -54,6 +54,11 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    /// Квиток, що не збігається з жодним місцем (SPEC section-write SW-1.4):
+    /// записаний розділ уже не під своїм іменем, і наступний запис за ним
+    /// відмовить.
+    pub const GONE: Stamp = Stamp { size: u64::MAX, mtime: i64::MIN, nsec: u32::MAX };
+
     pub fn of(meta: &Meta) -> Self {
         Self { size: meta.size, mtime: meta.mtime, nsec: meta.mtime_nsec }
     }
@@ -127,6 +132,9 @@ pub struct Caps {
     /// uid і gid цього шляху — ті самі, що в цієї машини: власника можна
     /// переносити (SPEC §41.3).
     pub same_ids: bool,
+    /// Перейменування замінює наявну ціль, як `rename(2)`; SFTP `rename` —
+    /// ні, ціль треба спершу прибрати (archReview261124 Н3).
+    pub rename_replaces: bool,
 }
 
 /// Часи файла для `set_times`: секунди й наносекунди.

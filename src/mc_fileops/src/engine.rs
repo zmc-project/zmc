@@ -11,6 +11,7 @@ use std::sync::Arc;
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 use mc_vfs::{Attributes, FileType, Meta, ModeMasks, Space, Times, Transfer, TransferOptions, VfsError, VfsPath, WriteMode};
 
+use crate::target::{ItemTarget, Leftover, Made, Targets};
 use crate::{Cancel, FileInfo, Masks, Mode, OnError, Options, Overwrite, Paced, Progress, Request};
 
 /// Шлях для показу в діалогах і прогресі.
@@ -71,12 +72,14 @@ async fn canonical_on_machine(path: &VfsPath) -> String {
 /// `target_meta` — метадані цілі, які рушій уже прочитав у `decide`
 /// (PT-6.18): ціль читається один раз.
 async fn same_file(source: &VfsPath, source_meta: &Meta, target: &VfsPath, target_meta: &Meta) -> bool {
-    if mc_vfs::machine(source).await != mc_vfs::machine(target).await {
+    let (m1, m2) = (mc_vfs::machine(source).await, mc_vfs::machine(target).await);
+    if m1 != m2 {
         return false;
     }
     match (inode_of(source, source_meta).await, inode_of(target, target_meta).await) {
         (Some(a), Some(b)) => a == b,
-        _ => canonical_on_machine(source).await == canonical_on_machine(target).await,
+        // Без ключа машини — лише в тому самому просторі (EN-7.4, R-130).
+        _ => mc_vfs::comparable(&m1, &m2, source, target) && canonical_on_machine(source).await == canonical_on_machine(target).await,
     }
 }
 
@@ -88,6 +91,23 @@ fn inside(inner: &VfsPath, outer: &VfsPath) -> bool {
 
 /// Метадані джерела такими, під якими запис виходить зі свого місця
 /// (`mc_vfs::export_meta`): розділ документа — файл.
+/// Каталог `source` переноситься в себе чи у свій підкаталог (VO-4.2).
+async fn into_itself(source: &VfsPath, target: &VfsPath, follow: bool) -> bool {
+    let Ok(meta) = source_meta(source, follow).await else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let canonical = |path: VfsPath| async move { mc_vfs::canonicalize(&path).await.unwrap_or(path) };
+    let source_real = canonical(source.clone()).await;
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    let target_real = canonical(parent).await.join(name);
+    inside(&target_real, &source_real)
+}
+
 async fn source_meta(path: &VfsPath, follow: bool) -> Result<Meta, VfsError> {
     mc_vfs::metadata(path, follow).await.map(|meta| mc_vfs::export_meta(path, meta))
 }
@@ -97,29 +117,26 @@ async fn source_meta(path: &VfsPath, follow: bool) -> Result<Meta, VfsError> {
 #[derive(Clone, Copy, PartialEq)]
 struct Decided {
     how: WriteMode,
-    /// Ціль лише для читання, яку людина погодилась замінити: між ФС вона
-    /// видаляється перед записом, як у `mv` (SPEC §45.3).
-    over_read_only: bool,
+    /// Ім'я цілі — геть перед записом саме цього пункту, як міжпристроєвий
+    /// `mv` (`copy.c:2270-2286`): позначка, яку виконує запис, а не
+    /// `move_top` наперед для всіх записів (item-target IT-1.4, R-02). Між ФС
+    /// її несе будь-яка згода замінити, і ціль лише для читання теж (§45.3):
+    /// ім'я прибирає `ItemTarget::make_room` до запису (TA-1.3).
+    unlink: bool,
 }
 
 impl Decided {
     fn new(how: WriteMode) -> Self {
-        Self { how, over_read_only: false }
+        Self { how, unlink: false }
     }
-}
-
-/// Відповідь `may_replace`.
-enum Replace {
-    No,
-    Yes,
-    /// Так, і ціль лише для читання (`Decided::over_read_only`).
-    OverReadOnly,
 }
 
 /// Чим закінчилося перейменування верхнього запису при переміщенні.
 enum MoveStep {
-    /// Перейменовано або пропущено: більше нічого робити не треба.
+    /// Перейменовано: більше нічого робити не треба.
     Done,
+    /// Не перенесено (відмова, пропуск, помилка): джерело й ціль як були.
+    Skipped,
     /// Перенести копіюванням; перезапис уже вирішено, якщо `Some`.
     Copy(Option<Decided>),
     Abort,
@@ -176,6 +193,12 @@ struct Item {
     entries: usize,
     /// Скільки байтів він переносить: для загальної шкали.
     bytes: u64,
+    /// Номер запису верхнього рівня, з якого пункт: переміщення прибирає
+    /// джерело, щойно скінчено свій запис верхнього рівня (R-15).
+    top: usize,
+    /// Пункт — сам запис верхнього рівня: його ціль іде в таблицю
+    /// створеного (TA-2.1).
+    top_level: bool,
 }
 
 struct State {
@@ -186,8 +209,8 @@ struct State {
     requests: UnboundedSender<Request>,
     /// Вибране правило «для всіх наступних конфліктів».
     overwrite_all: Option<Overwrite>,
-    ignore_all: bool,
-    errors: usize,
+    /// Питання про крок і облік операції (П1).
+    asker: crate::asker::Asker,
     done: usize,
     /// Скільки байтів уже перенесено за всю операцію: для загальної шкали.
     bytes_done: u64,
@@ -196,11 +219,9 @@ struct State {
     mode: Mode,
     /// Правило «для всіх» у питанні про ціль лише для читання.
     read_only_all: Option<bool>,
-    /// Каталоги цілі, які створила ця операція (PT-6.18): їхні діти — нові
-    /// цілі, і перевіряти їх нема чого, як `new_dst` coreutils
-    /// (`coreutils/src/copy.c:1724`; каталог передає ознаку дітям,
-    /// `copy.c:420`).
-    fresh: std::collections::HashSet<VfsPath>,
+    /// Що створила ця операція (TA-2): свіжі каталоги й цілі записів
+    /// верхнього рівня.
+    targets: Targets,
 }
 
 /// Копіює або переміщує `sources` у каталог `target_dir`.
@@ -221,6 +242,7 @@ pub async fn copy(
     progress: UnboundedSender<Progress>,
     requests: UnboundedSender<Request>,
 ) {
+    let asker = crate::asker::Asker::new(requests.clone(), cancel.clone());
     let mut state = State {
         options,
         cancel,
@@ -228,13 +250,12 @@ pub async fn copy(
         requests,
         overwrite_all: None,
         bytes_done: 0,
-        ignore_all: false,
-        errors: 0,
+        asker,
         done: 0,
         hardlinks: HashMap::new(),
         mode,
         read_only_all: None,
-        fresh: std::collections::HashSet::new(),
+        targets: Targets::default(),
     };
     // «Follow links» — лише для копіювання (`file.c:2080`, VO-4.4).
     if mode == Mode::Move {
@@ -247,9 +268,7 @@ pub async fn copy(
     }
     // Місце, куди копій не кладуть (документ Markdown, MD-6.4), — відмова
     // до всього.
-    if let Err(err) = mc_vfs::prepare_target(&target_dir).await {
-        let text = error_text("Cannot create target file", &target_dir, &err);
-        state.ask(text, &target_dir, &err).await;
+    if state.retry(&target_dir, |err| error_text("Cannot create target file", &target_dir, err), || mc_vfs::prepare_target(&target_dir)).await.is_err() {
         state.finish(false);
         return;
     }
@@ -263,18 +282,16 @@ pub async fn copy(
     if mode == Mode::Move {
         let mut kept = Vec::with_capacity(sources.len());
         for source in sources {
-            match mc_vfs::prepare_move(&source).await {
+            match state.retry(&source, |err| error_text("Cannot move file", &source, err), || mc_vfs::prepare_move(&source)).await {
                 Ok(ticket) => {
                     tickets.join(ticket);
                     kept.push(source);
                 }
-                Err(err) => {
-                    let text = error_text("Cannot move file", &source, &err);
-                    if state.ask(text, &source, &err).await == OnError::Abort {
-                        state.finish(true);
-                        return;
-                    }
+                Err(OnError::Abort) => {
+                    state.finish(true);
+                    return;
                 }
+                Err(_) => {}
             }
         }
         sources = kept;
@@ -302,6 +319,7 @@ pub async fn copy(
         }
         match state.move_top(&source, &target).await {
             MoveStep::Done => {}
+            MoveStep::Skipped => state.asker.tally.skip(),
             MoveStep::Copy(write) => to_copy.push((source, target, write)),
             MoveStep::Abort => {
                 aborted = true;
@@ -327,50 +345,55 @@ pub async fn copy(
     // Каталоги, в чиє піддерево вже не треба заходити: перейменовані цілком
     // або ті, що не вдалося створити (MC тоді теж не копіює вміст).
     let mut skip_under: Vec<VfsPath> = Vec::new();
-    // Перенесене — для видалення після переміщення (`erase_list`).
+    // Перенесене поточного запису верхнього рівня (`erase_list`): джерело
+    // прибирається, щойно запис скінчено, як `move_file_file` і
+    // `erase_dir_after_copy` MC, а не наприкінці всієї операції — Abort на
+    // двадцятому з сорока файлів лишає дев'ятнадцять перенесених лише в цілі
+    // (I-12.6, R-15).
     let mut moved: Vec<(VfsPath, bool)> = Vec::new();
+    // Записи, які провайдер видаляє лише разом (розділи документа — одним
+    // записом документа, MD-7.3): чекають кінця операції, а не свого запису.
+    let mut joint: Vec<VfsPath> = Vec::new();
 
-    for item in &plan {
+    for (index, item) in plan.iter().enumerate() {
         if state.cancel.is_cancelled() {
             aborted = true;
             break;
         }
-        if skip_under.iter().any(|dir| item.source != *dir && inside(&item.source, dir)) {
-            continue;
-        }
-        // Skip стосується файла, що передається; натиснутий поза передачею
-        // (підрахунок, `cp -R` на сервері) мовчки пропустив би наступний.
-        state.cancel.next_item();
-        let outcome = match item.kind {
-            ItemKind::Dir => match state.make_dir(item, mode, &mut created_dirs).await {
-                DirOutcome::Created => Outcome::Done,
-                DirOutcome::Renamed => Outcome::Moved,
-                DirOutcome::Failed => {
-                    skip_under.push(item.source.clone());
-                    Outcome::Skipped
+        if !skip_under.iter().any(|dir| item.source != *dir && inside(&item.source, dir)) {
+            match state.run_item(item, mode, &mut created_dirs).await {
+                Outcome::Abort => {
+                    aborted = true;
+                    break;
                 }
-                DirOutcome::Abort => Outcome::Abort,
-            },
-            ItemKind::Symlink => state.copy_symlink(item).await,
-            ItemKind::Special => state.copy_special(item).await,
-            ItemKind::Cyclic => {
-                // `copy_dir_dir`: «Cannot copy cyclic symbolic link».
-                state.notice(&item.source, format!("Cannot copy cyclic symbolic link\n\"{}\"", item.source.display()));
-                Outcome::Skipped
+                Outcome::Done => {
+                    // Ціль запису верхнього рівня — у таблицю створеного (TA-2.2).
+                    if item.top_level && !matches!(item.kind, ItemKind::Dir | ItemKind::ServerCopy) {
+                        state.targets.top_created(&item.target);
+                    }
+                    moved.push((item.source.clone(), matches!(item.kind, ItemKind::Dir)));
+                }
+                Outcome::Moved => skip_under.push(item.source.clone()),
+                Outcome::Skipped => {
+                    if matches!(item.kind, ItemKind::Dir) {
+                        skip_under.push(item.source.clone());
+                    }
+                    state.asker.tally.skip();
+                }
             }
-            ItemKind::ServerCopy => state.server_copy(item, mode).await,
-            ItemKind::File => state.copy_file(item).await,
-        };
-        match outcome {
-            Outcome::Abort => {
-                aborted = true;
-                break;
-            }
-            Outcome::Done => moved.push((item.source.clone(), matches!(item.kind, ItemKind::Dir))),
-            Outcome::Moved => skip_under.push(item.source.clone()),
-            Outcome::Skipped => {}
+            state.advance(&item.target, item.entries);
         }
-        state.advance(&item.target, item.entries);
+        // Джерело скінченого запису верхнього рівня — одразу після його
+        // останнього пункту, до паузи (TA-5.1, R-76): Abort під паузою чи на
+        // наступному записі вже не лишає перенесеного і в джерелі.
+        let last_of_top = plan.get(index + 1).is_none_or(|next| next.top != item.top);
+        if mode == Mode::Move && last_of_top && !state.erase_moved(std::mem::take(&mut moved), &mut joint).await {
+            aborted = true;
+            break;
+        }
+        // Пауза — і між пунктами, а не лише між шматками файла: каталоги,
+        // посилання й порожні файли інакше йшли б далі (R-132).
+        state.cancel.wait_while_suspended();
     }
 
     // Права створених каталогів — у зворотному порядку, від глибших до
@@ -389,49 +412,74 @@ pub async fn copy(
         let _ = mc_vfs::set_attributes(path, attributes).await;
     }
 
-    // I-12.6: джерело видаляється лише після успішного копіювання, і лише
-    // те, що перенесено. Діти йдуть перед батьками; каталог видаляється,
-    // тільки якщо спорожнів (`erase_dir_iff_empty`).
-    if mode == Mode::Move && !aborted && !state.cancel.is_cancelled() {
-        // Записи, які провайдер видаляє лише разом (розділи документа —
-        // одним записом документа, MD-7.3), — одним викликом.
-        let (joint, moved) = mc_vfs::split_joint(moved, |(source, _)| source);
-        if !joint.is_empty() {
-            let joint: Vec<VfsPath> = joint.into_iter().map(|(source, _)| source).collect();
-            if let Err(err) = mc_vfs::remove_joint(&joint, &tickets).await {
-                let text = error_text("Cannot remove file", &joint[0], &err);
-                state.ask(text, &joint[0], &err).await;
-            }
-        }
-        for (source, is_dir) in moved.iter().rev() {
-            if *is_dir {
-                // Непорожній: у ньому лишилося те, що не перенесено.
-                if mc_vfs::read_dir(source).await.is_ok_and(|entries| !entries.is_empty()) {
-                    continue;
-                }
-                if let Err(err) = mc_vfs::remove_dir(source).await {
-                    let text = error_text("Cannot remove directory", source, &err);
-                    if state.ask(text, source, &err).await == OnError::Abort {
-                        break;
-                    }
-                }
-            } else if let Err(err) = mc_vfs::remove_file(source).await {
-                let text = error_text("Cannot remove file", source, &err);
-                if state.ask(text, source, &err).await == OnError::Abort {
-                    break;
-                }
-            }
-        }
+    // Спільні записи — одним викликом наприкінці, і тоді, коли операцію
+    // перервано: це записи вже скінчених записів верхнього рівня (TA-5.1).
+    if mode == Mode::Move
+        && !joint.is_empty()
+        && state.settle(&joint[0], |err| error_text("Cannot remove file", &joint[0], err), || mc_vfs::remove_joint(&joint, &tickets)).await == Err(OnError::Abort)
+    {
+        aborted = true;
     }
 
     state.finish(aborted);
 }
 
 impl State {
+    /// Один пункт плану.
+    async fn run_item(&mut self, item: &Item, mode: Mode, created_dirs: &mut Vec<(VfsPath, Meta)>) -> Outcome {
+        // Skip стосується файла, що передається; натиснутий поза передачею
+        // (підрахунок, `cp -R` на сервері) мовчки пропустив би наступний.
+        self.cancel.next_item();
+        match item.kind {
+            ItemKind::Dir => match self.make_dir(item, mode, created_dirs).await {
+                DirOutcome::Created => Outcome::Done,
+                DirOutcome::Renamed => Outcome::Moved,
+                DirOutcome::Failed => Outcome::Skipped,
+                DirOutcome::Abort => Outcome::Abort,
+            },
+            ItemKind::Symlink => self.copy_symlink(item).await,
+            ItemKind::Special => self.copy_special(item).await,
+            ItemKind::Cyclic => {
+                // `copy_dir_dir`: «Cannot copy cyclic symbolic link».
+                self.notice(&item.source, format!("Cannot copy cyclic symbolic link\n\"{}\"", item.source.display()));
+                Outcome::Skipped
+            }
+            ItemKind::ServerCopy => self.server_copy(item, mode).await,
+            ItemKind::File => self.copy_file(item).await,
+        }
+    }
+
+    /// Джерела скінченого запису верхнього рівня — геть (I-12.6): лише те,
+    /// що перенесено, діти перед батьками; каталог — тільки якщо спорожнів
+    /// (`erase_dir_iff_empty`). Записи, які провайдер видаляє лише разом,
+    /// — у `joint`, на кінець операції. `false` — людина відповіла Abort.
+    async fn erase_moved(&mut self, moved: Vec<(VfsPath, bool)>, joint: &mut Vec<VfsPath>) -> bool {
+        let (together, moved) = mc_vfs::split_joint(moved, |(source, _)| source);
+        joint.extend(together.into_iter().map(|(source, _)| source));
+        for (source, is_dir) in moved.iter().rev() {
+            let removed = if *is_dir {
+                // Непорожній: у ньому лишилося те, що не перенесено.
+                if mc_vfs::read_dir(source).await.is_ok_and(|entries| !entries.is_empty()) {
+                    continue;
+                }
+                self.settle(source, |err| error_text("Cannot remove directory", source, err), || mc_vfs::remove_dir(source)).await
+            } else {
+                self.settle(source, |err| error_text("Cannot remove file", source, err), || mc_vfs::remove_file(source)).await
+            };
+            if removed == Err(OnError::Abort) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Кінець операції: помилки й «перервано» — Abort у питанні (його
     /// рушій бачить сам) чи Kill ззовні.
     fn finish(&mut self, aborted: bool) {
-        self.progress.send(Progress::Finished { errors: self.errors, aborted: aborted || self.cancel.is_cancelled() });
+        if aborted {
+            self.asker.tally.abort();
+        }
+        self.progress.send(self.asker.verdict());
     }
 
     /// Пройдено `entries` записів операції; `path` — останній.
@@ -442,7 +490,7 @@ impl State {
 
     /// Помилка без питання: лічиться й іде в журнал вікна.
     fn fail(&mut self, path: &VfsPath, error: String) {
-        self.errors += 1;
+        self.asker.tally.failed();
         self.progress.send(Progress::Failed { path: shown(path), error });
     }
 
@@ -451,39 +499,63 @@ impl State {
         self.fail(path, text);
     }
 
-    /// Помилка з питанням, як `file_error` MC: після «Ignore all» уже не
-    /// питає. Повертає рішення; `Retry` — повторити крок. Помилкою операції
-    /// лічиться лише та, після якої крок не повторюють: вдалий повтор
-    /// (людина звільнила місце, дала права) не робить операцію невдалою, а
-    /// невдалий спитає знову.
+    /// Примітка до кроку, долю якого вирішено деінде (пропущено, перервано,
+    /// помилку вже злічено): рядок у перелік кінця, але не помилка (R-100).
+    fn remark(&mut self, path: &VfsPath, text: String) {
+        self.progress.send(Progress::Failed { path: shown(path), error: text });
+    }
+
+    /// Помилка з питанням, як `file_error` MC (`Asker::ask`): повертає
+    /// рішення; `Retry` — повторити крок.
     async fn ask(&mut self, text: String, path: &VfsPath, err: &VfsError) -> OnError {
-        if self.ignore_all {
-            self.fail(path, err.to_string());
-            return OnError::Skip;
+        let progress = &self.progress;
+        self.asker.ask(text, || progress.send(Progress::Failed { path: shown(path), error: err.to_string() })).await
+    }
+
+    /// Крок, який людина може повторити (`Asker::retry`).
+    async fn retry<T, F, Fut>(&mut self, path: &VfsPath, text: impl Fn(&VfsError) -> String, step: F) -> Result<T, OnError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, VfsError>>,
+    {
+        let progress = &self.progress;
+        self.asker.retry(text, step, |err| progress.send(Progress::Failed { path: shown(path), error: err.to_string() })).await
+    }
+
+    /// Крок, що доводить до кінця вже зроблене (прибрати перенесене): поки
+    /// операцію не перервано — з питанням і Retry (`retry`); після Abort —
+    /// без питань, один раз, збій — рядок у переліку помилок (TA-5.2).
+    async fn settle<F, Fut>(&mut self, path: &VfsPath, text: impl Fn(&VfsError) -> String, mut step: F) -> Result<(), OnError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), VfsError>>,
+    {
+        if !self.cancel.is_cancelled() {
+            return self.retry(path, text, step).await;
         }
-        let answer = crate::ask_error(&self.requests, &self.cancel, text).await;
-        if answer == OnError::IgnoreAll {
-            self.ignore_all = true;
-        }
-        if answer != OnError::Retry {
-            self.fail(path, err.to_string());
-        }
-        answer
+        step().await.map_err(|err| {
+            self.fail(path, text(&err));
+            OnError::Skip
+        })
     }
 
     /// Пари «джерело — ціль» верхнього рівня. Маски діють лише тут: вміст
     /// каталогів копіюється як є, як у MC. «Dive into subdir if exists»
     /// (`copy_dir_dir`, `toplevel && dive_into_subdirs`): каталог, для якого
     /// в цілі вже є каталог, іде на рівень глибше; без нього — злиття.
-    async fn top_level(&self, sources: &[VfsPath], target_dir: &VfsPath, masks: &Masks) -> Vec<(VfsPath, VfsPath)> {
+    /// Джерело, якого маска не взяла, не оброблено: пропуск (TA-5.3).
+    async fn top_level(&mut self, sources: &[VfsPath], target_dir: &VfsPath, masks: &Masks) -> Vec<(VfsPath, VfsPath)> {
         let mut tops = Vec::new();
         for source in sources {
             let lmeta = mc_vfs::metadata(source, false).await.ok();
             // Ім'я в цілі дає провайдер: розділ виходить із документа файлом
             // без номера (MD-6.1, MD-6.2).
-            let Some(original) = mc_vfs::export_name(source, lmeta.as_ref().is_some_and(Meta::is_dir)) else { continue };
-            let name = original.to_string_lossy().into_owned();
-            let Some(renamed) = crate::rename_with(&masks.source, &masks.target, &name, self.options.shell_patterns) else {
+            let renamed = mc_vfs::export_name(source, lmeta.as_ref().is_some_and(Meta::is_dir)).and_then(|original| {
+                let name = original.to_string_lossy().into_owned();
+                crate::rename_with(&masks.source, &masks.target, &name, self.options.shell_patterns).map(|renamed| (original, name, renamed))
+            });
+            let Some((original, name, renamed)) = renamed else {
+                self.asker.tally.skip();
                 continue;
             };
             // Ім'я, яке маска лишила як було, береться байтами оригіналу:
@@ -506,30 +578,19 @@ impl State {
     /// `Some(true)` — пропустити запис, `Some(false)` — можна, `None` —
     /// скасовано.
     async fn check_into_itself(&mut self, source: &VfsPath, target: &VfsPath, mode: Mode) -> Option<bool> {
-        let follow = self.options.follow_links;
-        let Ok(meta) = source_meta(source, follow).await else {
-            return Some(false);
-        };
-        if !meta.is_dir() {
-            return Some(false);
-        }
-        let canonical = |path: VfsPath| async move { mc_vfs::canonicalize(&path).await.unwrap_or(path) };
-        let source_real = canonical(source.clone()).await;
-        let Some(parent) = target.parent() else {
-            return Some(false);
-        };
-        let Some(name) = target.file_name() else {
-            return Some(false);
-        };
-        let target_real = canonical(parent).await.join(name);
-        if !inside(&target_real, &source_real) {
-            return Some(false);
-        }
         let format = if mode == Mode::Move { "Cannot move directory into itself" } else { "Cannot copy directory into itself" };
-        let err = VfsError::Io("Invalid argument (22)".into());
-        match self.ask(format!("{format}\n{}", source.display()), source, &err).await {
-            OnError::Abort => None,
-            _ => Some(true),
+        let follow = self.options.follow_links;
+        // Retry перевіряє наново (R-275): людина могла вибрати інше місце
+        // джерела чи цілі в іншому вікні.
+        let checked = self
+            .retry(source, |_| format!("{format}\n{}", source.display()), || async {
+                if into_itself(source, target, follow).await { Err(VfsError::Io("Invalid argument (22)".into())) } else { Ok(()) }
+            })
+            .await;
+        match checked {
+            Ok(()) => Some(false),
+            Err(OnError::Abort) => None,
+            Err(_) => Some(true),
         }
     }
 
@@ -543,7 +604,7 @@ impl State {
                     match self.ask(text, source, &err).await {
                         OnError::Retry => continue,
                         OnError::Abort => return MoveStep::Abort,
-                        _ => return MoveStep::Done,
+                        _ => return MoveStep::Skipped,
                     }
                 }
             }
@@ -552,46 +613,53 @@ impl State {
         let mut decided = None;
         if !is_dir {
             // Конфлікт питається до перейменування (260927 #3) — тим самим
-            // рішенням, що й при копіюванні (SPEC §41.4).
-            match self.decide(source, &meta, target, None, true).await {
+            // рішенням, що й при копіюванні (SPEC §41.4): Append і Reget — лише
+            // для звичайного файла, для симлінка й спецфайла вони — відмова
+            // (R-37).
+            let append = meta.file_type == FileType::File;
+            match self.decide(source, &meta, target, None, append).await {
                 Decision::Write(WriteMode::Replace, _) => decided = Some(Decided::new(WriteMode::Replace)),
                 Decision::Write(how, _) => return MoveStep::Copy(Some(Decided::new(how))),
                 Decision::Abort => return MoveStep::Abort,
                 // Відмова: і ціль, і джерело лишаються як є.
-                Decision::Skip => return MoveStep::Done,
+                Decision::Skip => return MoveStep::Skipped,
             }
         }
-        match self.target_meta(target, false).await {
-            Err(()) => return MoveStep::Done,
-            Ok(Some(target_meta)) if !is_dir && decided.is_some_and(|decided| decided.how == WriteMode::Replace) => match self.may_replace(target, &target_meta).await {
-                None => return MoveStep::Abort,
-                Some(Replace::No) => return MoveStep::Done,
-                Some(Replace::Yes) => {}
-                Some(Replace::OverReadOnly) => decided = Some(Decided { how: WriteMode::Replace, over_read_only: true }),
-            },
-            Ok(Some(target_meta)) if is_dir => {
-                // I-12.20, п.2: переміщення в себе самого — за симлінком цілі.
-                let followed = mc_vfs::metadata(target, true).await.ok();
-                if let Some(followed) = &followed
-                    && same_file(source, &meta, target, followed).await
-                {
-                    self.notice(target, format!("\"{}\"\nand\n\"{}\"\nare the same file", source.display(), target.display()));
-                    return MoveStep::Done;
-                }
-                {
-                    // Каталог у наявний каталог — злиття (`move_over`).
-                    if !self.options.dive_into_existing && followed.is_some_and(|meta| meta.is_dir()) {
-                        return MoveStep::Copy(None);
+        // Retry у «Cannot overwrite» перевіряє ціль наново (R-275).
+        'check: loop {
+            match self.target_meta(target, false).await {
+                Err(()) => return MoveStep::Skipped,
+                Ok(Some(target_meta)) if !is_dir && decided.is_some_and(|decided| decided.how == WriteMode::Replace) => match self.may_replace(target, &target_meta).await {
+                    None => return MoveStep::Abort,
+                    Some(false) => return MoveStep::Skipped,
+                    Some(true) => {}
+                },
+                Ok(Some(target_meta)) if is_dir => {
+                    // I-12.20, п.2: переміщення в себе самого — за симлінком цілі.
+                    let followed = mc_vfs::metadata(target, true).await.ok();
+                    if let Some(followed) = &followed
+                        && same_file(source, &meta, target, followed).await
+                    {
+                        self.notice(target, format!("\"{}\"\nand\n\"{}\"\nare the same file", source.display(), target.display()));
+                        return MoveStep::Skipped;
                     }
-                    let format = if target_meta.is_dir() { "Cannot overwrite directory" } else { "Cannot overwrite file" };
-                    let text = format!("{format}\n{}", target.display());
-                    return match self.ask(text, target, &VfsError::AlreadyExists).await {
-                        OnError::Abort => MoveStep::Abort,
-                        _ => MoveStep::Done,
-                    };
+                    {
+                        // Каталог у наявний каталог — злиття (`move_over`).
+                        if !self.options.dive_into_existing && followed.is_some_and(|meta| meta.is_dir()) {
+                            return MoveStep::Copy(None);
+                        }
+                        let format = if target_meta.is_dir() { "Cannot overwrite directory" } else { "Cannot overwrite file" };
+                        let text = format!("{format}\n{}", target.display());
+                        return match self.ask(text, target, &VfsError::AlreadyExists).await {
+                            OnError::Retry => continue 'check,
+                            OnError::Abort => MoveStep::Abort,
+                            _ => MoveStep::Skipped,
+                        };
+                    }
                 }
+                Ok(_) => {}
             }
-            Ok(_) => {}
+            break;
         }
         // Симлінк зі «Stable symlinks» переписується, а не перейменовується
         // (`move_file_file`, `file.c:1276`; 261006 #31).
@@ -600,37 +668,55 @@ impl State {
         }
         // SFTP `rename` (OpenSSH: спершу `link()`) на наявну ціль падає
         // `EEXIST`; людина погодилась на заміну — ціль видаляється на самому
-        // сервері, і `rename` повторюється, а не копіювання через Pult.
-        let mut target_removed = false;
+        // сервері, і `rename` повторюється, а не копіювання через Pult. Ім'я
+        // прибирає хазяїн цілі (TA-1.3).
+        let mut rename_over = (!is_dir && decided.is_some_and(|decided| decided.how == WriteMode::Replace)).then(|| ItemTarget::new(target, Made::Rename, true));
         loop {
             match mc_vfs::rename(source, target).await {
                 Ok(()) => {
+                    // Перенесене ім'я — у таблицю створеного (TA-2.2, `mv`
+                    // теж пам'ятає, `copy.c:2184`).
+                    if !is_dir {
+                        self.targets.top_created(target);
+                    }
                     self.advance(target, 1);
                     return MoveStep::Done;
                 }
                 Err(_)
-                    if !target_removed
-                        && !is_dir
-                        && decided.is_some_and(|decided| decided.how == WriteMode::Replace)
-                        && matches!((source, target), (VfsPath::Sftp { server: a, .. }, VfsPath::Sftp { server: b, .. }) if a == b)
-                        && mc_vfs::remove_file(target).await.is_ok() =>
-                {
-                    target_removed = true;
-                }
+                    // Носій, чий `rename` наявної цілі не замінює (SFTP), — у
+                    // межах того самого носія ціль спершу геть (Н3).
+                    if !mc_vfs::caps(target).rename_replaces
+                        && source.space() == target.space()
+                        && free_name(&mut rename_over).await => {}
                 // Каталог копіюється лише через межу ФС чи провайдера.
                 // Інша помилка — наприклад, переміщення каталогу в його ж
                 // підкаталог (`EINVAL`) — не привід копіювати й видаляти.
-                Err(err) if is_dir && !matches!(err, VfsError::CrossDevice | VfsError::Unsupported | VfsError::Protocol(_)) => {
-                    let text = format!("Cannot move directory\n{}\nto\n{}\n{err}", source.display(), target.display());
+                // Обрив з'єднання з хостом не переводить у копіювання й файл:
+                // без з'єднання воно впало б тим самим (TS-9.4, R-204).
+                Err(err) if (is_dir && !matches!(err, VfsError::CrossDevice | VfsError::Unsupported | VfsError::Protocol(_))) || matches!(err, VfsError::Lost(_)) => {
+                    let what = if is_dir { "directory" } else { "file" };
+                    let text = format!("Cannot move {what}\n{}\nto\n{}\n{err}", source.display(), target.display());
                     match self.ask(text, source, &err).await {
                         OnError::Retry => continue,
                         OnError::Abort => return MoveStep::Abort,
-                        _ => return MoveStep::Done,
+                        _ => return MoveStep::Skipped,
                     }
                 }
                 // Файл, що не перейменувався, копіюється (MC так робить за
-                // будь-якої помилки: NFS замість `EXDEV` дає `EIO`).
-                Err(_) => return MoveStep::Copy(decided),
+                // будь-якої помилки: NFS замість `EXDEV` дає `EIO`). Людина
+                // погодилась на заміну — ім'я цілі геть, як міжпристроєвий
+                // `mv` (`copy.c:2270-2286`): симлінк цілі заміняється, а не
+                // пишеться файл, на який він веде, і інші імена жорсткого
+                // лінку цілі лишаються старими (R-09). Видаляє запис саме
+                // цього пункту, перед копією (IT-1.4, R-02): Abort чи обрив
+                // посеред операції не лишає без цілі записів, до яких
+                // копіювання не дійшло.
+                Err(_) => {
+                    if let Some(decided) = decided.as_mut().filter(|decided| !is_dir && decided.how == WriteMode::Replace) {
+                        decided.unlink = true;
+                    }
+                    return MoveStep::Copy(decided);
+                }
             }
         }
     }
@@ -664,90 +750,94 @@ impl State {
         // Кожен запис черги несе тотожності предків-каталогів (`parent_dirs`
         // MC): так «Follow links» бачить петлю, а не копіює її без кінця.
         type Ancestors = std::rc::Rc<Vec<Ident>>;
-        let mut queue: Vec<(VfsPath, VfsPath, Option<Decided>, Ancestors)> =
-            tops.into_iter().map(|(source, target, decided)| (source, target, decided, Ancestors::default())).collect();
-        let mut index = 0;
-        while index < queue.len() {
-            if self.cancel.is_cancelled() {
-                return None;
-            }
-            let (source, target, decided, ancestors) = queue[index].clone();
-            index += 1;
-            let lmeta = loop {
-                match source_meta(&source, false).await {
-                    Ok(meta) => break Some(meta),
-                    Err(err) => {
-                        let text = error_text("Cannot stat source file", &source, &err);
-                        match self.ask(text, &source, &err).await {
-                            OnError::Retry => continue,
-                            OnError::Abort => return None,
-                            _ => break None,
-                        }
-                    }
+        // Кожен запис верхнього рівня — своїм обходом: його пункти йдуть
+        // поспіль, і переміщення прибирає джерело, щойно запис скінчено.
+        for (top, (source, target, decided)) in tops.into_iter().enumerate() {
+            let mut queue: Vec<(VfsPath, VfsPath, Option<Decided>, Ancestors)> = vec![(source, target, decided, Ancestors::default())];
+            let mut index = 0;
+            while index < queue.len() {
+                if self.cancel.is_cancelled() {
+                    return None;
                 }
-            };
-            let Some(lmeta) = lmeta else { continue };
-            let item = |kind: ItemKind, meta: Meta| {
-                let bytes = if matches!(kind, ItemKind::File) { meta.size } else { 0 };
-                Item { source: source.clone(), target: target.clone(), kind, meta, decided, entries: 1, bytes }
-            };
-            // «Follow links»: далі дивимось на ціль посилання; бите посилання
-            // лишається посиланням.
-            let meta = if lmeta.is_symlink() && follow {
-                match source_meta(&source, true).await {
-                    Ok(meta) => meta,
-                    Err(_) => {
-                        plan.push(item(ItemKind::Symlink, lmeta));
-                        continue;
-                    }
-                }
-            } else {
-                lmeta
-            };
-            match meta.file_type {
-                FileType::Symlink => plan.push(item(ItemKind::Symlink, meta)),
-                FileType::Dir => {
-                    // Петлю дає лише перехід за посиланнями; без нього тотожність
-                    // каталогу без `inode` не варта звертання до сервера.
-                    let key = if mc_vfs::caps(&source).inodes || follow { Some(identity(&source, &meta).await) } else { None };
-                    if let Some(key) = &key
-                        && ancestors.contains(key)
-                    {
-                        plan.push(item(ItemKind::Cyclic, meta));
-                        continue;
-                    }
-                    // Маршрут дерева на сервері вибирається тут, у плані: далі
-                    // це звичайний пункт головного циклу.
-                    if let Some((entries, bytes)) = mc_vfs::tree_on_server(&source, &target, &self.cancel).await {
-                        plan.push(Item { entries, bytes, ..item(ItemKind::ServerCopy, meta) });
-                        continue;
-                    }
-                    let entries = loop {
-                        match mc_vfs::read_dir(&source).await {
-                            Ok(entries) => break Some(entries),
-                            // Каталог, що не читається, — не тиша (261006 #24).
-                            Err(err) => {
-                                let text = error_text("Cannot read source directory", &source, &err);
-                                match self.ask(text, &source, &err).await {
-                                    OnError::Retry => continue,
-                                    OnError::Abort => return None,
-                                    _ => break None,
-                                }
+                let (source, target, decided, ancestors) = queue[index].clone();
+                let top_level = index == 0;
+                index += 1;
+                let lmeta = loop {
+                    match source_meta(&source, false).await {
+                        Ok(meta) => break Some(meta),
+                        Err(err) => {
+                            let text = error_text("Cannot stat source file", &source, &err);
+                            match self.ask(text, &source, &err).await {
+                                OnError::Retry => continue,
+                                OnError::Abort => return None,
+                                _ => break None,
                             }
                         }
-                    };
-                    plan.push(item(ItemKind::Dir, meta));
-                    let Some(entries) = entries else { continue };
-                    let mut inner = (*ancestors).clone();
-                    inner.extend(key);
-                    let inner = Ancestors::new(inner);
-                    // Наявний каталог цілі — злиття: вміст іде в нього (F-3.7).
-                    for entry in entries {
-                        queue.push((source.join(&entry.name), target.join(&entry.name), None, inner.clone()));
                     }
+                };
+                let Some(lmeta) = lmeta else { continue };
+                let item = |kind: ItemKind, meta: Meta| {
+                    let bytes = if matches!(kind, ItemKind::File) { meta.size } else { 0 };
+                    Item { source: source.clone(), target: target.clone(), kind, meta, decided, entries: 1, bytes, top, top_level }
+                };
+                // «Follow links»: далі дивимось на ціль посилання; бите посилання
+                // лишається посиланням.
+                let meta = if lmeta.is_symlink() && follow {
+                    match source_meta(&source, true).await {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            plan.push(item(ItemKind::Symlink, lmeta));
+                            continue;
+                        }
+                    }
+                } else {
+                    lmeta
+                };
+                match meta.file_type {
+                    FileType::Symlink => plan.push(item(ItemKind::Symlink, meta)),
+                    FileType::Dir => {
+                        // Петлю дає лише перехід за посиланнями; без нього тотожність
+                        // каталогу без `inode` не варта звертання до сервера.
+                        let key = if mc_vfs::caps(&source).inodes || follow { Some(identity(&source, &meta).await) } else { None };
+                        if let Some(key) = &key
+                            && ancestors.contains(key)
+                        {
+                            plan.push(item(ItemKind::Cyclic, meta));
+                            continue;
+                        }
+                        // Маршрут дерева на сервері вибирається тут, у плані: далі
+                        // це звичайний пункт головного циклу.
+                        if let Some((entries, bytes)) = mc_vfs::tree_on_server(&source, &target, &self.cancel).await {
+                            plan.push(Item { entries, bytes, ..item(ItemKind::ServerCopy, meta) });
+                            continue;
+                        }
+                        let entries = loop {
+                            match mc_vfs::read_dir(&source).await {
+                                Ok(entries) => break Some(entries),
+                                // Каталог, що не читається, — не тиша (261006 #24).
+                                Err(err) => {
+                                    let text = error_text("Cannot read source directory", &source, &err);
+                                    match self.ask(text, &source, &err).await {
+                                        OnError::Retry => continue,
+                                        OnError::Abort => return None,
+                                        _ => break None,
+                                    }
+                                }
+                            }
+                        };
+                        plan.push(item(ItemKind::Dir, meta));
+                        let Some(entries) = entries else { continue };
+                        let mut inner = (*ancestors).clone();
+                        inner.extend(key);
+                        let inner = Ancestors::new(inner);
+                        // Наявний каталог цілі — злиття: вміст іде в нього (F-3.7).
+                        for entry in entries {
+                            queue.push((source.join(&entry.name), target.join(&entry.name), None, inner.clone()));
+                        }
+                    }
+                    FileType::Fifo | FileType::Socket | FileType::BlockDev | FileType::CharDev => plan.push(item(ItemKind::Special, meta)),
+                    FileType::File => plan.push(item(ItemKind::File, meta)),
                 }
-                FileType::Fifo | FileType::Socket | FileType::BlockDev | FileType::CharDev => plan.push(item(ItemKind::Special, meta)),
-                FileType::File => plan.push(item(ItemKind::File, meta)),
             }
         }
         Some(plan)
@@ -788,8 +878,11 @@ impl State {
     /// Каталог плану: створити, злити з наявним або, при переміщенні,
     /// перейменувати цілком.
     async fn make_dir(&mut self, item: &Item, mode: Mode, created_dirs: &mut Vec<(VfsPath, Meta)>) -> DirOutcome {
-        // Каталог у щойно створеному цієї операції — нова ціль: без `stat`.
-        let fresh = self.fresh_target(&item.target);
+        // Каталог у щойно створеному цієї операції — нова ціль: без `stat`,
+        // доки `create_dir` не скаже «вже є» (ім'я зайняв інший запис тієї ж
+        // операції: vfat без регістру). Тоді, і на кожному Retry, — `stat` і
+        // гілка наявної цілі: злиття чи «must be a directory» (IT-3.2, R-36).
+        let mut fresh = self.targets.fresh(&item.target);
         loop {
             let existing = if fresh { Err(VfsError::NotFound) } else { mc_vfs::metadata(&item.target, true).await };
             match existing {
@@ -822,10 +915,12 @@ impl State {
                 Ok(()) => {
                     // I-12.24: права каталогу — після копіювання вмісту.
                     created_dirs.push((item.target.clone(), item.meta.clone()));
-                    self.fresh.insert(item.target.clone());
+                    self.targets.dir_created(&item.target);
                     return DirOutcome::Created;
                 }
+                Err(VfsError::AlreadyExists) if fresh => fresh = false,
                 Err(err) => {
+                    fresh = false;
                     let text = error_text("Cannot create target directory", &item.target, &err);
                     match self.ask(text, &item.target, &err).await {
                         OnError::Retry => continue,
@@ -837,34 +932,69 @@ impl State {
         }
     }
 
-    /// Наявна ціль, яку можна замінити: питання про перезапис і видалення.
-    /// `Some(outcome)` — далі не йти.
-    async fn replace_target(&mut self, item: &Item) -> Option<Outcome> {
-        // Рішення, уже прийняте до перейменування, не питається вдруге (WGF #51).
-        match self.decide(&item.source, &item.meta, &item.target, item.decided.map(|decided| decided.how), false).await {
-            Decision::Write(_, None) => return None,
-            Decision::Write(_, Some(_)) => {}
-            Decision::Skip => return Some(Outcome::Skipped),
-            Decision::Abort => return Some(Outcome::Abort),
+    /// Ціль пункту (TA-1): здатність провайдера — першою, до питання про
+    /// перезапис (TA-1.2, R-13); не вміє — питання з текстом виду (`format`)
+    /// і Retry, а ціль не чіпається. `Err(outcome)` — далі не йти.
+    async fn item_target(&mut self, item: &Item, made: Made, format: &str) -> Result<ItemTarget, Outcome> {
+        let target = ItemTarget::new(&item.target, made, item.decided.is_some_and(|decided| decided.unlink));
+        loop {
+            let Err(err) = target.able() else { return Ok(target) };
+            match self.ask(error_text(format, &item.target, &err), &item.target, &err).await {
+                OnError::Retry => continue,
+                OnError::Abort => return Err(Outcome::Abort),
+                _ => return Err(Outcome::Skipped),
+            }
         }
-        if let Err(err) = mc_vfs::remove_file(&item.target).await {
-            self.fail(&item.target, err.to_string());
-            return Some(Outcome::Skipped);
+    }
+
+    /// Рішення про ціль пункту (TR-5.1), записане в його ціль.
+    async fn decide_for(&mut self, item: &Item, target: &mut ItemTarget, append: bool) -> Result<(WriteMode, Option<Meta>), Outcome> {
+        match self.decide(&item.source, &item.meta, &item.target, item.decided.map(|decided| decided.how), append).await {
+            Decision::Write(how, target_meta) => {
+                target.decided(target_meta.as_ref());
+                Ok((how, target_meta))
+            }
+            Decision::Skip => Err(Outcome::Skipped),
+            Decision::Abort => Err(Outcome::Abort),
         }
-        None
+    }
+
+    /// Ім'я геть перед створенням (`ItemTarget::make_room`, TA-1.2): крок із
+    /// питанням текстом виду (`format`: «Cannot remove file», «Cannot create
+    /// target symlink», «Cannot create special file», `file.c:592`, `:2472`;
+    /// IT-3.3) і Retry.
+    async fn make_room(&mut self, target: &mut ItemTarget, takes_name: bool, name: &VfsPath, format: &str) -> Result<(), Outcome> {
+        loop {
+            let Err(err) = target.make_room(takes_name).await else { return Ok(()) };
+            match self.ask(error_text(format, name, &err), name, &err).await {
+                OnError::Retry => continue,
+                OnError::Abort => return Err(Outcome::Abort),
+                _ => return Err(Outcome::Skipped),
+            }
+        }
     }
 
     /// Симлінк: наявна ціль — те саме питання про перезапис, що й для файлу
     /// (`copy_file_file` → `query_replace` до `make_symlink`).
     async fn copy_symlink(&mut self, item: &Item) -> Outcome {
-        let dest = match mc_vfs::read_link(&item.source).await {
+        const FORMAT: &str = "Cannot create target symlink";
+        // «Cannot read source link» з Retry, як `make_symlink` (`file.c:512`,
+        // IT-3.3, R-155).
+        let source = &item.source;
+        let dest = match self.retry(source, |err| error_text("Cannot read source link", source, err), || mc_vfs::read_link(source)).await {
             Ok(dest) => dest,
-            Err(err) => {
-                self.fail(&item.source, err.to_string());
-                return Outcome::Skipped;
-            }
+            Err(OnError::Abort) => return Outcome::Abort,
+            Err(_) => return Outcome::Skipped,
         };
-        if let Some(outcome) = self.replace_target(item).await {
+        let mut target = match self.item_target(item, Made::Symlink, FORMAT).await {
+            Ok(target) => target,
+            Err(outcome) => return outcome,
+        };
+        // Рішення, уже прийняте до перейменування, не питається вдруге (WGF #51).
+        if let Err(outcome) = self.decide_for(item, &mut target, false).await {
+            return outcome;
+        }
+        if let Err(outcome) = self.make_room(&mut target, true, &item.target, FORMAT).await {
             return outcome;
         }
         // «Stable symlinks» (`make_symlink`, `file.c:531`): лише між локальними
@@ -881,7 +1011,7 @@ impl State {
             match mc_vfs::symlink(&dest, &item.target).await {
                 Ok(()) => return Outcome::Done,
                 Err(err) => {
-                    let text = error_text("Cannot create target symlink", &item.target, &err);
+                    let text = error_text(FORMAT, &item.target, &err);
                     match self.ask(text, &item.target, &err).await {
                         OnError::Retry => continue,
                         OnError::Abort => return Outcome::Abort,
@@ -893,21 +1023,26 @@ impl State {
     }
 
     /// FIFO, пристрій чи сокет: відтворюється `mknod`, де провайдер уміє; де
-    /// ні — помилка з вибором, а не тихий пропуск (VO-5.3).
+    /// ні — помилка з вибором до питання про перезапис, а ціль ціла (VO-5.3,
+    /// TA-1.2).
     async fn copy_special(&mut self, item: &Item) -> Outcome {
-        if let Some(outcome) = self.replace_target(item).await {
+        const FORMAT: &str = "Cannot create special file";
+        let made = Made::Special { file_type: item.meta.file_type, rdev: item.meta.rdev };
+        let mut target = match self.item_target(item, made, FORMAT).await {
+            Ok(target) => target,
+            Err(outcome) => return outcome,
+        };
+        if let Err(outcome) = self.decide_for(item, &mut target, false).await {
+            return outcome;
+        }
+        if let Err(outcome) = self.make_room(&mut target, true, &item.target, FORMAT).await {
             return outcome;
         }
         loop {
-            let made = if mc_vfs::caps(&item.target).special {
-                mc_vfs::mknod(&item.target, item.meta.mode, item.meta.rdev).await
-            } else {
-                Err(VfsError::Unsupported)
-            };
-            match made {
+            match mc_vfs::mknod(&item.target, item.meta.mode, item.meta.rdev).await {
                 Ok(()) => break,
                 Err(err) => {
-                    let text = error_text("Cannot create special file", &item.target, &err);
+                    let text = error_text(FORMAT, &item.target, &err);
                     match self.ask(text, &item.target, &err).await {
                         OnError::Retry => continue,
                         OnError::Abort => return Outcome::Abort,
@@ -931,33 +1066,42 @@ impl State {
     /// Файл.
     async fn copy_file(&mut self, item: &Item) -> Outcome {
         let (source, target, meta) = (&item.source, &item.target, &item.meta);
+        let mut item_target = match self.item_target(item, Made::Content, "Cannot create target file").await {
+            Ok(item_target) => item_target,
+            Err(outcome) => return outcome,
+        };
         // Перезапис вирішується до всього іншого, зокрема до жорсткого
-        // лінка: відмова лишає ціль недоторканою; той самий файл — і через
-        // симлінк цілі — не знищується (261006 #2).
+        // лінка й до позначки «ім'я геть»: відмова лишає ціль недоторканою;
+        // той самий файл — і через симлінк цілі — не знищується (261006 #2).
         let decided = item.decided.map(|decided| decided.how);
         // Метадані цілі — ті, що прочитав `decide` (PT-6.18).
-        let (how, target_meta) = match self.decide(source, meta, target, decided, true).await {
-            Decision::Write(how, target_meta) => (how, target_meta),
-            Decision::Skip => return Outcome::Skipped,
-            Decision::Abort => return Outcome::Abort,
+        let (mut how, _) = match self.decide_for(item, &mut item_target, true).await {
+            Ok(decision) => decision,
+            Err(outcome) => return outcome,
         };
+        // Вирішена заміна імені (Move між ФС) — тут, на записі саме цього
+        // пункту, після рішення (IT-1.4, TA-1.2).
+        if let Err(outcome) = self.make_room(&mut item_target, false, target, "Cannot remove file").await {
+            return outcome;
+        }
 
         // I-12.20, п.3 (`check_hardlinks`, `file.c:360`): другий жорсткий
         // лінк у межах операції — це посилання. Не вийшло (vfat, CIFS, межа
         // ФС) — копія вмісту, а не пропуск (261006 #10).
         let link_key = if meta.nlink > 1 && mc_vfs::caps(source).inodes { Some(identity(source, meta).await) } else { None };
-        if how == WriteMode::Replace
+        // Лінк займає саме ім'я: наявну ціль прибирає її хазяїн (TA-1.3); не
+        // вийшло — копія вмісту поверх неї, як вирішено.
+        if matches!(how, WriteMode::Replace | WriteMode::Create)
             && let Some(first) = link_key.as_ref().and_then(|key| self.hardlinks.get(key).cloned())
+            && item_target.make_room(true).await.is_ok()
         {
-            if target_meta.is_some() {
-                let _ = mc_vfs::remove_file(target).await;
-            }
             match mc_vfs::hard_link(&first, target).await {
                 Ok(()) => return Outcome::Done,
                 // Ціль за симлінком не видно (бите посилання): ім'я зайняте
                 // самим посиланням.
-                Err(VfsError::AlreadyExists) if target_meta.is_none() => {
-                    if mc_vfs::remove_file(target).await.is_ok() && mc_vfs::hard_link(&first, target).await.is_ok() {
+                Err(VfsError::AlreadyExists) if how == WriteMode::Replace => {
+                    item_target.occupied();
+                    if item_target.make_room(true).await.is_ok() && mc_vfs::hard_link(&first, target).await.is_ok() {
                         return Outcome::Done;
                     }
                 }
@@ -979,11 +1123,9 @@ impl State {
         // власника наявного файла не чіпає: `dst_status == DEST_FULL &&
         // !appending` (`file.c:2936`, R-29); час зміни MC ставить завжди
         // (`file.c:3025`): без нього копія виглядала б щойно зміненим файлом.
-        let attributes = if self.options.preserve && how == WriteMode::Replace { preserved(target, meta) } else { Attributes::times(Times::of(meta)) };
-        let opts = TransferOptions { clone: self.options.cloning, preallocate: self.options.preallocate, create_mode: Some(meta.mode & 0o777 & !omitted), attributes };
-        // Move поверх файла лише для читання між ФС, на який людина
-        // погодилась: ціль видаляється раз, як у `mv`.
-        let mut over_read_only = item.decided.is_some_and(|decided| decided.over_read_only);
+        let attributes = if self.options.preserve && matches!(how, WriteMode::Replace | WriteMode::Create) { preserved(target, meta) } else { Attributes::times(Times::of(meta)) };
+        // Квитка розділу нема: у документ Markdown копій не кладуть (MD-6.4).
+        let opts = TransferOptions { clone: self.options.cloning, preallocate: self.options.preallocate, create_mode: Some(meta.mode & 0o777 & !omitted), attributes, seen: None };
         loop {
             self.bytes_done = before;
             // Колбек лише рахує байти; пауза, Skip і Abort — у маршруті, між
@@ -1003,14 +1145,22 @@ impl State {
                     self.bytes_done = before + done;
                     break;
                 }
-                // Право писати перевіряє сам запис до відкриття цілі
-                // (PT-6.18; `writable_destination`, `copy.c:1408`): певна
-                // відмова лишає ціль недоторканою.
-                Err(err) if over_read_only && err.error == VfsError::PermissionDenied && err.target == mc_vfs::TargetState::Untouched => {
-                    over_read_only = false;
-                    let _ = mc_vfs::remove_file(target).await;
+                // Нова ціль у свіжому каталозі, а ім'я зайняте (R-11):
+                // звичайне рішення про наявну ціль — питання, правило чи
+                // той самий файл, а не мовчазний перезапис. SFTP на зайняте
+                // ім'я дає не завжди `AlreadyExists`, тож ознака — сама ціль.
+                Err(err) if how == WriteMode::Create && err.target == mc_vfs::TargetState::Untouched && mc_vfs::metadata(target, false).await.is_ok() => {
+                    match self.decide_existing(source, meta, target, decided, true).await {
+                        Decision::Write(again, target_meta) => {
+                            item_target.decided(target_meta.as_ref());
+                            how = again;
+                        }
+                        Decision::Skip => return Outcome::Skipped,
+                        Decision::Abort => return Outcome::Abort,
+                    }
                 }
                 Err(err) => {
+                    item_target.failed(how, &err);
                     // Пропущений файл не лічиться помилкою, Abort посеред файла
                     // — не помилка файла: обидва без питання про помилку.
                     let outcome = if self.cancel.take_skipped() {
@@ -1025,11 +1175,20 @@ impl State {
                             // шматок спершу знімається — з того самого файла,
                             // у який дописано (R-01), інакше він лишився б
                             // перед повним джерелом.
-                            OnError::Retry if how != WriteMode::Append => continue,
+                            // Повтор над своєю ціллю — свій створений файл геть і
+                            // наново, переписаний — заміна, а не питання про
+                            // зайняте ім'я (TA-3.2, IT-1.3, R-06, R-26).
+                            OnError::Retry if how != WriteMode::Append => {
+                                how = item_target.retry(how).await;
+                                continue;
+                            }
                             OnError::Retry => match err.appended {
                                 None => continue,
                                 Some(anchor) => match self.undo_append(target, anchor).await {
-                                    Some(()) => continue,
+                                    Some(()) => {
+                                        item_target.undone();
+                                        continue;
+                                    }
                                     None if self.cancel.is_cancelled() => Outcome::Abort,
                                     None => Outcome::Skipped,
                                 },
@@ -1039,16 +1198,15 @@ impl State {
                         }
                     };
                     // Недописану ціль рушій сам не видаляє: вирішує людина
-                    // (SPEC §45.2, `file.c:2927`).
-                    if err.incomplete() {
-                        self.incomplete(target, how, err.appended.map_or(0, |anchor| anchor.size)).await;
-                    }
+                    // (SPEC §45.2, `file.c:2927`). Що лежить за іменем, знає
+                    // ціль пункту, а не остання помилка (TA-3.1, R-26).
+                    self.incomplete(&item_target, target).await;
                     return outcome;
                 }
             }
         }
         if let Some(key) = link_key
-            && how == WriteMode::Replace
+            && matches!(how, WriteMode::Replace | WriteMode::Create)
         {
             self.hardlinks.insert(key, target.clone());
         }
@@ -1062,25 +1220,35 @@ impl State {
         let Err(err) = mc_vfs::undo_append(target, anchor).await else { return Some(()) };
         let text = error_text("Cannot truncate target file", target, &err);
         self.fail(target, err.to_string());
-        if !self.ignore_all && self.query(crate::QueryKind::Failed, text).await != Some(0) {
+        if !self.asker.tally.ignore_all() && self.query(crate::QueryKind::Failed, text).await != Some(0) {
             self.cancel.cancel();
         }
         None
     }
 
-    /// Запис обірвався, ціль недописана (SPEC §45.2). Переписана — питання
-    /// MC «Incomplete file was retrieved» (`file.c:2927`): Delete видаляє її
-    /// на прямий запит, Keep лишає. Дописана (Append, Reget) не видаляється
-    /// ніколи — там старий вміст; повідомлення каже, скільки дописано.
-    async fn incomplete(&mut self, target: &VfsPath, how: WriteMode, size_before: u64) {
-        if how != WriteMode::Replace {
-            let now = mc_vfs::metadata(target, true).await.map_or(size_before, |m| m.size);
-            let added = now.saturating_sub(size_before);
-            self.notice(target, format!("Incomplete file\n{}\n{added} bytes appended", target.display()));
-            return;
+    /// Пункт не вдався (SPEC §45.2, TA-3.1). Свій недописаний файл —
+    /// питання MC «Incomplete file was retrieved» (`file.c:2927`): Delete
+    /// видаляє його на прямий запит, Keep лишає. Дописаний (Append, Reget) не
+    /// видаляється ніколи — там старий вміст; повідомлення каже, скільки
+    /// дописано (від довжини цілі до запису, R-272).
+    async fn incomplete(&mut self, item_target: &ItemTarget, target: &VfsPath) {
+        match item_target.leftover() {
+            Leftover::None => return,
+            Leftover::Appended(size_before) => {
+                let now = mc_vfs::metadata(target, true).await.map_or(size_before, |m| m.size);
+                let added = now.saturating_sub(size_before);
+                self.remark(target, format!("Incomplete file\n{}\n{added} bytes appended", target.display()));
+                return;
+            }
+            Leftover::Own => {}
         }
-        if self.query(crate::QueryKind::Incomplete, format!("Incomplete file was retrieved\n{}", target.display())).await == Some(0) {
-            let _ = mc_vfs::remove_file(target).await;
+        // Delete — файл, у який писали; ціль-посилання лишається (IT-3.1, R-21).
+        // Недописана ціль, що не видалилась, — помилка з причиною в «Errors: N»
+        // кінця (VO-5.10, CE-6.1, R-27), а не тиша.
+        if self.query(crate::QueryKind::Incomplete, format!("Incomplete file was retrieved\n{}", target.display())).await == Some(0)
+            && let Err(err) = item_target.remove_written().await
+        {
+            self.fail(target, error_text("Cannot remove file", target, &err));
         }
     }
 
@@ -1094,22 +1262,27 @@ impl State {
     /// Move поверх наявного файла, як `mv` (`copy.c:1405–1440`, SPEC §45.3):
     /// спершу право на каталог цілі (без нього заміни не буде — відмова до
     /// питання), потім — чи можна писати саму ціль; ні — окреме питання з
-    /// «для всіх». `None` — скасовано.
-    async fn may_replace(&mut self, target: &VfsPath, target_meta: &Meta) -> Option<Replace> {
+    /// «для всіх». `Some(true)` — замінити, `None` — скасовано.
+    async fn may_replace(&mut self, target: &VfsPath, target_meta: &Meta) -> Option<bool> {
         if target_meta.is_symlink() {
-            return Some(Replace::Yes);
+            return Some(true);
         }
-        if let Some(dir) = target.parent()
-            && mc_vfs::writable(&dir).await == mc_vfs::Writable::No
-        {
-            let text = error_text("Cannot move file", target, &VfsError::PermissionDenied);
-            return match self.ask(text, target, &VfsError::PermissionDenied).await {
-                OnError::Abort => None,
-                _ => Some(Replace::No),
-            };
+        if let Some(dir) = target.parent() {
+            // Retry перевіряє каталог наново: людина дала права в іншому
+            // терміналі (R-185).
+            let checked = self
+                .retry(target, |err| error_text("Cannot move file", target, err), || async {
+                    if mc_vfs::writable(&dir).await == mc_vfs::Writable::No { Err(VfsError::PermissionDenied) } else { Ok(()) }
+                })
+                .await;
+            match checked {
+                Ok(()) => {}
+                Err(OnError::Abort) => return None,
+                Err(_) => return Some(false),
+            }
         }
         if mc_vfs::writable(target).await != mc_vfs::Writable::No {
-            return Some(Replace::Yes);
+            return Some(true);
         }
         let answer = match self.read_only_all {
             Some(all) => all,
@@ -1131,12 +1304,7 @@ impl State {
                 }
             }
         };
-        Some(if answer { Replace::OverReadOnly } else { Replace::No })
-    }
-
-    /// Ціль лежить у каталозі, який створила ця операція (PT-6.18).
-    fn fresh_target(&self, target: &VfsPath) -> bool {
-        !self.fresh.is_empty() && target.parent().is_some_and(|dir| self.fresh.contains(&dir))
+        Some(answer)
     }
 
     /// Одне рішення про наявну ціль (SPEC §41.4): той самий
@@ -1144,27 +1312,56 @@ impl State {
     /// питання або правило «для всіх». `append` — Append і Reget мають сенс
     /// (вміст файла); для симлінка й спецфайла вони — відмова.
     async fn decide(&mut self, source: &VfsPath, source_meta: &Meta, target: &VfsPath, decided: Option<WriteMode>, append: bool) -> Decision {
-        // У каталозі, який створила ця операція, цілі нема (PT-6.18).
-        if self.fresh_target(target) {
-            return Decision::Write(decided.unwrap_or(WriteMode::Replace), None);
+        // У каталозі, який створила ця операція, цілі нема (PT-6.18) — без
+        // `stat`, але й без певності: ім'я може зайняти інший запис тієї ж
+        // операції (vfat без регістру, маска). Тому ціль — новим файлом
+        // (`Create`, `O_EXCL`), а зайняте ім'я веде в `decide_existing`
+        // (R-11), як `new_dst` coreutils.
+        if self.targets.fresh(target) {
+            return Decision::Write(decided.unwrap_or(WriteMode::Create), None);
         }
-        // Пункт-файл пишеться за посиланням цілі: «File exists», правила й
-        // «Cannot overwrite directory» — про файл, а не про посилання (R-01).
-        let target_meta = match self.target_meta(target, append).await {
-            Ok(Some(meta)) => meta,
-            Ok(None) => return Decision::Write(decided.unwrap_or(WriteMode::Replace), None),
-            Err(()) => return if self.cancel.is_cancelled() { Decision::Abort } else { Decision::Skip },
+        self.decide_existing(source, source_meta, target, decided, append).await
+    }
+
+    /// `decide` без припущення «цілі нема»: метадані цілі й рішення про неї.
+    async fn decide_existing(&mut self, source: &VfsPath, source_meta: &Meta, target: &VfsPath, decided: Option<WriteMode>, append: bool) -> Decision {
+        // Retry у «Cannot overwrite directory» читає ціль наново.
+        let target_meta = loop {
+            // Пункт-файл пишеться за посиланням цілі: «File exists», правила й
+            // «Cannot overwrite directory» — про файл, а не про посилання (R-01).
+            let target_meta = match self.target_meta(target, append).await {
+                Ok(Some(meta)) => meta,
+                Ok(None) => return Decision::Write(decided.unwrap_or(WriteMode::Replace), None),
+                Err(()) => return if self.cancel.is_cancelled() { Decision::Abort } else { Decision::Skip },
+            };
+            // Ціль, яку ця операція створила для іншого запису верхнього рівня,
+            // не переписується, як у `cp` і `mv` (TA-2.2, `copy.c:1900-1915`).
+            if self.targets.just_created(target) {
+                self.notice(target, format!("Will not overwrite just-created\n\"{}\"\nwith\n\"{}\"", target.display(), source.display()));
+                return Decision::Skip;
+            }
+            // I-12.20, п.2: не знищити файл, копіюючи його сам у себе.
+            if same_file(source, source_meta, target, &target_meta).await {
+                self.notice(target, format!("\"{}\"\nand\n\"{}\"\nare the same file", source.display(), target.display()));
+                return Decision::Skip;
+            }
+            if !target_meta.is_dir() {
+                break target_meta;
+            }
+            // Не-каталог на місце каталогу (TA-4.2): Move — повідомлення, як
+            // `move_file_file` (`file.c:1259`); Copy — питання з Retry, як
+            // `copy_file_file` (`file.c:2329`).
+            if self.mode == Mode::Move {
+                self.notice(target, format!("Cannot overwrite directory \"{}\"", target.display()));
+                return Decision::Skip;
+            }
+            match self.ask(format!("Cannot overwrite directory\n{}", target.display()), target, &VfsError::AlreadyExists).await {
+                OnError::Retry => continue,
+                OnError::Abort => return Decision::Abort,
+                _ => return Decision::Skip,
+            }
         };
         let write = |how| Decision::Write(how, Some(target_meta.clone()));
-        // I-12.20, п.2: не знищити файл, копіюючи його сам у себе.
-        if same_file(source, source_meta, target, &target_meta).await {
-            self.notice(target, format!("\"{}\"\nand\n\"{}\"\nare the same file", source.display(), target.display()));
-            return Decision::Skip;
-        }
-        if target_meta.is_dir() {
-            self.notice(target, format!("Cannot overwrite directory \"{}\"", target.display()));
-            return Decision::Skip;
-        }
         if let Some(how) = decided {
             return write(how);
         }
@@ -1172,7 +1369,7 @@ impl State {
         if !self.options.confirm_overwrite {
             return write(WriteMode::Replace);
         }
-        match self.ask_overwrite(source, source_meta, target, append).await {
+        match self.ask_overwrite(source, source_meta, target, &target_meta).await {
             Overwrite::Yes => write(WriteMode::Replace),
             Overwrite::Append if append => write(WriteMode::Append),
             Overwrite::Reget if append => write(WriteMode::Resume),
@@ -1184,9 +1381,10 @@ impl State {
 
     /// Питання чи правило «для всіх» про пару. Джерело — за метаданими
     /// пункту: з «Follow links» це файл за посиланням, а не саме посилання
-    /// (його розмір — довжина шляху).
-    async fn ask_overwrite(&mut self, source: &VfsPath, source_meta: &Meta, target: &VfsPath, follow: bool) -> Overwrite {
-        let (source, target) = (info_of(source, Some(source_meta)), info(target, follow).await);
+    /// (його розмір — довжина шляху). Ціль — за метаданими, які вже прочитало
+    /// рішення: ціль читається один раз (PT-6.18, TA-4.1).
+    async fn ask_overwrite(&mut self, source: &VfsPath, source_meta: &Meta, target: &VfsPath, target_meta: &Meta) -> Overwrite {
+        let (source, target) = (info_of(source, Some(source_meta)), info_of(target, Some(target_meta)));
         // Порожнім файлом не затираємо, якщо так звелено в діалозі.
         if self.options.skip_zero_length && source.size == 0 {
             return Overwrite::No;
@@ -1214,6 +1412,15 @@ impl State {
             self.overwrite_all = Some(answer.overwrite);
         }
         answer.overwrite.decide(&source, &target)
+    }
+}
+
+/// Ім'я цілі геть під повтор перейменування (TA-1.3) — раз: `None` після
+/// першої спроби.
+async fn free_name(over: &mut Option<ItemTarget>) -> bool {
+    match over.take() {
+        Some(mut target) => target.make_room(true).await.is_ok(),
+        None => false,
     }
 }
 
@@ -1251,10 +1458,6 @@ fn umask() -> u32 {
             u32::from_str_radix(value.trim(), 8).ok()
         })
         .unwrap_or(0o022)
-}
-
-async fn info(path: &VfsPath, follow: bool) -> FileInfo {
-    info_of(path, mc_vfs::metadata(path, follow).await.ok().as_ref())
 }
 
 fn info_of(path: &VfsPath, meta: Option<&Meta>) -> FileInfo {

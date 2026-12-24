@@ -5,14 +5,14 @@ use mc_shell::{
     Bottom, CdParent, ChangePanel, ConflictAbort, ConflictAll, ConflictAppend, ConflictNo,
     ConflictNone, ConflictOlder, ConflictReget, ConflictSizeDiffers, ConflictSmaller, ConflictYes,
     ConflictZeroGuard, Copy,
-    CycleListingFormat, Delete, DialogCancel, DialogOk, DirSize, Down, Enter, Filter, MakeDir,
-    CdQuick, ChangeMode, ChangeOwn, DialogNext, DialogPrev, DialogToggle,
-    Find, Goto, HexMode, History, HistoryNext, HistoryPrev, HotList, HotListAdd, VfsList, ValiseList, ValiseSave, MoveCamp, SessionList, LanguageExtensions, CodeIndex, Reindex, LspFindSymbol, LspImplementations, LspFileSymbols, AgentNew, ClaudeMention, ProjectList, PanelInfo,
+    CycleListingFormat, CommandPalette, Delete, DeletePermanent, DialogCancel, DialogOk, DirSize, Down, Enter, Filter, MakeDir,
+    ChangeMode, ChangeOwn, DialogNext, DialogPrev, DialogToggle,
+    Find, Goto, HexMode, History, HistoryNext, HistoryPrev, HotList, HotListAdd, VfsList, ValiseList, ValiseSave, MoveCamp, SessionList, LanguageExtensions, CodeIndex, Reindex, JumpBack, JumpForward, LspFindSymbol, LspImplementations, LspFileSymbols, AgentNew, ClaudeMention, PanelInfo,
     About, CommandHistory, CommandHistoryNext, CommandHistoryPrev, CommandRun, CompareFiles,
-    Complete, PromptKillLine, PromptHistorySearch, PromptTransposeChars, PromptTransposeWords, PromptUpcaseWord, PromptDowncaseWord, PromptCapitalizeWord, PromptYankLastArg, ClipboardCopy, ClipboardCut, ClipboardPaste, Edit, HunkNext,
+    Complete, PromptKillLine, PromptWordRubout, PromptUndo, PromptHistorySearch, PromptTransposeChars, PromptTransposeWords, PromptUpcaseWord, PromptDowncaseWord, PromptCapitalizeWord, PromptYankLastArg, ClipboardCopy, ClipboardCut, ClipboardPaste, Edit, HunkNext,
     HunkPrev, Link, MergeOther, EditOther, ShowSymbols, ShowNumbers, SplitFull, SplitEqual,
     SplitMore, SplitLess, Tab2, Tab3, Tab4, Tab8, Redo, LeftQuick, RightQuick, Home, Sort, OptionsConfig, CompareDirs, ViewFile,
-    ViewFiltered, EditSymlink, UserMenu, CopySingle, MoveSingle, DeleteSingle, ViewRaw, MarkdownStyle, MarkdownFontBigger, MarkdownFontSmaller, CdChild, PanelOtherCd, PanelOtherCdLink, PanelOtherSync, ScrollLeft, ScrollRight, ScrollHome, ScrollEnd, TopOnScreen, MiddleOnScreen, BottomOnScreen, PutOtherTagged, PutCurrentLink, PutOtherLink, QuitQuiet, MenuLastSelected, SortNext, SortPrev, SortReverse, SortByVersion, EditNew, ExternalPanelize, OptionsAppearance, Jobs, ChangeOwnAdvanced, EditorViewerHistory, EditUserMenu, EditFileHighlightFile, EditExtensionsFile, SetupListingFormat, MarkUp, MarkDown,
+    ViewFiltered, EditAlternative, UserMenu, CopySingle, MoveSingle, DeleteSingle, ViewRaw, MarkdownStyle, MarkdownFontBigger, MarkdownFontSmaller, CdChild, PanelOtherCd, PanelOtherCdLink, PanelOtherSync, ScrollLeft, ScrollRight, ScrollHome, ScrollEnd, TopOnScreen, MiddleOnScreen, BottomOnScreen, PutOtherTagged, PutCurrentLink, PutOtherLink, QuitQuiet, MenuLastSelected, SortNext, SortPrev, SortReverse, SortByVersion, EditNew, ExternalPanelize, OptionsAppearance, Jobs, ChangeOwnAdvanced, EditorViewerHistory, EditUserMenu, EditFileHighlightFile, EditExtensionsFile, SetupListingFormat, MarkUp, MarkDown,
     SplitVertHoriz, LinkSymbolic, Merge, PutCurrentFullSelected, PutCurrentPath,
     PutCurrentSelected, PutCurrentTagged, PutOtherPath, Save, Shell,
     LinkSymbolicRelative, OptionsConfirm, OptionsLayout, OptionsPanel,
@@ -73,7 +73,7 @@ fn detach_from_terminal() {
     if !std::io::stdin().is_terminal() || std::env::var_os("RUST_LOG").is_some() || std::env::var_os("ZED_LOG").is_some() {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(exe) = mc_paths::install::exe() else { return };
     let mut args = std::env::args_os();
     let mut command = std::process::Command::new(exe);
     if let Some(name) = args.next() {
@@ -92,6 +92,20 @@ fn detach_from_terminal() {
     }
 }
 
+/// Журнал Pult (P-4.4a): без `RUST_LOG` / `ZED_LOG` stderr — у
+/// `$XDG_STATE_HOME/zmc/pult.log`, спільний для всіх вікон; з ними лог іде,
+/// куди й ішов stderr (термінал, `target/zmc.log` у `run-zmc.sh`).
+fn journal() {
+    if std::env::var_os("RUST_LOG").is_none() && std::env::var_os("ZED_LOG").is_none() {
+        let dir = mc_paths::state_dir();
+        let path = dir.join("pult.log");
+        if std::fs::create_dir_all(&dir).is_ok() && mc_paths::append::redirect_stderr(&path).is_ok() {
+            mc_paths::append::keep(path);
+        }
+    }
+    mc_paths::append::install_logger();
+}
+
 fn main() {
     // Версія, довідка й помилка в ключах — до шрифтів і рендера (`fc-match`,
     // `xrdb` і `gsettings` для них не потрібні, codeReview261006 WGF #99) і
@@ -100,18 +114,15 @@ fn main() {
     detach_from_terminal();
     text_rendering_like_vte();
     command_interface_env();
-    // З'єднання з Opsbox — до шрифтів, рендера й налаштувань: `attach`
+    // Журнал — до першого `ensure`: його stderr успадковується, і відмова
+    // підняти Opsbox мусить лягти в `pult.log`, а не в `/dev/null` (R-103).
+    journal();
+    // З'єднання з Opsbox — до шрифтів, рендера й налаштувань: `ensure`
     // піднімає Opsbox паралельно з рештою старту. Після `command_interface_env`:
     // Opsbox, який він запускає, бере `PATH` із `zmc-cmd`.
     mc_shell::preconnect();
     // Гліфи — FreeType з легким хинтингом, як у gnome-terminal (DR-062).
     let lcd = mc_text::raster::install();
-    zlog::init();
-    // Діагностика: з `RUST_LOG` / `ZED_LOG` лог іде в stderr (`run-zmc.sh`
-    // кладе його в target/zmc.log). Без них — тиша, як і було.
-    if std::env::var_os("RUST_LOG").is_some() || std::env::var_os("ZED_LOG").is_some() {
-        zlog::init_output_stderr();
-    }
 
     let valise = unpack.or_else(mc_shell::default_valise);
 
@@ -147,21 +158,25 @@ fn main() {
         // Елемент редактора звертається до активної теми Zed при кожному кадрі.
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         // Крейти Zed беруть звідси версію застосунку (`AppVersion`).
-        release_channel::init("0.19.0".parse().expect("версія"), cx);
+        release_channel::init("0.21.0".parse().expect("версія"), cx);
 
-        let mut keymap_warnings = bind_all_keys(cx);
-        cx.set_global(mc_shell::KeymapReload(|cx| {
-            cx.clear_key_bindings();
-            bind_all_keys(cx)
-        }));
-        cx.set_global(mc_shell::MenuShortcuts(|| [menu_shortcuts(), editor_menu_shortcuts()]));
+        // Symlink робочого keymap — лише тут, на старті (SPEC key-place
+        // KP-3.1); keymap, що не читається разом із `legacy` пакета, — пакет
+        // зламаний (I-6.8a).
+        let mut keymap_warnings = place_keymap_link();
+        match load_keymap() {
+            Ok(loaded) => keymap_warnings.extend(bind_keymap(cx, loaded)),
+            Err(err) => panic!("{err}"),
+        }
+        cx.set_global(mc_shell::KeymapReload(bind_all_keys));
+        cx.set_global(mc_shell::EditorFont(editor_font_settings));
 
-        // Метрики рахуються без масштабу лише заради мінімального розміру
-        // вікна; справжні, з масштабом екрана, будуються у вікні нижче.
+        // Метрики без масштабу — для сесії до вікна; справжні, з масштабом
+        // екрана, і з ними мінімум вікна (I-4.9) будуються у вікні нижче.
         let (font, font_size) = mc_shell::configured_font();
-        let metrics = TextMetrics::new(font.clone(), font_size, 1., cx);
-        // I-4.9: мінімум 80x24 знакомісця при поточному кеглі.
-        let min_size = size(metrics.width_of(80), mc_shell::line_height(&metrics) * 24.);
+        let metrics = TextMetrics::new(font.clone(), mc_config::Appearance::default().font_family, font_size, 1., cx);
+        keymap_warnings.extend(metrics.warning.clone());
+        let min_size = mc_shell::min_window_size(&metrics);
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
 
         // Перший кадр — справжній: `McShell` відкриває сесію й читає панелі
@@ -172,11 +187,9 @@ fn main() {
         shell.update(cx, |shell, cx| {
             // Shell і Run стартують із сесією, до вікна: розмір екрана — з
             // поля, яким вікно відкриється.
-            shell.plan_window(bounds.size, cx);
-            shell.set_menu_shortcuts(menu_shortcuts());
-            shell.set_editor_menu_shortcuts(editor_menu_shortcuts());
+            shell.plan_window(bounds.size);
             shell.set_command_resolver(action_for);
-            shell.set_screen_commands(screen_commands(), context_action);
+            shell.set_stage_classes(stage_classes());
             for warning in std::mem::take(&mut keymap_warnings) {
                 shell.warn(warning, cx);
             }
@@ -221,7 +234,10 @@ fn open_main_window(shell: gpui::Entity<McShell>, font: String, font_size: gpui:
         |window, cx| {
             // Товщина й положення ліній квантуються до пристроєвих пікселів,
             // тому метрикам потрібен масштаб саме цього вікна.
-            let metrics = TextMetrics::new(font, font_size, window.scale_factor(), cx);
+            let metrics = TextMetrics::new(font, mc_config::Appearance::default().font_family, font_size, window.scale_factor(), cx);
+            // Мінімум — з метрик цього вікна: знакомісце за масштабом 2 ширше,
+            // ніж за масштабом 1 (WM-1.1, R-70).
+            window.set_window_min_size(mc_shell::min_window_size(&metrics));
             editor_font_settings(&metrics, cx);
             shell.update(cx, |shell, cx| {
                 shell.set_metrics(metrics);
@@ -230,7 +246,7 @@ fn open_main_window(shell: gpui::Entity<McShell>, font: String, font_size: gpui:
                 shell.startup_menus(window, cx);
             });
             window.focus(&shell.focus_handle(cx), cx);
-            // Кнопка закриття вікна й Alt+F4 — та сама команда Quit, що й
+            // Закриття вікна — та сама команда Quit, що й
             // F10, з тими самими питаннями.
             let closing = shell.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
@@ -249,18 +265,11 @@ fn open_main_window(shell: gpui::Entity<McShell>, font: String, font_size: gpui:
 /// бінарником (збірка з дерева), — першим у `PATH`. Сокет сесії
 /// (`ZMC_SOCKET`) ставить shells сесії Opsbox (bigjob pult-opsbox P-6.7).
 fn command_interface_env() {
-    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-    else {
-        return;
-    };
-    if !dir.join("zmc-cmd").is_file() {
-        return;
-    }
+    // Правило діє завжди (RE-6.1): і без нового каталогу — порожні
+    // елементи `PATH` людини до дочірніх процесів не доходять (R-181).
+    let dir = mc_paths::install::sibling("zmc-cmd").and_then(|cmd| cmd.parent().map(std::path::Path::to_path_buf));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if std::env::split_paths(&path).any(|p| p == dir) {
-        return;
-    }
-    let joined = mc_paths::searchpath::prepend(&[dir], Some(&path));
+    let joined = mc_paths::searchpath::prepend(dir.as_slice(), Some(&path));
     // SAFETY: початок `main`, інших потоків ще нема.
     unsafe { std::env::set_var("PATH", joined) };
 }
@@ -289,7 +298,8 @@ fn text_rendering_like_vte() {
 /// Знакомісце редактора Zed — дробовий advance шрифта (при 125 dpi — 11,46 px),
 /// а сітки, як у VTE, — цілий (11 px). Кегль редактора масштабується так, щоб
 /// його знакомісце стало рівно сітковим: рядки редактора й mc однакові по
-/// ширині. Курсор — блок, як у mcedit. Смуга номерів рядків — сталої ширини
+/// ширині. Курсор — блок, як у mcedit. Середню кнопку Zed не бере: PRIMARY
+/// вставляє в каретку оболонка (B-189). Смуга номерів рядків — сталої ширини
 /// на 7 цифр, як у MC (`LINE_STATE_WIDTH`, SPEC instant-open FO-7.6): ширина
 /// не залежить від числа рядків, і вікно першого етапу F4 та репліка
 /// переносяться на ту саму ширину. Запасу прокрутки нема, як у MC: каретка
@@ -303,6 +313,7 @@ fn editor_font_settings(metrics: &TextMetrics, cx: &mut App) {
             "buffer_font_features": {{ "calt": false }},
             "buffer_line_height": {{ "custom": {height} }},
             "cursor_shape": "block",
+            "middle_click_paste": false,
             "vertical_scroll_margin": 0,
             "completions": {{ "words": "disabled" }},
             "show_completions_on_input": false,
@@ -319,9 +330,57 @@ fn editor_font_settings(metrics: &TextMetrics, cx: &mut App) {
     });
 }
 
-/// Дефолтний keymap — вбудований ресурс (I-6.8). Користувацький накладається
-/// зверху; поки що його читання — робота §22.
-const DEFAULT_KEYMAP: &str = include_str!("../assets/default.keymap");
+/// Keymap `legacy` з даних пакета (I-6.8): `/usr/share/zmc/keymaps/` чи
+/// сирці, коли ZMC запущено з `target/`. У бінарник keymap не вшито.
+fn legacy_keymap_path() -> std::path::PathBuf {
+    mc_paths::install::data("keymaps/legacy.keymap", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/keymaps/legacy.keymap"))
+}
+
+/// Робочий keymap (I-6.8a): `~/.config/zmc/keymap`, зазвичай symlink на один
+/// з файлів keymap; він цілий, інший під ним не лежить.
+fn working_keymap_path() -> std::path::PathBuf {
+    mc_config::config_dir().join("keymap").fs_path().to_path_buf()
+}
+
+/// Нема нічого з іменем робочого keymap — ZMC ставить symlink на `legacy`
+/// пакета, тож у налаштуваннях видно, який keymap діє. Лише на старті (SPEC
+/// key-place KP-3.1): перечитування посеред правки людини symlink не ставить.
+fn place_keymap_link() -> Vec<String> {
+    let path = working_keymap_path();
+    let legacy = legacy_keymap_path();
+    if std::fs::symlink_metadata(&path).is_ok() || !legacy.exists() {
+        return Vec::new();
+    }
+    let placed = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::os::unix::fs::symlink(&legacy, &path));
+    placed.err().map(|err| format!("{}: {err}", path.display())).into_iter().collect()
+}
+
+/// Робочий keymap. Файл є, а не читається (битий symlink — вибір людини,
+/// його не перезаписуємо), чи його нема — `legacy` пакета на цей раз;
+/// нема й його — помилка (на старті — panic, I-6.8a; при перечитуванні —
+/// попередження, KP-3.2). Розділи — контексти інтерфейсу (I-6.9). Повертає
+/// keymap, ім'я для попереджень і попередження.
+fn load_keymap() -> Result<(mc_keymap::Keymap, String, Vec<String>), String> {
+    let path = working_keymap_path();
+    let legacy = legacy_keymap_path();
+    let mut warnings = Vec::new();
+    let (text, label) = match std::fs::read_to_string(&path) {
+        Ok(text) => (text, path.display().to_string()),
+        Err(err) => {
+            // Файл є, а не читається — людина має знати, що її клавіші не діють.
+            if std::fs::symlink_metadata(&path).is_ok() {
+                warnings.push(format!("{}: {err}", path.display()));
+            }
+            // Без `legacy` пакет зламаний (DR-449).
+            let text = std::fs::read_to_string(&legacy).map_err(|err| format!("keymap legacy of the package {}: {err}", legacy.display()))?;
+            (text, legacy.display().to_string())
+        }
+    };
+    let (mut keymap, parse_warnings) = mc_keymap::parse_with_warnings(&text);
+    warnings.extend(parse_warnings.into_iter().map(|warning| format!("{label}: {warning}")));
+    keymap.bindings = keymap_sections(keymap.bindings, &label, &mut warnings);
+    Ok((keymap, label, warnings))
+}
 
 macro_rules! action_table {
     ($($name:literal => $action:expr),* $(,)?) => {
@@ -334,7 +393,6 @@ macro_rules! action_table {
             }
         }
 
-        #[cfg(test)]
         fn action_names() -> &'static [&'static str] {
             &[$($name),*]
         }
@@ -368,7 +426,6 @@ action_table! {
         "Filter" => Filter::default(),
         "ChangeMode" => ChangeMode,
         "ChangeOwn" => ChangeOwn,
-        "CdQuick" => CdQuick,
         "HistoryPrev" => HistoryPrev,
         "HistoryNext" => HistoryNext,
         "History" => History,
@@ -382,10 +439,11 @@ action_table! {
         "LanguageExtensions" => LanguageExtensions,
         "CodeIndex" => CodeIndex,
         "Reindex" => Reindex,
+        "JumpBack" => JumpBack,
+        "JumpForward" => JumpForward,
         "FindSymbol" => LspFindSymbol,
         "FindImplementations" => LspImplementations,
         "FileSymbols" => LspFileSymbols,
-        "ProjectList" => ProjectList,
         "MoveCamp" => MoveCamp,
         "HotListAdd" => HotListAdd,
         "Find" => Find,
@@ -398,9 +456,15 @@ action_table! {
         "OptionsLayout" => OptionsLayout,
         "CommandRun" => CommandRun,
         "RunToPanels" => mc_shell::RunToPanels,
+        "TerminalInterrupt" => mc_shell::TerminalInterrupt,
+        "TerminalSuspend" => mc_shell::TerminalSuspend,
         "TerminalPageUp" => mc_shell::TerminalPageUp,
         "TerminalPageDown" => mc_shell::TerminalPageDown,
+        "PromptPageUp" => mc_shell::PromptPageUp,
+        "PromptPageDown" => mc_shell::PromptPageDown,
         "FreshPrompt" => mc_shell::FreshPrompt,
+        // Стара назва — синонім для keymap людини (SH-11.5, R-348).
+        "CommandRunNewShell" => mc_shell::FreshPrompt,
         "SuperFreshPrompt" => mc_shell::SuperFreshPrompt,
         "RunsPrev" => mc_shell::RunsPrev,
         "MainLogPrev" => mc_shell::RunsPrev,
@@ -495,7 +559,7 @@ action_table! {
         "EditUserMenu" => EditUserMenu,
         "EditFileHighlightFile" => EditFileHighlightFile,
         "EditExtensionsFile" => EditExtensionsFile,
-        "LinkSymbolicEdit" => EditSymlink,
+        "EditAlternative" => EditAlternative,
         "SetupListingFormat" => SetupListingFormat::default(),
         "MarkUp" => MarkUp,
         "MarkDown" => MarkDown,
@@ -508,6 +572,8 @@ action_table! {
         "PutCurrentTagged" => PutCurrentTagged,
         "Complete" => Complete,
         "PromptKillLine" => PromptKillLine,
+        "PromptWordRubout" => PromptWordRubout,
+        "PromptUndo" => PromptUndo,
         "PromptHistorySearch" => PromptHistorySearch,
         "PromptTransposeChars" => PromptTransposeChars,
         "PromptTransposeWords" => PromptTransposeWords,
@@ -535,6 +601,8 @@ action_table! {
         "Move" => Move,
         "MakeDir" => MakeDir,
         "Delete" => Delete,
+        "DeletePermanent" => DeletePermanent,
+        "CommandPalette" => CommandPalette,
         "ShowMenu" => ShowMenu,
         "Quit" => Quit,
         "DialogOk" => DialogOk,
@@ -582,75 +650,37 @@ action_table! {
         "FullScreen" => mc_shell::FullScreen,
 }
 
-/// Розділ переходів між шарами (SPEC §35.3): F11, Ctrl+O, Alt+` діють і
-/// в панелях, і в редакторі — меню показує їх теж.
-const LAYERS_CONTEXT: &str = "code || shell";
-
-/// Прив'язки розділу `context`, а за ним — розділу переходів. Keymap людини
-/// — першим: меню показує її клавіші (codeReview260927 WGF #92).
-fn bindings_with_layers(context: &str) -> Vec<mc_keymap::Binding> {
-    let user = std::fs::read_to_string(mc_config::config_dir().join("keymap").fs_path()).unwrap_or_default();
-    let mut bindings = mc_keymap::parse(&user);
-    bindings.extend(mc_keymap::parse(DEFAULT_KEYMAP));
-    let (own, layers): (Vec<_>, Vec<_>) = bindings
-        .into_iter()
-        .filter(|binding| binding.context == context || binding.context == LAYERS_CONTEXT)
-        .partition(|binding| binding.context == context);
-    own.into_iter().chain(layers).collect()
-}
-
-/// Перша клавіша кожної команди файлового менеджера — для правої колонки
-/// меню (`menu_arrange` бере її з keymap).
-fn menu_shortcuts() -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    // Команди Prompt живуть у [prompt] (SL-5.10), а меню їх показує теж.
-    let mut bindings = bindings_with_layers("filemanager");
-    bindings.extend(bindings_with_layers("prompt"));
-    for binding in bindings {
-        if let Some(first) = binding.keystrokes.first() {
-            // Меню шукає за іменем дії, а команда keymap може зватися
-            // інакше (`LinkSymbolicEdit` → `EditSymlink`).
-            if let Some(action) = action_for(&binding.command)
-                && let Some(name) = action.name().rsplit("::").next()
-            {
-                map.entry(name.to_string()).or_insert_with(|| first.clone());
-            }
-            map.entry(binding.command).or_insert_with(|| first.clone());
-        }
-    }
-    map
-}
-
-/// Клавіші для меню редактора: за іменем дії, яку дає `editor_action`.
-fn editor_menu_shortcuts() -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    for binding in bindings_with_layers("editor") {
-        if let Some(first) = binding.keystrokes.first()
-            && let Some(action) = editor_action(&binding.command).or_else(|| action_for(&binding.command))
-            && let Some(name) = action.name().rsplit("::").next()
-        {
-            map.entry(name.to_string()).or_insert_with(|| first.clone());
-        }
-    }
-    // «Save» у меню — F2, хоч F2 і `SaveModified`: незмінений файл F2 веде в
-    // shell, змінений — зберігає (SPEC §35.2).
-    if let Some(key) = map.get("SaveModified").cloned() {
-        map.entry("Save".to_string()).or_insert(key);
-    }
-    map
-}
-
 /// Команди секції `[editor]` MC — дії редактора Zed. `editor::init` ми не
 /// викликаємо (відокремлення від Zed, SPEC §1.4), тож клавіш редактора Zed немає зовсім:
 /// їх дає цей переклад keymap MC. Блоки, пошук і файлові команди MC — наші
 /// дії `mc_shell`; решту, що без відповідника, пропущено.
-fn editor_action(command: &str) -> Option<Box<dyn gpui::Action>> {
-    use editor::actions as e;
-    use mc_shell::{MarkKind as K, Motion as M};
-    let mark = |kind, motion| -> Box<dyn gpui::Action> { Box::new(mc_shell::MarkMove { kind, motion }) };
-    Some(match command {
-        // Діалогу Save mode нема: секція [Save mode] editor.conf (DR-055, B-031).
-        "OptionsSaveMode" => Box::new(mc_shell::OptionsEditor),
+macro_rules! editor_table {
+    ($($($name:literal)|+ => $action:expr),* $(,)?) => {
+        fn editor_action(command: &str) -> Option<Box<dyn gpui::Action>> {
+            use editor::actions as e;
+            use mc_shell::{MarkKind as K, Motion as M};
+            // Функція, а не замикання: ім'я з тіла макроса видно в
+            // аргументах лише як item (гігієна `macro_rules`).
+            fn mark(kind: K, motion: M) -> Box<dyn gpui::Action> {
+                Box::new(mc_shell::MarkMove { kind, motion })
+            }
+            Some(match command {
+                $($($name)|+ => $action,)*
+                _ => return None,
+            })
+        }
+
+        /// Імена команд редактора — для класів першого етапу F4 (SPEC
+        /// first-stage-edit FS-2.2).
+        fn editor_commands() -> &'static [&'static str] {
+            &[$($($name),+),*]
+        }
+    };
+}
+
+editor_table! {
+        "Options" => Box::new(mc_shell::OptionsEditor),
+        "OptionsSaveMode" => Box::new(mc_shell::OptionsSaveMode),
         "Up" => Box::new(zed_actions::editor::MoveUp),
         "Down" => Box::new(zed_actions::editor::MoveDown),
         // ←, →, Backspace, Delete — через fake half tabs (`McEditor::half_tab`).
@@ -661,37 +691,38 @@ fn editor_action(command: &str) -> Option<Box<dyn gpui::Action>> {
         "Enter" | "Return" => Box::new(e::Newline),
         "BackSpace" => Box::new(mc_shell::EditorBackspace),
         "Delete" => Box::new(mc_shell::EditorDelete),
-        "PageUp" => Box::new(e::MovePageUp::default()),
-        "PageDown" => Box::new(e::MovePageDown::default()),
+        // Через вікно: екран доїжджає за кареткою, а не стрибає (SPEC §64).
+        "PageUp" => Box::new(mc_shell::EditorMove { motion: M::PageUp }),
+        "PageDown" => Box::new(mc_shell::EditorMove { motion: M::PageDown }),
         // Перший і останній рядок екрана (`mc.default.keymap:284–285`, R-34).
         "TopOnScreen" => Box::new(mc_shell::EditorMove { motion: M::PageTop }),
         "BottomOnScreen" => Box::new(mc_shell::EditorMove { motion: M::PageBottom }),
         // Доповнення слова (`mc.default.keymap:343`) — доповнення lscode
         // (SPEC lscode LC-5.6).
         "Complete" => Box::new(mc_shell::LspComplete),
-        // По екранному рядку, коли рядки переносяться (DR-051).
-        "Home" => Box::new(e::MoveToBeginningOfLine {
-            stop_at_soft_wraps: true,
-            stop_at_indent: false,
-        }),
-        "End" => Box::new(e::MoveToEndOfLine {
-            stop_at_soft_wraps: true,
-        }),
+        // По екранному рядку, коли рядки переносяться (DR-051). Через нашу
+        // дію: на першому етапі F4 рядок, розрізаний межею вікна, — до
+        // справжнього краю (SPEC instant-open FO-4.2).
+        "Home" => Box::new(mc_shell::EditorMove { motion: M::Home }),
+        "End" => Box::new(mc_shell::EditorMove { motion: M::End }),
         "Tab" => Box::new(e::Tab),
         // Історія документа — в Opsbox (bigjob doc-journal DJ-3.1).
         "Undo" => Box::new(mc_shell::EditUndo),
         "Redo" => Box::new(mc_shell::EditRedo),
-        "Top" => Box::new(e::MoveToBeginning),
-        "Bottom" => Box::new(e::MoveToEnd),
-        "ScrollUp" => Box::new(e::LineUp),
-        "ScrollDown" => Box::new(e::LineDown),
+        // Через нашу дію: на першому етапі F4 — краї файла, а не вікна
+        // (SPEC first-stage-edit FS-4.2).
+        "Top" => Box::new(mc_shell::EditorMove { motion: M::Top }),
+        "Bottom" => Box::new(mc_shell::EditorMove { motion: M::Bottom }),
+        "ScrollUp" => Box::new(mc_shell::EditorMove { motion: M::ScrollUp }),
+        "ScrollDown" => Box::new(mc_shell::EditorMove { motion: M::ScrollDown }),
         "DeleteToWordBegin" => Box::new(e::DeleteToPreviousWordStart::default()),
         "DeleteToWordEnd" => Box::new(e::DeleteToNextWordEnd::default()),
         "DeleteLine" => Box::new(e::DeleteLine),
         "DeleteToEnd" => Box::new(e::DeleteToEndOfLine),
-        "Store" => Box::new(mc_shell::BlockStore),
-        "Paste" => Box::new(mc_shell::BlockPaste),
-        "Cut" => Box::new(mc_shell::BlockCut),
+        // Буфер обміну — три команди вікна на всі назви MC (MK-2.1).
+        "Store" => Box::new(mc_shell::ClipboardCopy),
+        "Paste" => Box::new(mc_shell::ClipboardPaste),
+        "Cut" => Box::new(mc_shell::ClipboardCut),
         // Виділення одне — блок MC; виділення Zed — лише курсор
         // (SPEC I-19.8).
         "Mark" => Box::new(mc_shell::BlockMark),
@@ -738,10 +769,10 @@ fn editor_action(command: &str) -> Option<Box<dyn gpui::Action>> {
         "ParagraphFormat" => Box::new(mc_shell::EditorParagraphFormat),
         "Sort" => Box::new(mc_shell::EditorSort),
         "ExternalCommand" => Box::new(mc_shell::EditorExternalCommand),
-        // «Back from / Forward to declaration» MC; без переходів — сусідній
-        // Code screen (bigjob language-servers).
-        "FilePrev" => Box::new(mc_shell::LspBack),
-        "FileNext" => Box::new(mc_shell::LspForward),
+        // Назви mcedit («Back from / Forward to declaration») для тієї самої
+        // історії, що в переглядачі (SPEC §65).
+        "FilePrev" => Box::new(mc_shell::JumpBack),
+        "FileNext" => Box::new(mc_shell::JumpForward),
         "Find" => Box::new(mc_shell::LspDefinition),
         "FindUsages" => Box::new(mc_shell::LspUsages),
         "TypeInfo" => Box::new(mc_shell::LspHover),
@@ -770,8 +801,6 @@ fn editor_action(command: &str) -> Option<Box<dyn gpui::Action>> {
         "MatchBracket" => Box::new(e::MoveToEnclosingBracket),
         "BlockOpenBracket" => Box::new(mc_shell::EditorBlockOpen),
         "BlockCloseBracket" => Box::new(mc_shell::EditorBlockClose),
-        _ => return None,
-    })
 }
 
 /// Команди `[viewer]`, що в переглядачі значать інше, ніж у панелях.
@@ -794,8 +823,8 @@ fn viewer_action(command: &str) -> Option<Box<dyn gpui::Action>> {
         "FilePrev" => Box::new(mc_shell::ViewerFilePrev),
         // У переглядачі History — переглянуті й редаговані файли.
         "History" => Box::new(mc_shell::EditorViewerHistory),
-        // Виділене мишею в переглядачі-редакторі — у кліпборд.
-        "Store" => Box::new(mc_shell::BlockStore),
+        // Позначене — у буфер обміну командою вікна (MK-2.1).
+        "Store" => Box::new(mc_shell::ClipboardCopy),
         _ => return None,
     })
 }
@@ -803,32 +832,29 @@ fn viewer_action(command: &str) -> Option<Box<dyn gpui::Action>> {
 /// Команди термінала, що звуться так само, як команди панелей.
 fn terminal_action(command: &str) -> Option<Box<dyn gpui::Action>> {
     Some(match command {
-        "Paste" => Box::new(mc_shell::TerminalPaste),
-        "Copy" => Box::new(mc_shell::TerminalCopy),
+        "Paste" => Box::new(mc_shell::ClipboardPaste),
+        "Copy" => Box::new(mc_shell::ClipboardCopy),
         _ => return None,
     })
 }
 
-/// Команди редактора, переглядача й diff для командного інтерфейсу
-/// (CX-2.1, B-106): кожна команда їхніх розділів keymap, що має дію, з її
-/// клавішами.
-fn screen_commands() -> Vec<mc_shell::ScreenCommand> {
-    let mut commands: Vec<mc_shell::ScreenCommand> = Vec::new();
-    for binding in mc_keymap::parse(DEFAULT_KEYMAP) {
-        let Some(context) = ["editor", "viewer", "diffviewer"].into_iter().find(|c| *c == binding.context) else { continue };
-        if binding.command == "None" || context_action(context, &binding.command).is_none() {
-            continue;
-        }
-        let keys = binding.keystrokes.join("; ");
-        match commands.iter_mut().find(|c| c.context == context && c.name == binding.command) {
-            Some(known) => {
-                known.keys.push_str("; ");
-                known.keys.push_str(&keys);
-            }
-            None => commands.push(mc_shell::ScreenCommand { context, name: binding.command, keys }),
+/// Класи дій першого етапу F4 (SPEC first-stage-edit FS-2.3, action-scope
+/// AS-2.1): пари (дія, клас) з реєстру — редактора, який над редактором
+/// перекриває спільний, і спільного. Шукаються рівністю дій, тож перший
+/// запис дії — її клас.
+fn stage_classes() -> mc_shell::StageClasses {
+    let mut classes: Vec<(Box<dyn gpui::Action>, mc_shell::StageClass)> = Vec::new();
+    for command in editor_commands() {
+        if let (Some(action), Some(class)) = (editor_action(command), mc_shell::editor_command_class(command)) {
+            classes.push((action, class));
         }
     }
-    commands
+    for command in action_names() {
+        if let Some(action) = action_for(command) {
+            classes.push((action, mc_shell::global_command_class(command)));
+        }
+    }
+    mc_shell::StageClasses::new(classes)
 }
 
 /// Дія команди keymap у контексті: команди редактора й переглядача мають
@@ -846,107 +872,139 @@ fn context_action(context: &str, command: &str) -> Option<Box<dyn gpui::Action>>
     }
 }
 
-/// Усі клавіші: keymap ZMC, Ctrl+F11, keymap людини поверх, клавіші
-/// Markdown. Повертає попередження keymap людини. Так і при старті, і коли
-/// людина змінила свій keymap (B-050).
+/// Перечитати робочий keymap і перев'язати всі клавіші (B-050). Keymap, що
+/// не прочитався, старих прив'язок не знімає (SPEC key-place KP-3.2).
 fn bind_all_keys(cx: &mut App) -> Vec<String> {
-    bind_keys(cx);
-    // На весь екран — на будь-якому екрані й поверх діалогів, тож без
-    // контексту keymap; keymap користувача може її перекрити.
-    cx.bind_keys([KeyBinding::new("ctrl-f11", mc_shell::FullScreen, None)]);
-    let warnings = bind_user_keys(cx);
-    mc_shell::bind_markdown_keys(cx);
-    warnings
+    match load_keymap() {
+        Ok(loaded) => bind_keymap(cx, loaded),
+        Err(err) => vec![format!("{err}: the keys stay as they were")],
+    }
 }
 
-fn bind_keys(cx: &mut App) {
-    let bindings = key_bindings(mc_keymap::parse(DEFAULT_KEYMAP), |binding| {
-        let action = context_action(&binding.context, &binding.command);
-        if action.is_none() {
-            log::warn!("keymap: невідома команда «{}»", binding.command);
-        }
-        action
-    });
-    cx.bind_keys(bindings);
+/// Дія імені команди в розділі — одне правило для прив'язок і шпаргалки:
+/// крім команд реєстру — користувацькі команди (CMD CM-5.2), і ще не
+/// покладені теж: каталоги читаються в мить натискання (CI-6.8), і скрипт,
+/// покладений після старту, діє без перезапуску; нема його й тоді —
+/// повідомлення при натисканні (CI-6.9, R-144).
+fn command_action(context: &str, command: &str, known_user: bool) -> Option<Box<dyn gpui::Action>> {
+    let user = || Some(Box::new(mc_shell::RunUserCommand { name: command.to_string() }) as Box<dyn gpui::Action>);
+    if known_user {
+        return user();
+    }
+    context_action(context, command).or_else(|| mc_cmd::usercmd::valid_name(command).then(user).flatten())
 }
 
-/// Keymap користувача (`~/.config/zmc/keymap`, формат MC, K-2) — поверх
-/// дефолтного: його клавіші перекривають дефолтні. Крім команд реєстру —
-/// користувацькі команди (CMD CM-5.2); невідоме ім'я — попередження й
-/// пропуск рядка (CI-6.9).
-fn bind_user_keys(cx: &mut App) -> Vec<String> {
-    let path = mc_config::config_dir().join("keymap").fs_path().to_path_buf();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut warnings = Vec::new();
+/// Робочий keymap (I-6.8a) — у `KeyPlace` (SPEC key-place KP-1.5): Ctl-F11
+/// і прив'язки keymap поверх, таблиця `[input]`, шпаргалка.
+/// Невідоме ім'я — попередження й пропуск рядка (CI-6.9).
+fn bind_keymap(cx: &mut App, (keymap, label, mut warnings): (mc_keymap::Keymap, String, Vec<String>)) -> Vec<String> {
     let dirs = [
         mc_paths::package_commands_dir(mc_cmd::SOURCE_COMMANDS).fs_path().to_path_buf(),
         mc_paths::SYSTEM_COMMANDS.into(),
         mc_paths::user_commands_dir().fs_path().to_path_buf(),
     ];
     let commands = mc_cmd::usercmd::scan(&dirs, &mut Vec::new());
-    let mut parsed = user_sections(mc_keymap::parse(&text), &path, &mut warnings);
-    // `None` — першим: пізніша прив'язка GPUI перекриває ранішу, і інакше
-    // `ShowShell = f2` вище за `None = f2` клавішу вбивав би, а нижче — ні.
-    parsed.sort_by_key(|binding| binding.command != "None");
-    let bindings = key_bindings(parsed, |binding| {
-        let command = binding.command.as_str();
-        let known_user = commands.iter().any(|c| c.name == command);
-        let action = if known_user {
-            Some(Box::new(mc_shell::RunUserCommand { name: command.to_string() }) as Box<dyn gpui::Action>)
-        } else {
-            context_action(&binding.context, command)
-        };
-        if action.is_none() {
-            warnings.push(format!("{}: unknown command \"{command}\"", path.display()));
+    let known_user = |command: &str| commands.iter().any(|c| c.name == command);
+    let hints = hint_blocks(keymap.hints, &known_user, &label, &mut warnings);
+    cx.set_global(mc_shell::KeyHintList(hints));
+    // `[input]` — команди правки полів вводу й Prompt (I-6.17): не прив'язки
+    // GPUI, а таблиця поля, бо поле бере клавішу з `on_key_down`.
+    let (input, parsed): (Vec<_>, Vec<_>) = keymap.bindings.into_iter().partition(|binding| binding.context == "input");
+    let mut input_keys = Vec::new();
+    for binding in input {
+        match mc_shell::InputCommand::from_name(&binding.command) {
+            Some(command) => input_keys.extend(binding.keystrokes.iter().map(|key| (key.clone(), command))),
+            None => warnings.push(format!("{label}: [input] unknown command \"{}\"", binding.command)),
         }
-        action
-    });
-    cx.bind_keys(bindings);
+    }
+    mc_shell::set_input_keys(input_keys);
+    let (rows, bindings) = gpui_bindings(parsed, &known_user, &label, &mut warnings);
+    mc_shell::keyplace::bind(cx, rows, bindings, context_action);
     warnings
 }
 
+/// Прив'язки GPUI з рядків keymap (без `[input]`): Ctl-F11 і рядки поверх.
+/// Повертає рядки в порядку прив'язок і самі прив'язки.
+fn gpui_bindings(mut rows: Vec<mc_keymap::Binding>, known_user: &dyn Fn(&str) -> bool, label: &str, warnings: &mut Vec<String>) -> (Vec<mc_keymap::Binding>, Vec<KeyBinding>) {
+    // `None` — першим: пізніша прив'язка GPUI перекриває ранішу, і інакше
+    // `ShowShell = F2` вище за `None = F2` клавішу вбивав би, а нижче — ні.
+    rows.sort_by_key(|binding| binding.command != "None");
+    // На весь екран — на будь-якому екрані й поверх діалогів, тож без
+    // контексту keymap; keymap може її перекрити.
+    let mut bindings = vec![KeyBinding::new("ctrl-f11", mc_shell::FullScreen, None)];
+    bindings.extend(key_bindings(rows.clone(), |binding| {
+        let action = command_action(&binding.context, &binding.command, known_user(&binding.command));
+        if action.is_none() {
+            warnings.push(format!("{label}: unknown command \"{}\"", binding.command));
+        }
+        action
+    }));
+    (rows, bindings)
+}
 
-/// Розділи keymap MC — на контексти інтерфейсу: панелі живуть у
-/// `filemanager`, hex-перегляд — у `viewer`, `[X:xmap]` — клавіші після
-/// Ctrl+X у контексті X (`ExtendedKeyMap`). Розділ без відповідника —
-/// попередження, а не прив'язки, що мовчки ніколи не спрацюють.
-fn user_sections(
-    parsed: Vec<mc_keymap::Binding>,
-    path: &std::path::Path,
+/// Шпаргалка оверлея підказок (KH-3.4): команди — в дії за тим самим
+/// правилом імені, що й прив'язки (`command_action`, SPEC key-place KP-2.6).
+/// Те саме ім'я в редакторі, переглядачі й терміналі буває різною дією, тож
+/// команда несе всі свої дії, а оверлей бере ту, що діє там, де фокус; у полі
+/// вводу — ще й команду `[input]`. Невідомий блок чи команда — попередження й
+/// пропуск, як для прив'язок.
+fn hint_blocks(
+    hints: Option<Vec<mc_keymap::HintBlock>>,
+    known_user: &dyn Fn(&str) -> bool,
+    label: &str,
     warnings: &mut Vec<String>,
-) -> Vec<mc_keymap::Binding> {
+) -> Option<Vec<(String, Vec<mc_shell::HintCommand>)>> {
+    let mut out = Vec::new();
+    for hint in hints? {
+        if !mc_shell::HINT_BLOCKS.contains(&hint.block.as_str()) {
+            warnings.push(format!("{label}: [hints] unknown block \"{}\"", hint.block));
+            continue;
+        }
+        let mut commands = Vec::new();
+        for name in hint.commands {
+            let mut actions: Vec<Box<dyn gpui::Action>> = Vec::new();
+            if name != "None" {
+                for context in ["filemanager", "editor", "viewer", "terminal"] {
+                    if let Some(action) = command_action(context, &name, known_user(&name))
+                        && !actions.iter().any(|known| known.partial_eq(action.as_ref()))
+                    {
+                        actions.push(action);
+                    }
+                }
+            }
+            let input = mc_shell::InputCommand::from_name(&name);
+            if actions.is_empty() && input.is_none() {
+                warnings.push(format!("{label}: [hints] unknown command \"{name}\""));
+                continue;
+            }
+            commands.push(mc_shell::HintCommand { name, actions, input });
+        }
+        out.push((hint.block, commands));
+    }
+    Some(out)
+}
+
+/// Розділи keymap — контексти інтерфейсу (I-6.9) чи їх предикат
+/// (`[code || shell]`). Розділів MC (`[panel]`, `[X:xmap]`) нема: сумісності з
+/// keymap MC нема (K-2). Розділ без відповідника — попередження, а не
+/// прив'язки, що мовчки ніколи не спрацюють.
+fn keymap_sections(parsed: Vec<mc_keymap::Binding>, label: &str, warnings: &mut Vec<String>) -> Vec<mc_keymap::Binding> {
     let mut unknown: Vec<String> = Vec::new();
     let mut out = Vec::with_capacity(parsed.len());
-    for mut binding in parsed {
-        let (context, prefix) = match binding.context.as_str() {
-            "panel" | "main" => ("filemanager", false),
-            "viewer:hex" => ("viewer", false),
-            section => match section.strip_suffix(":xmap") {
-                Some(base) => (base, true),
-                None => (section, false),
-            },
-        };
-        // Предикат шарів (`[code || shell]`) з типового keymap — теж розділ.
+    for binding in parsed {
         // Контексти — з таблиці інтерфейсу (OP-6.5); `rawkey` прив'язок не має.
-        let known = |part: &str| part != "rawkey" && mc_shell::KEY_CONTEXTS.iter().any(|known| known.name == part);
-        if !context.split("||").all(|part| known(part.trim())) {
+        // `[input]` — не контекст, а команди правки полів (I-6.17).
+        let known = |part: &str| part == "input" || (part != "rawkey" && mc_shell::KEY_CONTEXTS.iter().any(|known| known.name == part));
+        if !binding.context.split("||").all(|part| known(part.trim())) {
             if !unknown.contains(&binding.context) {
                 unknown.push(binding.context.clone());
             }
             continue;
         }
-        binding.context = context.to_string();
-        if prefix {
-            for keystroke in &mut binding.keystrokes {
-                *keystroke = format!("ctrl-x {keystroke}");
-            }
-        }
         out.push(binding);
     }
     for section in unknown {
-        warnings.push(format!("{}: section [{section}] is not supported — ignored", path.display()));
+        warnings.push(format!("{label}: section [{section}] is not supported — ignored"));
     }
     out
 }
@@ -978,15 +1036,12 @@ fn key_bindings(
                 log::warn!("keymap: GPUI не розуміє клавішу «{bad}»");
                 continue;
             }
-            if let Ok(key) = KeyBinding::load(
-                keystroke,
-                action.boxed_clone(),
-                Some(predicate.clone()),
-                false,
-                None,
-                &gpui::DummyKeyboardMapper,
-            ) {
-                bindings.push(key);
+            // Фізичні F13–F20 — близнюки Sht-F3…F10, одразу за оригіналом:
+            // напис бере перший (I-6.12, SPEC key-place KP-4.1).
+            for keys in std::iter::once(keystroke.clone()).chain(mc_keymap::f13_twin(keystroke)) {
+                if let Ok(key) = KeyBinding::load(&keys, action.boxed_clone(), Some(predicate.clone()), false, None, &gpui::DummyKeyboardMapper) {
+                    bindings.push(key);
+                }
             }
         }
     }
@@ -996,6 +1051,169 @@ fn key_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keymap `legacy` із сирців: тести перевіряють файли, що постачаються.
+    const LEGACY_KEYMAP: &str = include_str!("../assets/keymaps/legacy.keymap");
+
+    /// Обидва keymap, що постачаються (I-6.8): кожна перевірка — на обох.
+    const KEYMAPS: [(&str, &str); 2] =
+        [("legacy", LEGACY_KEYMAP), ("zmcergo", include_str!("../assets/keymaps/zmcergo.keymap"))];
+
+    /// Прив'язки keymap із розділами, як їх бере вікно.
+    fn keymap_bindings(source: &str) -> Vec<mc_keymap::Binding> {
+        let (keymap, warnings) = mc_keymap::parse_with_warnings(source);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut warnings = Vec::new();
+        let bindings = keymap_sections(keymap.bindings, "keymap", &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        bindings
+    }
+
+    /// `zmcergo` відрізняється від `legacy` лише тим, що перелічує
+    /// `doc/zmcergo.md`: кожна розбіжність — рядком `ERGO_KEYS` (порожні
+    /// клавіші — команда без клавіші), решта збігається. Нова команда в
+    /// `legacy` без рядка тут — і в `zmcergo` з тією самою клавішею.
+    #[test]
+    fn keymap_легасі_й_ерго() {
+        let [(_, legacy), (_, ergo)] = KEYMAPS;
+        let (legacy, ergo) = (mc_keymap::parse(legacy), mc_keymap::parse(ergo));
+        let keys = |keymap: &mc_keymap::Keymap| -> std::collections::BTreeMap<(String, String), Vec<String>> {
+            keymap.bindings.iter().map(|b| ((b.context.clone(), b.command.clone()), b.keystrokes.clone())).collect()
+        };
+        let (legacy, ergo) = (keys(&legacy), keys(&ergo));
+        let gpui = |key: &str| mc_keymap::parse(&format!("[editor]\nX = {key}\n")).bindings[0].keystrokes.clone();
+        // Контекст, команда, клавіші в `zmcergo` (порожньо — клавіші нема): ліва
+        // зона, клавіші видалення, без Emacs і readline на Ctl, без Ctl-x, без
+        // Alt-< і Alt->, ряд Alt+F, сигнали термінала (DR-519…DR-527).
+        const ERGO_KEYS: &[(&str, &str, &str)] = &[
+            ("editor", "BackSpace", "BkSp"),
+            ("editor", "Bottom", "Ctl-End"),
+            ("editor", "Delete", "Del"),
+            ("editor", "DeleteBlock", ""),
+            ("editor", "DeleteLine", "Ctl-Sht-BkSp; Ctl-Sht-Del"),
+            ("editor", "DeleteToEnd", "Ctl-Del"),
+            ("editor", "DeleteToHome", "Ctl-BkSp"),
+            ("editor", "DeleteToWordEnd", "Alt-Del"),
+            ("editor", "Mark", ""),
+            ("editor", "MarkColumn", ""),
+            ("editor", "Top", "Ctl-Home"),
+            ("editor", "Undo", "Ctl-z; Alt-z; Ctl-u"),
+            ("editor", "WordRight", "Ctl-Right"),
+            ("filemanager", "Bottom", "End"),
+            ("filemanager", "BottomOnScreen", ""),
+            ("filemanager", "ChangeMode", ""),
+            ("filemanager", "ChangeOwn", ""),
+            ("filemanager", "ChangePanel", "Tab"),
+            ("filemanager", "ClaudeMention", ""),
+            ("filemanager", "CompareDirs", ""),
+            ("filemanager", "CompareFiles", ""),
+            ("filemanager", "Down", "Down"),
+            ("filemanager", "ExternalPanelize", ""),
+            ("filemanager", "Find", "Alt-F7"),
+            ("filemanager", "History", "F1; Alt-\\"),
+            ("filemanager", "HistoryNext", ""),
+            ("filemanager", "HistoryPrev", ""),
+            ("filemanager", "HotListAdd", ""),
+            ("filemanager", "Jobs", ""),
+            ("filemanager", "Link", ""),
+            ("filemanager", "LinkSymbolic", "Alt-F5"),
+            ("filemanager", "LinkSymbolicRelative", ""),
+            ("filemanager", "Mark", "Ins"),
+            ("filemanager", "MiddleOnScreen", ""),
+            ("filemanager", "PageUp", "PgUp"),
+            ("filemanager", "PanelInfo", ""),
+            ("filemanager", "PanelQuickView", ""),
+            ("filemanager", "PutCurrentLink", ""),
+            ("filemanager", "PutOtherLink", ""),
+            ("filemanager", "PutOtherTagged", ""),
+            ("filemanager", "Top", "Home"),
+            ("filemanager", "TopOnScreen", ""),
+            ("filemanager", "Up", "Up"),
+            ("filemanager", "VfsList", ""),
+            ("input", "Backspace", ""),
+            ("input", "Delete", ""),
+            ("input", "DeleteLine", "Ctl-Sht-BkSp; Ctl-Sht-Del"),
+            ("input", "DeleteToEnd", "Ctl-Del"),
+            ("input", "DeleteToHome", "Ctl-BkSp"),
+            ("input", "DeleteToWordEnd", "Alt-Del"),
+            ("input", "End", ""),
+            ("input", "Home", ""),
+            ("input", "Left", ""),
+            ("input", "Right", ""),
+            ("input", "WordLeft", ""),
+            ("input", "WordRight", ""),
+            ("input", "Yank", ""),
+            ("menu", "DialogCancel", "Esc; F9; F10"),
+            ("menu", "MenuFirst", "Home"),
+            ("menu", "MenuLast", "End"),
+            ("menu", "MenuLeft", "Left"),
+            ("menu", "MenuNext", "Down"),
+            ("menu", "MenuPrev", "Up"),
+            ("menu", "MenuRight", "Right"),
+            ("prompt", "PromptCapitalizeWord", ""),
+            ("prompt", "PromptDowncaseWord", ""),
+            ("prompt", "PromptKillLine", ""),
+            ("prompt", "PromptTransposeChars", ""),
+            ("prompt", "PromptTransposeWords", ""),
+            ("prompt", "PromptUndo", "Ctl-z; Alt-z"),
+            ("prompt", "PromptUpcaseWord", ""),
+            ("prompt", "PromptWordRubout", ""),
+            ("prompt", "PutCurrentPath", "Alt-a"),
+            ("prompt", "PutCurrentTagged", ""),
+            ("prompt", "PutOtherPath", "Alt-A"),
+            ("shellterm", "TerminalInterrupt", "Alt-c"),
+            ("shellterm", "TerminalSuspend", "Alt-z"),
+            ("terminal", "TerminalInterrupt", "Alt-c"),
+            ("terminal", "TerminalSuspend", "Alt-z"),
+            ("viewer", "Bottom", "End; Ctl-End; Ctl-PgDn; G"),
+            ("viewer", "ClaudeMention", ""),
+            ("viewer", "Down", "j; e; Del; Down; Enter"),
+            ("viewer", "End", ""),
+            ("viewer", "Home", ""),
+            ("viewer", "PageDown", "f; Space; PgDn"),
+            ("viewer", "PageUp", "b; PgUp; BkSp"),
+            ("viewer", "Top", "Home; Ctl-Home; Ctl-PgUp; g"),
+            ("viewer", "Up", "k; y; Ins; Up"),
+            ("zmc", "ClipboardCopy", "Ctl-Ins; Alt-c"),
+            ("zmc", "ClipboardCut", "Sht-Del; Alt-x"),
+            ("zmc", "ClipboardPaste", "Sht-Ins; Alt-v"),
+        ];
+        let mut expected = legacy.clone();
+        for (context, command, key) in ERGO_KEYS {
+            let slot = (context.to_string(), command.to_string());
+            if key.is_empty() {
+                assert!(legacy.contains_key(&slot), "прибрано, чого нема в legacy: {slot:?}");
+                expected.remove(&slot);
+            } else {
+                expected.insert(slot, gpui(key));
+            }
+        }
+        for slot in expected.keys().chain(ergo.keys()) {
+            assert_eq!(ergo.get(slot), expected.get(slot), "{slot:?}");
+        }
+        // Команди `[input]` обох keymap — відомі полю вводу.
+        for (context, command) in ergo.keys().chain(legacy.keys()) {
+            if context == "input" {
+                assert!(mc_shell::InputCommand::from_name(command).is_some(), "{command}");
+            }
+        }
+    }
+
+    /// Шпаргалка постачених keymap (KH-3.4): усі блоки й команди відомі.
+    #[test]
+    fn шпаргалка_keymap() {
+        for (name, source) in KEYMAPS {
+            let mut warnings = Vec::new();
+            let hints = hint_blocks(mc_keymap::parse(source).hints, &|_| false, name, &mut warnings);
+            assert_eq!(warnings, Vec::<String>::new());
+            assert_eq!(hints.map(|blocks| blocks.len()), Some(mc_shell::HINT_BLOCKS.len()), "{name}");
+        }
+        let mut warnings = Vec::new();
+        let hints = hint_blocks(mc_keymap::parse("[hints]\nPanel = Copy\nFile = Copy; Nope\n").hints, &|_| false, "t", &mut warnings);
+        assert_eq!(warnings, vec!["t: [hints] unknown block \"Panel\"", "t: [hints] unknown command \"Nope\""]);
+        assert_eq!(hints.map(|blocks| blocks.len()), Some(1));
+        assert_eq!(hint_blocks(None, &|_| false, "t", &mut warnings).map(|blocks| blocks.len()), None);
+    }
 
     /// Розділи keymap у зворотному порядку: той самий текст, інше
     /// розташування розділів.
@@ -1015,12 +1233,144 @@ mod tests {
 
     /// Дії клавіші `key` у ланцюгу контекстів `stack`, у порядку спроб GPUI.
     fn chain_actions(source: &str, stack: &[&str], key: &str) -> Vec<String> {
-        let bindings = key_bindings(mc_keymap::parse(source), |binding| context_action(&binding.context, &binding.command));
+        let bindings = key_bindings(mc_keymap::parse(source).bindings, |binding| context_action(&binding.context, &binding.command));
         let keymap = gpui::Keymap::new(bindings);
         let contexts: Vec<gpui::KeyContext> = stack.iter().map(|name| gpui::KeyContext::parse(name).unwrap()).collect();
         let keystroke = gpui::Keystroke::parse(key).unwrap();
         let (bindings, _) = keymap.bindings_for_input(&[keystroke], &contexts);
         bindings.iter().map(|binding| binding.action().name().to_string()).collect()
+    }
+
+    /// Keymap GPUI з keymap пакета, як його ставить `bind_keymap`.
+    fn gpui_keymap(source: &str) -> gpui::Keymap {
+        let rows: Vec<_> = keymap_bindings(source).into_iter().filter(|binding| binding.context != "input").collect();
+        let mut warnings = Vec::new();
+        let (_, bindings) = gpui_bindings(rows, &|_| false, "keymap", &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        gpui::Keymap::new(bindings)
+    }
+
+    fn place(section: &str) -> mc_shell::keyplace::Place {
+        mc_shell::keyplace::Place::section(section)
+    }
+
+    /// SPEC key-place KP-2.1, R-08: що клавіша робить у місці повернення
+    /// паузи вирішує keymap цього місця — F2 у редакторі зберігає, у
+    /// порівнянні — теж, на панелях веде в shell.
+    #[test]
+    fn клавіша_в_місці() {
+        for (name, source) in KEYMAPS {
+            let keymap = gpui_keymap(source);
+            let f2 = gpui::Keystroke::parse("f2").unwrap();
+            let command = |section: &str| mc_shell::keyplace::command_name_in(&keymap, &f2, &place(section));
+            assert_eq!(command("editor").as_deref(), Some("SaveModified"), "{name}");
+            assert_eq!(command("diffviewer").as_deref(), Some("Save"), "{name}");
+            assert_eq!(command("filemanager").as_deref(), Some("ShowShell"), "{name}");
+            let ctrl_o = gpui::Keystroke::parse("ctrl-o").unwrap();
+            assert_eq!(mc_shell::keyplace::command_name_in(&keymap, &ctrl_o, &place("editor")).as_deref(), Some("Shell"), "{name}");
+        }
+    }
+
+    /// SPEC key-place KP-1.3, R-49: клавіша команди в місці — перша з рядка
+    /// keymap, яку тут ніхто не затулив, однаково для меню, оверлея й
+    /// `zmc-cmd`.
+    #[test]
+    fn клавіша_команди_в_місці() {
+        let keymap = gpui_keymap(LEGACY_KEYMAP);
+        let key = |action: &dyn gpui::Action, section: &str| mc_shell::keyplace::key_in(&keymap, action, &place(section));
+        assert_eq!(key(&mc_shell::ClipboardCopy, "filemanager").as_deref(), Some("Ctl-Ins"));
+        assert_eq!(key(&mc_shell::Search, "filemanager").as_deref(), Some("Ctl-s"));
+        assert_eq!(key(&mc_shell::History, "filemanager").as_deref(), Some("F1"));
+        assert_eq!(key(&mc_shell::Mark, "filemanager").as_deref(), Some("Ins"));
+        assert_eq!(key(&mc_shell::Mark, "prompt").as_deref(), Some("Ins"));
+        assert_eq!(key(&mc_shell::FreshPrompt, "filemanager").as_deref(), Some("F12"));
+        assert_eq!(key(&mc_shell::SaveModified, "editor").as_deref(), Some("F2"));
+        assert_eq!(key(&mc_shell::ShowShell, "editor"), None, "F2 у редакторі — SaveModified");
+        assert_eq!(key(&mc_shell::RunsView, "runs").as_deref(), Some("F3"));
+    }
+
+    /// SPEC key-place KP-2.2, R-410, R-476: рядок, що пізніше забрав
+    /// клавішу, прибирає її з напису; розділ переходів, записаний інакше, дає
+    /// ті самі написи.
+    #[test]
+    fn напис_не_бере_затуленої_клавіші() {
+        let keymap = gpui_keymap("[filemanager]\nCopy = F5; Ctl-x c\nSwap = F5\n");
+        let key = |action: &dyn gpui::Action| mc_shell::keyplace::key_in(&keymap, action, &place("filemanager"));
+        assert_eq!(key(&mc_shell::Copy).as_deref(), Some("Ctl-x c"));
+        assert_eq!(key(&mc_shell::Swap).as_deref(), Some("F5"));
+        for section in ["code || shell", "shell || code", "code||shell"] {
+            let keymap = gpui_keymap(&format!("[{section}]\nShowShell = F2\n[editor]\nNone = F2\n"));
+            let key = |place: &str| mc_shell::keyplace::key_in(&keymap, &mc_shell::ShowShell, &mc_shell::keyplace::Place::section(place));
+            assert_eq!(key("filemanager").as_deref(), Some("F2"), "{section}");
+            assert_eq!(key("editor"), None, "{section}");
+        }
+    }
+
+    /// SPEC key-place KP-2.4, R-47, R-253: команди екранів `zmc-cmd` — з
+    /// поточних рядків keymap, з однією клавішею, як у меню.
+    #[test]
+    fn команди_екранів_з_поточного_keymap() {
+        let rows: Vec<_> = keymap_bindings(LEGACY_KEYMAP).into_iter().filter(|binding| binding.context != "input").collect();
+        let keymap = gpui_keymap(LEGACY_KEYMAP);
+        let commands = mc_shell::keyplace::screen_commands_in(&keymap, &rows, context_action);
+        let find = |context: &str, name: &str| commands.iter().find(|c| c.context == context && c.name == name);
+        assert!(find("editor", "DeleteToHome").is_none(), "legacy не прив'язує DeleteToHome");
+        let up = find("viewer", "Up").expect("viewer Up");
+        assert!(up.key.as_deref().is_some_and(|key| !key.contains(';')), "{:?}", up.key);
+        let source = "[editor]\nDeleteToHome = Ctl-Sht-BkSp\n";
+        let rows = keymap_bindings(source);
+        let commands = mc_shell::keyplace::screen_commands_in(&gpui_keymap(source), &rows, context_action);
+        assert_eq!(commands.iter().map(|c| (c.name.as_str(), c.key.as_deref())).collect::<Vec<_>>(), vec![("DeleteToHome", Some("Ctl-Sht-BkSp"))]);
+    }
+
+    /// SPEC key-place KP-4.1, R-69: фізична F13 — та сама команда, що
+    /// Sht-F3, а напис — Sht-F3.
+    #[test]
+    fn f13_як_sht_f3() {
+        let keymap = gpui_keymap(LEGACY_KEYMAP);
+        for (physical, written) in [("f13", "shift-f3"), ("f16", "shift-f6"), ("f20", "shift-f10")] {
+            let name = |key: &str| mc_shell::keyplace::command_name_in(&keymap, &gpui::Keystroke::parse(key).unwrap(), &place("filemanager"));
+            assert_eq!(name(physical), name(written), "{physical}");
+            assert!(name(physical).is_some(), "{physical}");
+        }
+        assert_eq!(mc_shell::keyplace::key_in(&keymap, &mc_shell::ViewRaw, &place("filemanager")).as_deref(), Some("Sht-F3"));
+    }
+
+    /// MK-2.4: у кожному місці вікна Ctl-Ins, Sht-Del і Sht-Ins першими
+    /// ведуть у три команди буфера обміну, хоч би якою назвою MC їх
+    /// прив'язано; Ctl-c програмі в терміналі — сигнал, а не копіювання
+    /// (DR-451), а в Prompt — копіювання.
+    #[test]
+    fn буфер_обміну_в_кожному_місці() {
+        let stacks: &[&[&str]] = &[
+            &["zmc", "code", "filemanager", "prompt"],
+            &["zmc", "code", "filemanager", "prompt", "question"],
+            &["zmc", "code", "filemanager"],
+            &["zmc", "shell", "runs", "prompt"],
+            &["zmc", "shell", "shellterm", "prompt"],
+            &["zmc", "shell", "shellterm"],
+            &["zmc", "shell", "terminal"],
+            &["zmc", "code", "editor"],
+            &["zmc", "code", "viewer"],
+            &["zmc", "code", "diffviewer"],
+            &["zmc", "dialog"],
+            &["zmc", "mcmenu"],
+        ];
+        let short = |name: &String| name.rsplit("::").next().unwrap_or(name).to_string();
+        for (keymap, source) in KEYMAPS {
+            for stack in stacks {
+                for (key, want) in [("ctrl-insert", "ClipboardCopy"), ("shift-delete", "ClipboardCut"), ("shift-insert", "ClipboardPaste")] {
+                    let first = chain_actions(source, stack, key).first().map(short);
+                    assert_eq!(first.as_deref(), Some(want), "{keymap} {stack:?} {key}");
+                }
+            }
+            for stack in [&["zmc", "shell", "terminal"][..], &["zmc", "shell", "shellterm"]] {
+                assert!(!chain_actions(source, stack, "ctrl-c").iter().any(|name| short(name) == "ClipboardCopy"), "{keymap} {stack:?}");
+            }
+            for stack in [&["zmc", "shell", "runs", "prompt"][..], &["zmc", "shell", "shellterm", "prompt"]] {
+                assert_eq!(chain_actions(source, stack, "ctrl-c").first().map(short).as_deref(), Some("ClipboardCopy"), "{keymap} {stack:?}");
+            }
+        }
     }
 
     /// SL-5.10, SL-17.1, R-100: хто бере Enter, Tab і Esc, вирішує
@@ -1029,7 +1379,7 @@ mod tests {
     /// нічого не міняє.
     #[test]
     fn ланцюг_клавіш_не_залежить_від_порядку_розділів() {
-        let reversed = reversed_sections(DEFAULT_KEYMAP);
+        let reversed = reversed_sections(LEGACY_KEYMAP);
         let cases: &[(&[&str], &str, &[&str])] = &[
             (&["zmc", "code", "filemanager", "prompt"], "enter", &["CommandRun", "Enter"]),
             (&["zmc", "code", "filemanager", "prompt", "question"], "enter", &["AnswerQuestion", "CommandRun", "Enter"]),
@@ -1037,7 +1387,7 @@ mod tests {
             (&["zmc", "shell", "runs", "prompt"], "enter", &["CommandRun"]),
             (&["zmc", "code", "filemanager", "prompt", "quicksearch"], "escape", &["DialogCancel"]),
         ];
-        for source in [DEFAULT_KEYMAP, reversed.as_str()] {
+        for source in [LEGACY_KEYMAP, reversed.as_str()] {
             for (stack, key, expected) in cases {
                 let actions = chain_actions(source, stack, key);
                 let names: Vec<&str> = actions.iter().map(|name| name.rsplit("::").next().unwrap_or(name)).collect();
@@ -1051,8 +1401,61 @@ mod tests {
         }
     }
 
-    /// Кожна команда реєстру, що має форму клавіші, має й дію: виклик через
-    /// протокол без аргументів іде тим самим шляхом, що клавіша (CM-1.4).
+    /// SPEC first-stage-edit FS-2.2: команда редактора без класу валить
+    /// тест, а не мовчки стає правкою; одна дія GPUI — один клас. Дія — з
+    /// даними: різні рухи `MarkMove` — різні дії й можуть мати різні класи
+    /// (action-scope AS-2.1).
+    #[test]
+    fn команди_реєстру_мають_клас_першого_етапу() {
+        let mut seen: Vec<(Box<dyn gpui::Action>, mc_shell::StageClass, String)> = Vec::new();
+        let mut check = |command: &str, action: Option<Box<dyn gpui::Action>>, class: Option<mc_shell::StageClass>| {
+            let Some(action) = action else { return };
+            let Some(class) = class else { panic!("{command}: нема класу першого етапу (FS-2.2)") };
+            if let Some((_, known, by)) = seen.iter().find(|(known, _, _)| known.partial_eq(action.as_ref()))
+                && *known != class
+            {
+                panic!("{} — {command}: {class:?}, а {by}: {known:?}", action.name());
+            }
+            seen.push((action, class, command.to_string()));
+        };
+        for command in action_names() {
+            check(command, action_for(command), Some(mc_shell::global_command_class(command)));
+        }
+        for command in editor_commands() {
+            check(command, editor_action(command), mc_shell::editor_command_class(command));
+        }
+        let classes = stage_classes();
+        let down = editor_action("MarkDown").unwrap();
+        let end = editor_action("MarkToFileEnd").unwrap();
+        assert_eq!(down.name(), end.name());
+        assert_eq!(classes.of(down.as_ref()), mc_shell::StageClass::Move(mc_shell::Scope::Piece));
+        assert_eq!(classes.of(end.as_ref()), mc_shell::StageClass::Whole);
+    }
+
+    /// Дія, що доходить до редактора першого етапу з меню чи з клавіші
+    /// keymap пакета, є в таблиці класів, а не падає в типовий клас
+    /// (action-scope AS-2.3, R-96, R-392): пункт меню не несе дії повз
+    /// реєстр.
+    #[test]
+    fn дії_редактора_мають_клас_з_таблиці() {
+        let classes = stage_classes();
+        for action in mc_shell::editor_menu_actions() {
+            assert!(classes.known(action.as_ref()).is_some(), "пункт меню: {} {action:?}", action.name());
+        }
+        for keymap in [include_str!("../assets/keymaps/legacy.keymap"), include_str!("../assets/keymaps/zmcergo.keymap")] {
+            let mut layers = 0;
+            for binding in mc_keymap::parse(keymap).bindings {
+                if binding.context != "editor" && binding.context != "code || shell" || binding.command == "None" {
+                    continue;
+                }
+                layers += usize::from(binding.context == "code || shell");
+                let Some(action) = context_action("editor", &binding.command) else { continue };
+                assert!(classes.known(action.as_ref()).is_some(), "[{}] {}: {}", binding.context, binding.command, action.name());
+            }
+            assert!(layers > 0, "розділ переходів не знайдено");
+        }
+    }
+
     #[test]
     fn команди_реєстру_мають_дію() {
         let missing: Vec<String> = mc_cmd::registry::builtin()
@@ -1069,53 +1472,46 @@ mod tests {
     fn команди_keymap_є_в_реєстрі() {
         let names: std::collections::HashSet<String> =
             mc_cmd::registry::builtin().into_iter().map(|spec| spec.name).collect();
-        let mut context = String::new();
         let mut missing = Vec::new();
-        for line in DEFAULT_KEYMAP.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                context = name.to_string();
-                continue;
-            }
-            if context != "filemanager" {
-                continue;
-            }
-            if let Some((command, _)) = line.split_once('=')
-                && !names.contains(command.trim())
-            {
-                missing.push(command.trim().to_string());
+        for (_, source) in KEYMAPS {
+            for binding in keymap_bindings(source) {
+                if binding.context == "filemanager" && !names.contains(&binding.command) && !missing.contains(&binding.command) {
+                    missing.push(binding.command);
+                }
             }
         }
         assert!(missing.is_empty(), "{missing:?}");
     }
 
-    /// Кожна клавіша вбудованого keymap перекладається і розбирається GPUI:
-    /// інакше прив'язка мовчки відпадає (так було з `ctrl-\\` для hotlist).
+    /// Кожна клавіша обох keymap записана правильно (PRD §7.4) і розбирається
+    /// GPUI, а кожна команда має дію: інакше прив'язка мовчки відпадає (так
+    /// було з `ctrl-\\` для hotlist).
     #[test]
     fn усі_клавіші_keymap_розбираються() {
         let mut bad = Vec::new();
-        let mut context = String::new();
-        for line in DEFAULT_KEYMAP.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                context = name.to_string();
-                continue;
-            }
-            let Some((command, keys)) = line.split_once('=') else {
-                continue;
-            };
-            for key in keys.split(';').map(str::trim).filter(|k| !k.is_empty()) {
-                let parsed = mc_keymap::translate(key).filter(|k| {
-                    k.split_whitespace()
-                        .all(|chord| gpui::Keystroke::parse(chord).is_ok())
-                });
-                if parsed.is_none() {
-                    bad.push(format!("[{context}] {} = {key}", command.trim()));
+        for (name, source) in KEYMAPS {
+            // Попередження розбору — неправильний запис клавіші чи рядок.
+            let (keymap, warnings) = mc_keymap::parse_with_warnings(source);
+            bad.extend(warnings.into_iter().map(|warning| format!("{name}: {warning}")));
+            for binding in keymap.bindings {
+                for key in &binding.keystrokes {
+                    if !key.split_whitespace().all(|chord| gpui::Keystroke::parse(chord).is_ok()) {
+                        bad.push(format!("{name} [{}] {} = {key}", binding.context, binding.command));
+                    }
+                    // Напис — той самий запис, що в keymap (K-13).
+                    if mc_keymap::translate(&mc_keymap::display(key)).as_deref() != Some(key.as_str()) {
+                        bad.push(format!("{name} [{}] {}: напис {} не вертається в {key}", binding.context, binding.command, mc_keymap::display(key)));
+                    }
                 }
-            }
-            let known = context_action(&context, command.trim()).is_some();
-            if !known {
-                bad.push(format!("[{context}] невідома команда {}", command.trim()));
+                // `[input]` — команди поля вводу, не дії GPUI (I-6.17).
+                let known = if binding.context == "input" {
+                    mc_shell::InputCommand::from_name(&binding.command).is_some()
+                } else {
+                    context_action(&binding.context, &binding.command).is_some()
+                };
+                if !known {
+                    bad.push(format!("{name} [{}] невідома команда {}", binding.context, binding.command));
+                }
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
@@ -1125,19 +1521,8 @@ mod tests {
     /// дефолтному keymap або свідомо без неї.
     #[test]
     fn кожна_дія_має_бінд() {
-        let keymap_commands: std::collections::HashSet<&str> = {
-            let mut set = std::collections::HashSet::new();
-            for line in DEFAULT_KEYMAP.lines() {
-                let line = line.split('#').next().unwrap_or("").trim();
-                if line.is_empty() || line.starts_with('[') {
-                    continue;
-                }
-                if let Some((cmd, _)) = line.split_once('=') {
-                    set.insert(cmd.trim());
-                }
-            }
-            set
-        };
+        let keymap_commands: std::collections::HashSet<String> =
+            keymap_bindings(LEGACY_KEYMAP).into_iter().map(|binding| binding.command).collect();
 
         // Дії, що свідомо не мають клавіші в дефолтному keymap: діалоги
         // конфліктів і помилок (гарячі літери кнопок), Chmod/Chown кнопки,
@@ -1145,6 +1530,7 @@ mod tests {
         const EXEMPT: &[&str] = &[
             "About",
             "MainLogPrev",
+            "CommandRunNewShell",
             "MainLogNext",
             "MainLogView",
             "MainLogSearch",
@@ -1192,6 +1578,13 @@ mod tests {
             "PanelListing",
             "ScrollHome",
             "ScrollEnd",
+            // Покинута сесія — аварійний стан: список з'являється сам (DR-518).
+            "SessionList",
+            // Ctl-z на Run — програмі; на панелі ведуть F1 і Ctl-o (DR-524).
+            "RunToPanels",
+            // У legacy ^C і ^Z програмі дають самі Ctl-c і Ctl-z (DR-525).
+            "TerminalInterrupt",
+            "TerminalSuspend",
             "SetupListingFormat",
             "SortByVersion",
             "SortNext",
@@ -1204,11 +1597,11 @@ mod tests {
         let missing: Vec<&str> = action_names()
             .iter()
             .copied()
-            .filter(|name| !keymap_commands.contains(name) && !EXEMPT.contains(name))
+            .filter(|name| !keymap_commands.contains(*name) && !EXEMPT.contains(name))
             .collect();
         assert!(
             missing.is_empty(),
-            "дії без бінда в default.keymap і без EXEMPT: {missing:?}"
+            "дії без бінда в keymap legacy і без EXEMPT: {missing:?}"
         );
     }
 }

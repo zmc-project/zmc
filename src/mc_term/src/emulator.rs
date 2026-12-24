@@ -177,6 +177,13 @@ pub struct Mark {
     pub kind: MarkKind,
     /// Код виходу — лише для `D` з кодом.
     pub exit: Option<i32>,
+    /// Параметр `zmc=<ключ>`: так свої мітки ставить Shell ZMC, а мітки
+    /// програми в тому самому терміналі (fish, starship) ключа не мають (R-10).
+    pub key: Option<String>,
+    /// Параметр `n=<номер>` мітки `B` Shell ZMC: номер запрошення, який bash
+    /// рахує, розкриваючи `PS1`. Заново надруковане запрошення має новий
+    /// номер, перемальовування рядка readline — той самий (SL-3.3).
+    pub prompt: Option<u64>,
     /// Курсор на екрані в мить мітки.
     pub row: usize,
     pub col: usize,
@@ -298,6 +305,21 @@ pub trait Emulator {
     /// Логічні рядки основного екрана й прокрутки, клітинками; номер, якого
     /// вже нема, — `Gone`. На альтернативному екрані — порожньо.
     fn lines(&self, from: LineNo, count: usize) -> Result<Vec<Vec<Cell>>, Gone>;
+    /// Усі логічні рядки основного екрана й прокрутки, і тоді, коли
+    /// емулятор зараз на альтернативному: кінцевий запис Run (SH-9.3, R-08).
+    /// Живим запитам — `lines`, де на альтернативному екрані порожньо.
+    fn final_lines(&self) -> Vec<Vec<Cell>> {
+        let first = self.first_line();
+        self.lines(first, (self.end_line().0 - first.0) as usize).unwrap_or_default()
+    }
+
+    /// Непорожніх рядків самого основного екрана — рядків сітки, без
+    /// прокрутки над ним (SH-9.3 «екран заповнений», doc-line DL-1.1, R-57).
+    /// Емулятор без сітки — непорожні серед останніх `rows` логічних рядків.
+    fn filled_rows(&self) -> usize {
+        let rows = self.view().rows;
+        self.final_lines().iter().rev().take(rows).filter(|cells| cells.iter().any(|cell| !cell.c.is_whitespace())).count()
+    }
     /// Перший номер, що є.
     fn first_line(&self) -> LineNo;
     /// Номер за останнім.

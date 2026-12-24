@@ -709,6 +709,19 @@ pub fn on_cell_down(
     metrics: &TextMetrics,
     click: impl Fn(usize, usize, &gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    on_cell_select(element, metrics, click, None)
+}
+
+/// `on_cell_down` для елемента з власним виділенням (поле вводу, Prompt):
+/// протягування в ньому розпізнає вікно й віддає позначене за міткою
+/// `select` (`screen::record_drag_select`, I-4.17e); клік приходить сюди,
+/// лише коли миша не зрушила.
+pub fn on_cell_select(
+    element: impl IntoElement,
+    metrics: &TextMetrics,
+    click: impl Fn(usize, usize, &gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    select: Option<u64>,
+) -> AnyElement {
     let origin = std::rc::Rc::new(std::cell::Cell::new(gpui::Point::<Pixels>::default()));
     let placed = origin.clone();
     let (cell, line) = (metrics.cell_width, metrics.line_height);
@@ -716,6 +729,7 @@ pub fn on_cell_down(
         .relative()
         .flex_none()
         .child(element)
+        .when_some(select, |el, tag| el.child(crate::screen::record_drag_select(tag)))
         .child(
             gpui::canvas(move |bounds, _, _| placed.set(bounds.origin), |_, _, _, _| {})
                 .absolute()
@@ -827,25 +841,99 @@ pub fn button_row_at(
 thread_local! {
     /// `kill_buffer` MC: спільний для всіх полів вводу.
     static KILL_BUFFER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Клавіші команд правки поля з розділу `[input]` робочого keymap
+    /// (I-6.17): поля діалогів і Prompt беруть їх звідси, а не з коду.
+    static INPUT_KEYS: std::cell::RefCell<Vec<(Keystroke, InputCommand)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Команда правки поля вводу з розділу `[input]` keymap (I-6.17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputCommand {
+    /// Слово ліворуч (`back_kill_word` MC).
+    DeleteToWordBegin,
+    /// Слово праворуч (`kill_word` MC).
+    DeleteToWordEnd,
+    /// Від початку рядка до курсора.
+    DeleteToHome,
+    /// Від курсора до кінця рядка — у спільний `kill_buffer` (`kill_line` MC).
+    DeleteToEnd,
+    /// Увесь рядок.
+    DeleteLine,
+    /// Рух клавішами MC з модифікаторами (`Ctl-a`, `Alt-b` тощо); стрілки,
+    /// Home, End і Ctl-←/→ поле знає саме.
+    Home,
+    End,
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    /// Знак ліворуч / під курсором (`Ctl-h`, `Ctl-d` MC).
+    Backspace,
+    Delete,
+    /// Вставити з kill buffer (`Ctl-y` MC); без клавіші kill buffer
+    /// недосяжний (`zmcergo`, DR-526).
+    Yank,
+}
+
+impl InputCommand {
+    /// Команда за ім'ям рядка keymap.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "DeleteToWordBegin" => Self::DeleteToWordBegin,
+            "DeleteToWordEnd" => Self::DeleteToWordEnd,
+            "DeleteToHome" => Self::DeleteToHome,
+            "DeleteToEnd" => Self::DeleteToEnd,
+            "DeleteLine" => Self::DeleteLine,
+            "Home" => Self::Home,
+            "End" => Self::End,
+            "Left" => Self::Left,
+            "Right" => Self::Right,
+            "WordLeft" => Self::WordLeft,
+            "WordRight" => Self::WordRight,
+            "Backspace" => Self::Backspace,
+            "Delete" => Self::Delete,
+            "Yank" => Self::Yank,
+            _ => return None,
+        })
+    }
+}
+
+/// Ставить клавіші `[input]` робочого keymap (запис GPUI, `ctrl-backspace`);
+/// нерозібрана клавіша пропускається.
+pub fn set_input_keys(keys: Vec<(String, InputCommand)>) {
+    let parsed = keys.into_iter().filter_map(|(key, command)| Some((Keystroke::parse(&key).ok()?, command))).collect();
+    INPUT_KEYS.with(|k| *k.borrow_mut() = parsed);
+}
+
+/// Команда `[input]` на цю клавішу, якщо є.
+pub fn input_command(keystroke: &Keystroke) -> Option<InputCommand> {
+    INPUT_KEYS.with(|k| {
+        k.borrow().iter().find(|(key, _)| key.key == keystroke.key && key.modifiers == keystroke.modifiers).map(|(_, command)| *command)
+    })
+}
+
+/// Перша клавіша команди `[input]` у таблиці поля (SPEC key-place KP-1.4).
+pub fn input_key(command: InputCommand) -> Option<Keystroke> {
+    INPUT_KEYS.with(|k| k.borrow().iter().find(|(_, known)| *known == command).map(|(key, _)| key.clone()))
 }
 
 /// Однорядкове поле вводу (I-7.8 без IME — це окремий крок).
 /// Правка рядка readline для Prompt (B-120): [`Input::readline`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Readline {
-    /// Ctrl+W.
+    /// Ctl-w.
     UnixWordRubout,
-    /// Ctrl+U.
+    /// Ctl-u.
     UnixLineDiscard,
-    /// Ctrl+T.
+    /// Ctl-t.
     TransposeChars,
-    /// Alt+T.
+    /// Alt-t.
     TransposeWords,
-    /// Alt+U.
+    /// Alt-u.
     UpcaseWord,
-    /// Alt+L.
+    /// Alt-l.
     DowncaseWord,
-    /// Alt+C.
+    /// Alt-c.
     CapitalizeWord,
 }
 
@@ -856,6 +944,9 @@ pub struct Input {
     width: usize,
     /// Перша видима позиція (`term_first_shown` MC); на межі графеми.
     first_shown: std::cell::Cell<ByteCol>,
+    /// Ширина, з якою поле малювали востаннє: клік знає, чи він на кнопці
+    /// історії (R-158).
+    shown_width: std::cell::Cell<usize>,
     /// Поле ще не чіпали (`in->first` MC): перший набраний знак або Delete
     /// замінюють увесь текст, будь-яка інша клавіша цей стан знімає.
     first: bool,
@@ -863,6 +954,11 @@ pub struct Input {
     masked: bool,
     /// Історія поля (`in->history` MC); `None` — поле без історії.
     history: Option<FieldHistory>,
+    /// Позначене: відрізок від `.0` до `.1`, окремий від курсора, як блок
+    /// редактора (I-4.17c, DR-455). Sht-стрілки тягнуть кінець, на якому
+    /// стоїть курсор, і курсор з ним; протягування мишею позначає, не
+    /// рушаючи курсора.
+    mark: Option<(ByteCol, ByteCol)>,
 }
 
 /// Історія поля вводу (`WInput.history`, B-019): назва, записи від старих
@@ -887,10 +983,65 @@ impl Input {
             value,
             width,
             first_shown: Default::default(),
+            shown_width: Default::default(),
             first: true,
             masked: false,
             history: None,
+            mark: None,
         }
+    }
+
+    /// Позначене (`input_eval_marks`): від меншої позиції до більшої;
+    /// порожнє — нема.
+    pub fn marked(&self) -> Option<(ByteCol, ByteCol)> {
+        let (from, to) = self.mark?;
+        let (from, to) = (self.value.clip(from.get()), self.value.clip(to.get()));
+        (from != to).then(|| (from.min(to), from.max(to)))
+    }
+
+    /// Текст позначеного — для явного копіювання. Масковане поле (пароль)
+    /// тексту не віддає: у буфер обміну він не потрапляє (C-263, MK-1.5).
+    pub fn marked_text(&self) -> Option<String> {
+        if self.masked {
+            return None;
+        }
+        let (first, last) = self.marked()?;
+        Some(self.value.part(first..last).to_string())
+    }
+
+    /// Вирізати позначене (Sht-Del): текст іде викликачеві; у маскованому
+    /// полі — нічого, і позначене лишається.
+    pub fn cut_marked(&mut self) -> Option<String> {
+        let text = self.marked_text()?;
+        self.delete_marked();
+        self.first = false;
+        Some(text)
+    }
+
+    /// Зняти позначене: нове виділення деінде знімає попереднє (I-4.17b).
+    pub fn unmark(&mut self) {
+        self.mark = None;
+    }
+
+    /// Стерти позначене (`delete_region`); `false` — нічого не позначено.
+    fn delete_marked(&mut self) -> bool {
+        let Some((first, last)) = self.marked() else {
+            self.mark = None;
+            return false;
+        };
+        self.delete_between(first, last);
+        self.mark = None;
+        true
+    }
+
+    /// Протягування мишею (I-4.17e): позначене — від знака в колонці `from`
+    /// видимої частини поля до знака в колонці `to`; курсор стоїть, бо
+    /// протягування — не клік.
+    pub fn mark_columns(&mut self, from: usize, to: usize) {
+        let first = self.value.clip(self.first_shown.get().get());
+        let at = |column| self.value.floor_grapheme(self.at_shown_col(first, column));
+        self.mark = Some((at(from), at(to)));
+        self.first = false;
     }
 
     /// Поле з історією `name` (назва — дослівно з MC: `mc.fm.mkdir`, `name`,
@@ -937,7 +1088,7 @@ impl Input {
         self.history.as_ref().map_or(&[], |h| h.entries.as_slice())
     }
 
-    /// Запис історії, що зараз у полі після Alt+P / Alt+N (`history.current`).
+    /// Запис історії, що зараз у полі після Alt-p / Alt-n (`history.current`).
     pub fn history_pos(&self) -> Option<usize> {
         self.history.as_ref().and_then(|h| h.pos)
     }
@@ -946,10 +1097,11 @@ impl Input {
     /// нема кнопки; на набраному — `^`, на найстаршому — `v`, між ними — `|`.
     pub fn history_button(&self) -> Option<char> {
         let history = self.history.as_ref().filter(|h| !h.entries.is_empty() && !self.masked)?;
-        // Як MC: спершу «далі нема» (`^`), потім «назад нема» (`v`).
+        // Як MC і Prompt (`draw_history_button`): найновіший запис — набраний
+        // текст (`^`), найстаріший — `v`, решта, і найновіший справжній, — `|`
+        // (R-219).
         Some(match history.pos {
             None => '^',
-            Some(pos) if pos + 1 >= history.entries.len() => '^',
             Some(0) => 'v',
             Some(_) => '|',
         })
@@ -999,7 +1151,7 @@ impl Input {
         true
     }
 
-    /// Запис, вибраний у списку історії (Alt+H).
+    /// Запис, вибраний у списку історії (Alt-h).
     pub fn set_from_history(&mut self, value: impl Into<String>) {
         if let Some(history) = self.history.as_mut() {
             history.pos = None;
@@ -1012,6 +1164,7 @@ impl Input {
         self.cursor = value.end();
         self.value = value;
         self.first = false;
+        self.mark = None;
     }
 
     /// Поле пароля: замість знаків — `*`.
@@ -1058,6 +1211,7 @@ impl Input {
         self.value = value.into();
         self.cursor = self.value.end();
         self.first = false;
+        self.mark = None;
     }
 
     /// Клік мишею в полі (`input_mouse_callback`): курсор стає на знак у
@@ -1065,10 +1219,9 @@ impl Input {
     /// далі знак не стирає текст.
     pub fn click(&mut self, column: usize) {
         self.first = false;
+        self.mark = None;
         let first = self.value.clip(self.first_shown.get().get());
-        let shown = self.value.after(first);
-        let at = shown.at_screen(mc_text::column::ScreenCol::new(column), 1).get();
-        self.cursor = self.value.floor_grapheme(self.value.clip(first.get() + at));
+        self.cursor = self.value.floor_grapheme(self.at_shown_col(first, column));
     }
 
     /// `forward_word` / `backward_word`: межа слова — пробіл або пунктуація.
@@ -1111,6 +1264,8 @@ impl Input {
     }
 
     fn insert_str(&mut self, text: &str) {
+        // Набране чи вставлене заміняє позначене (`insert_char`).
+        self.delete_marked();
         let at = self.cursor.get();
         self.value.insert_str(at, text);
         // Набраний комбінувальний знак зливається з попереднім у графему:
@@ -1145,6 +1300,38 @@ impl Input {
 
     /// Графема поля так, як її видно: недрукована — крапка
     /// (`str_term_substring`, `strutilutf8.c:493`), пароль — зірочка.
+    /// Ширина шматка поля так, як його малює `shown` (R-183): `↵` і `.`
+    /// замість керівних знаків — одне знакомісце, зірочка пароля — одне.
+    fn shown_width(&self, from: ByteCol, to: ByteCol) -> usize {
+        let text = self.value.as_str();
+        let mut at = from;
+        let mut width = 0;
+        while at < to {
+            let next = text.next_grapheme(at);
+            width += display_width(&self.shown(text.part(at..next)));
+            at = next;
+        }
+        width
+    }
+
+    /// Графема, що займає знакомісце `col` від позиції `from` за шириною
+    /// показу; за кінцем — кінець.
+    fn at_shown_col(&self, from: ByteCol, col: usize) -> ByteCol {
+        let text = self.value.as_str();
+        let mut at = from;
+        let mut width = 0;
+        while at < text.end() {
+            let next = text.next_grapheme(at);
+            let w = display_width(&self.shown(text.part(at..next)));
+            if width + w > col {
+                return at;
+            }
+            width += w;
+            at = next;
+        }
+        text.end()
+    }
+
     fn shown(&self, grapheme: &str) -> String {
         let first = grapheme.chars().next().unwrap_or(' ');
         if self.masked {
@@ -1172,9 +1359,9 @@ impl Input {
     }
 
     /// Правка рядка readline bash, якої нема в `[input]` MC (Prompt, B-120).
-    /// Слова Ctrl+W — до пробілу, як `unix-word-rubout`; решта — слова з
+    /// Слова Ctl-w — до пробілу, як `unix-word-rubout`; решта — слова з
     /// букв і цифр, як у readline. Вбите йде в той самий kill buffer, що
-    /// Ctrl+K. `false` — нічого не змінилось.
+    /// Ctl-k. `false` — нічого не змінилось.
     pub fn readline(&mut self, op: Readline) -> bool {
         let mut chars: Vec<char> = self.value.chars().collect();
         let len = chars.len();
@@ -1279,48 +1466,115 @@ impl Input {
         true
     }
 
-    /// Команди `[input]` MC з Ctrl і Alt (`input_execute_cmd`).
+    /// Ctl-←/→ — на слово, як у графічних програмах; решта клавіш з Ctl і
+    /// Alt — команди `[input]` keymap (I-6.17, `input_edit`).
     fn command_key(&mut self, keystroke: &Keystroke) -> bool {
         let m = &keystroke.modifiers;
-        let key = keystroke.key.as_str();
-        match (m.control, m.alt, key) {
-            (true, false, "a") | (false, true, "<") => self.cursor = self.value.start(),
-            (true, false, "e") | (false, true, ">") => self.cursor = self.value.end(),
-            (true, false, "b") | (false, true, "left") => self.cursor = self.value.prev_grapheme(self.cursor),
-            (true, false, "f") | (false, true, "right") => self.cursor = self.value.next_grapheme(self.cursor),
-            (true, false, "left") | (false, true, "b") => self.cursor = self.word_edge(false),
-            (true, false, "right") | (false, true, "f") => self.cursor = self.word_edge(true),
-            (true, false, "h") => self.delete_between(self.value.prev_grapheme(self.cursor), self.cursor),
-            (true, false, "d") => self.delete_between(self.cursor, self.value.next_grapheme(self.cursor)),
-            // `back_kill_word`, `kill_word`: без буфера обміну.
-            (false, true, "backspace") => {
-                let edge = self.word_edge(false);
-                self.delete_between(edge, self.cursor);
-            }
-            (false, true, "d") => {
-                let edge = self.word_edge(true);
-                self.delete_between(self.cursor, edge);
-            }
-            // `kill_line` у спільний `kill_buffer`, `yank` — з нього.
-            (true, false, "k") => {
-                let killed = self.value.split_off(self.cursor.get());
-                KILL_BUFFER.with(|b| *b.borrow_mut() = Some(killed));
-            }
-            (true, false, "y") => {
-                if let Some(text) = KILL_BUFFER.with(|b| b.borrow().clone()) {
-                    self.insert_str(&text);
-                }
-            }
+        match (m.control && !m.alt, keystroke.key.as_str()) {
+            (true, "left") => self.cursor = self.word_edge(false),
+            (true, "right") => self.cursor = self.word_edge(true),
             _ => return false,
         }
         self.first = false;
         true
     }
 
+    /// Позначення (`[input]` MC: MarkLeft, MarkRight, MarkToWordBegin,
+    /// MarkToWordEnd, MarkToHome, MarkToEnd): Sht-←/→, Ctl-Sht-←/→,
+    /// Sht-Home/End. Позначене — від місця, де почали, до курсора.
+    fn mark_key(&mut self, keystroke: &Keystroke) -> bool {
+        let m = &keystroke.modifiers;
+        if !m.shift || m.alt || m.platform {
+            return false;
+        }
+        let to = match (m.control, keystroke.key.as_str()) {
+            (false, "left") => self.value.prev_grapheme(self.cursor),
+            (false, "right") => self.value.next_grapheme(self.cursor),
+            (true, "left") => self.word_edge(false),
+            (true, "right") => self.word_edge(true),
+            (false, "home") => self.value.start(),
+            (false, "end") => self.value.end(),
+            _ => return false,
+        };
+        // Кінець, на якому стоїть курсор, іде з ним; курсор поза позначеним
+        // — нове позначене від курсора.
+        self.mark = match self.marked() {
+            Some((first, _)) if first == self.cursor => self.marked().map(|(_, last)| (last, to)),
+            Some((_, last)) if last == self.cursor => self.marked().map(|(first, _)| (first, to)),
+            _ => Some((self.cursor, to)),
+        };
+        self.cursor = to;
+        self.first = false;
+        true
+    }
+
+    /// Команда `[input]` (I-6.17): слова й рядок стираються без буфера
+    /// обміну, до кінця — у спільний `kill_buffer`, як `kill_line` MC.
+    pub fn input_edit(&mut self, command: InputCommand) {
+        match command {
+            InputCommand::Home => self.cursor = self.value.start(),
+            InputCommand::End => self.cursor = self.value.end(),
+            InputCommand::Left => self.cursor = self.value.prev_grapheme(self.cursor),
+            InputCommand::Right => self.cursor = self.value.next_grapheme(self.cursor),
+            InputCommand::WordLeft => self.cursor = self.word_edge(false),
+            InputCommand::WordRight => self.cursor = self.word_edge(true),
+            InputCommand::Backspace => {
+                if !self.delete_marked() {
+                    self.delete_between(self.value.prev_grapheme(self.cursor), self.cursor);
+                }
+            }
+            InputCommand::Delete => {
+                if !self.delete_marked() {
+                    self.delete_between(self.cursor, self.value.next_grapheme(self.cursor));
+                }
+            }
+            InputCommand::Yank => {
+                if let Some(text) = KILL_BUFFER.with(|b| b.borrow().clone()) {
+                    self.insert_str(&text);
+                }
+            }
+            InputCommand::DeleteToWordBegin => self.delete_between(self.word_edge(false), self.cursor),
+            InputCommand::DeleteToWordEnd => self.delete_between(self.cursor, self.word_edge(true)),
+            InputCommand::DeleteToHome => self.delete_between(self.value.start(), self.cursor),
+            InputCommand::DeleteToEnd => {
+                let killed = self.value.split_off(self.cursor.get());
+                KILL_BUFFER.with(|b| *b.borrow_mut() = Some(killed));
+            }
+            InputCommand::DeleteLine => self.delete_between(self.value.start(), self.value.end()),
+        }
+        self.mark = None;
+        self.first = false;
+    }
+
     /// Обробляє натискання. Повертає `true`, якщо клавіша спожита.
     pub fn handle_key(&mut self, keystroke: &Keystroke) -> bool {
-        // Історія (`[input]` keymap MC): Alt+P, Ctrl+↓ — попереднє; Alt+N,
-        // Ctrl+↑ — наступне.
+        if self.mark_key(keystroke) {
+            return true;
+        }
+        if let Some(command) = input_command(keystroke) {
+            self.input_edit(command);
+            return true;
+        }
+        let key = keystroke.key.as_str();
+        // Backspace і Delete стирають позначене (`CK_BackSpace`, `CK_Delete`);
+        // знак його заміняє (`insert_str`); решта клавіш позначку знімає.
+        // Sht-Del — вирізання, команда вікна (`ClipboardCut`), а не правка
+        // поля: без команди позначене не стирається мовчки, повз буфер
+        // обміну (R-03).
+        if key == "delete" && keystroke.modifiers.shift {
+            return false;
+        }
+        let bare = !keystroke.modifiers.control && !keystroke.modifiers.alt && !keystroke.modifiers.platform;
+        if bare && matches!(key, "backspace" | "delete") && self.delete_marked() {
+            self.first = false;
+            return true;
+        }
+        let printable = bare && keystroke.key_char.as_deref().is_some_and(|c| c.chars().count() == 1 && !c.chars().any(char::is_control));
+        if !printable {
+            self.mark = None;
+        }
+        // Історія (`[input]` keymap MC): Alt-p, Ctl-↓ — попереднє; Alt-n,
+        // Ctl-↑ — наступне.
         if self.history.is_some() && !keystroke.modifiers.shift && !keystroke.modifiers.platform {
             let m = &keystroke.modifiers;
             match (m.alt && !m.control, m.control && !m.alt, keystroke.key.as_str()) {
@@ -1335,9 +1589,7 @@ impl Input {
         {
             return true;
         }
-        let key = keystroke.key.as_str();
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt
-            && !keystroke.modifiers.platform;
+        let plain = bare;
         // `in->first` (`input.c:1112`): знак і Delete на неторканому полі
         // спершу стирають увесь текст; решта клавіш лише знімає стан.
         if std::mem::take(&mut self.first) {
@@ -1402,12 +1654,13 @@ impl Input {
     fn visible_from(&self, field: usize) -> ByteCol {
         let text = self.value.as_str();
         let first = text.floor_grapheme(text.clip(self.first_shown.get().get()));
-        let cursor_col = text.before(self.cursor).width();
-        let first_col = text.before(first).width();
+        // Ширини — за показом (`shown`), а не за текстом (R-183).
+        let cursor_col = self.shown_width(text.start(), self.cursor);
+        let first_col = self.shown_width(text.start(), first);
         // Графема під курсором має влізти в поле повністю.
-        let cursor_width = text.part(self.cursor..text.next_grapheme(self.cursor)).width().max(1);
+        let cursor_width = self.shown_width(self.cursor, text.next_grapheme(self.cursor)).max(1);
         let first = if self.cursor < first || cursor_col + cursor_width > first_col + field {
-            text.at_screen(mc_text::column::ScreenCol::new(cursor_col.saturating_sub(field / 3)), 1)
+            self.at_shown_col(text.start(), cursor_col.saturating_sub(field / 3))
         } else {
             first
         };
@@ -1439,7 +1692,14 @@ impl Input {
         width: usize,
         focused: bool,
     ) -> AnyElement {
+        self.shown_width.set(width);
         self.render_field_with_history(style, metrics, width, self.history_button(), focused)
+    }
+
+    /// Клік у стовпці `column` — на кнопці історії поля, як його востаннє
+    /// намальовано.
+    pub fn clicked_history_button(&self, column: usize) -> bool {
+        self.on_history_button(column, self.shown_width.get())
     }
 
     /// Те саме з кнопкою історії ззовні (історія командного рядка — не
@@ -1474,25 +1734,62 @@ impl Input {
         let button = history.map(|c| format!("[{c}]")).unwrap_or_default();
         let field = width.saturating_sub(button.len()).max(1);
         let start = self.visible_from(field);
-        let text_before = self.shown_text(self.value.part(start..self.cursor));
-        let under = self.value.part(self.cursor..self.value.next_grapheme(self.cursor));
-        let at = self.shown_text(under);
-        let rest = self.shown_text(self.value.after(self.value.next_grapheme(self.cursor)));
-        let before = text_before.fit_width(field).to_string();
-        let left = field.saturating_sub(before.width());
-        let at = if at.width() <= left { at } else { String::new() };
-        let after = pad_right(rest.fit_width(left.saturating_sub(at.width().max(1))), left.saturating_sub(at.width().max(1)));
+        // Позначене — інверсією, як `inputmark` MC (cyan;black проти
+        // black;cyan поля). Курсор без позначеного — теж інверсією клітинки;
+        // з позначеним — вузькою рискою на лівому краї своєї клітинки, бо
+        // друга інверсія на позначеному погасила б першу, і позначене
+        // виглядало б на знак коротшим чи довшим (курсор MC — курсор
+        // термінала, не колір клітинки).
+        let inverted = Style::new(style.bg, style.fg);
+        let marked = self.marked();
+        let text_all = self.value.as_str();
+        // Шматок: текст, кольори і чи стоїть на його лівому краї риска курсора.
+        let mut runs: Vec<(String, Style, bool)> = Vec::new();
+        let mut push = |piece: &str, piece_style: Style, bar: bool| match runs.last_mut() {
+            Some((run, run_style, _)) if *run_style == piece_style && !bar => run.push_str(piece),
+            _ => runs.push((piece.to_string(), piece_style, bar)),
+        };
+        let (mut at, mut used) = (start, 0usize);
+        while at < text_all.end() {
+            let next = text_all.next_grapheme(at);
+            let shown = self.shown(text_all.part(at..next));
+            let w = shown.width();
+            if used + w > field {
+                break;
+            }
+            let in_mark = marked.is_some_and(|(first, last)| at >= first && at < last);
+            let cursor = at == self.cursor;
+            let inverted_cell = if marked.is_some() { in_mark } else { cursor };
+            push(&shown, if inverted_cell { inverted } else { style }, cursor && marked.is_some());
+            used += w;
+            at = next;
+        }
+        if self.cursor == text_all.end() && used < field {
+            match marked {
+                Some(_) => push(" ", style, true),
+                None => push(" ", inverted, false),
+            }
+            used += 1;
+        }
+        push(&" ".repeat(field.saturating_sub(used)), style, false);
 
         div()
             .flex()
             .w(metrics.width_of(width))
-            .child(text(before, style, metrics))
-            .child(text(
-                if at.is_empty() { " ".to_string() } else { at },
-                Style::new(style.bg, style.fg),
-                metrics,
-            ))
-            .child(text(after, style, metrics))
+            .children(runs.into_iter().map(|(piece, piece_style, bar)| {
+                let cell = text(piece, piece_style, metrics);
+                if !bar {
+                    return cell;
+                }
+                // Риска кольором тексту цієї клітинки — видно і на
+                // позначеному, і поза ним.
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(cell)
+                    .child(div().absolute().top_0().left_0().w(px(2.)).h(metrics.line_height).bg(piece_style.fg))
+                    .into_any_element()
+            }))
             .when(!button.is_empty(), |row| row.child(text(button, style, metrics)))
             .into_any_element()
     }
@@ -1583,6 +1880,33 @@ mod tests {
         let field = |text: &str| Input::new(text, 10).with_history("h", Vec::new()).history_as(cut);
         assert_eq!(field("u:secret").history_entry(), Some(("h", "u".into())));
         assert_eq!(field("plain").history_entry(), None);
+    }
+
+    /// Команди `[input]` keymap (I-6.17): клавіша з таблиці — команда поля,
+    /// без неї Ctl-BkSp стирає знак, як BkSp.
+    #[test]
+    fn input_keymap_commands() {
+        let at = |cursor: usize, key: &str| {
+            let mut input = Input::new("", 80);
+            input.set_value_at("one two three", cursor);
+            let taken = input.handle_key(&Keystroke::parse(key).unwrap());
+            (taken, input.value().to_string(), input.cursor())
+        };
+        set_input_keys(Vec::new());
+        assert_eq!(at(7, "ctrl-backspace").1, "one tw three");
+        set_input_keys(vec![
+            ("ctrl-backspace".into(), InputCommand::DeleteToWordBegin),
+            ("ctrl-delete".into(), InputCommand::DeleteToWordEnd),
+            ("ctrl-shift-backspace".into(), InputCommand::DeleteToHome),
+            ("ctrl-shift-delete".into(), InputCommand::DeleteToEnd),
+            ("alt-delete".into(), InputCommand::DeleteLine),
+        ]);
+        assert_eq!(at(7, "ctrl-backspace"), (true, "one  three".into(), 4));
+        assert_eq!(at(3, "ctrl-delete"), (true, "one three".into(), 3));
+        assert_eq!(at(7, "ctrl-shift-backspace"), (true, " three".into(), 0));
+        assert_eq!(at(7, "ctrl-shift-delete"), (true, "one two".into(), 7));
+        assert_eq!(at(7, "alt-delete"), (true, String::new(), 0));
+        set_input_keys(Vec::new());
     }
 
     /// B-120: правка рядка readline.
@@ -1696,5 +2020,58 @@ mod tests {
         k.modifiers.control = true;
         assert!(!input.handle_key(&k));
         assert_eq!(input.value(), "");
+    }
+
+    /// Позначене в полі (`[input]` MC, B-189): Sht-стрілки позначають,
+    /// Backspace стирає позначене, знак його заміняє, стрілка знімає.
+    #[test]
+    fn позначене_в_полі() {
+        let key = |k: &str| Keystroke::parse(k).unwrap();
+        let mut input = Input::new("hello world", 40);
+        input.click(0);
+        assert!(input.handle_key(&key("ctrl-shift-right")));
+        assert_eq!(input.marked_text().as_deref(), Some("hello"));
+        assert!(input.handle_key(&key("backspace")));
+        assert_eq!(input.value(), " world");
+        assert!(input.handle_key(&key("shift-end")));
+        assert_eq!(input.marked_text().as_deref(), Some(" world"));
+        assert!(input.handle_key(&key("left")));
+        assert!(input.marked().is_none());
+        // Миша позначає, не рушаючи курсора (I-4.17e).
+        let cursor = input.cursor();
+        input.mark_columns(1, 3);
+        assert_eq!(input.marked_text().as_deref(), Some("wo"));
+        assert_eq!(input.cursor(), cursor);
+        let mut typed = key("x");
+        typed.key_char = Some("x".into());
+        assert!(input.handle_key(&typed));
+        assert_eq!(input.value(), " xrld");
+        input.mark_columns(2, 0);
+        assert_eq!(input.cut_marked().as_deref(), Some(" x"));
+        assert_eq!(input.value(), "rld");
+        // Sht-стрілка з курсора поза позначеним — нове позначене від курсора.
+        input.click(3);
+        input.mark_columns(0, 1);
+        assert!(input.handle_key(&key("shift-left")));
+        assert_eq!(input.marked_text().as_deref(), Some("d"));
+    }
+
+    /// Sht-Del без команди позначеного не стирає (R-03), масковане поле
+    /// позначеного тексту не віддає й не вирізає (MK-1.5, R-485).
+    #[test]
+    fn позначене_не_губиться_повз_буфер() {
+        let key = |k: &str| Keystroke::parse(k).unwrap();
+        let mut input = Input::new("hello", 40);
+        input.mark_columns(0, 2);
+        assert!(!input.handle_key(&key("shift-delete")));
+        assert_eq!(input.value(), "hello");
+        assert_eq!(input.marked_text().as_deref(), Some("he"));
+        let mut secret = Input::new("secret", 40).masked();
+        secret.mark_columns(0, 3);
+        assert_eq!(secret.marked_text(), None);
+        assert_eq!(secret.cut_marked(), None);
+        assert_eq!(secret.value(), "secret");
+        secret.unmark();
+        assert!(secret.marked().is_none());
     }
 }

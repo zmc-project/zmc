@@ -8,6 +8,8 @@
 /// на тому, що всі крейти мають одну версію — версію пакета.
 pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "-", env!("ZMC_SCHEMA"));
 
+include!("limit.rs");
+
 #[allow(clippy::all, unused, unsafe_op_in_unsafe_fn)]
 pub mod opsbox_capnp {
     include!("opsbox_capnp.rs");

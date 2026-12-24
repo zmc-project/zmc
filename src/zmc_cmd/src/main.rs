@@ -159,6 +159,11 @@ fn instances() -> Result<u8> {
     Ok(0)
 }
 
+include!("../../mc_proto/src/limit.rs");
+
+/// Статус відповіді «поганий запит» (CI-3.10).
+const BAD_REQUEST: u8 = 2;
+
 /// Один обмін: запит, відповідь.
 fn exchange(
     socket: &Path,
@@ -166,8 +171,6 @@ fn exchange(
     args: &[String],
     data: Option<&[u8]>,
 ) -> Result<(u8, String, Vec<String>)> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|err| Failure(NO_INSTANCE, format!("{}: {err}", socket.display())))?;
     let mut frame = Vec::new();
     for item in [VERSION, command].into_iter().chain(args.iter().map(String::as_str)) {
         if item.contains('\0') {
@@ -180,13 +183,26 @@ fn exchange(
     if let Some(data) = data {
         frame.extend_from_slice(data);
     }
+    // Запит понад межу Opsbox відмовить, не дочитавши, і запис урветься
+    // посередині: відмова — тут, тим самим статусом (CI-3.8, R-53).
+    if frame.len() > DATA_LIMIT {
+        return Err(Failure(BAD_REQUEST, format!("request too large: more than {DATA_LIMIT} bytes")));
+    }
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|err| Failure(NO_INSTANCE, format!("{}: {err}", socket.display())))?;
     let io_error = |err: io::Error| Failure(NO_INSTANCE, err.to_string());
-    stream.write_all(&frame).map_err(io_error)?;
-    stream.shutdown(std::net::Shutdown::Write).map_err(io_error)?;
+    // Запис урвався — Opsbox, можливо, уже відповів і закрив сокет: відповідь
+    // лежить у вхідному буфері, її читаємо (R-53).
+    let written = stream.write_all(&frame).and_then(|()| stream.shutdown(std::net::Shutdown::Write));
     let mut reader = BufReader::new(stream);
     let bad = || Failure(BAD_RESPONSE, "malformed response".into());
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(io_error)?;
+    match (reader.read_line(&mut line), written) {
+        (Ok(n), _) if n > 0 => {}
+        (_, Err(err)) => return Err(io_error(err)),
+        (Err(err), Ok(())) => return Err(io_error(err)),
+        (Ok(_), Ok(())) => {}
+    }
     let line = line.strip_suffix('\n').ok_or_else(bad)?;
     let (status, message) = line.split_once(' ').ok_or_else(bad)?;
     let status: u8 = status.parse().map_err(|_| bad())?;
@@ -345,9 +361,12 @@ fn read_stdin() -> Result<Vec<u8>> {
 /// (`sftp://…`, `ops://…`) — як є: це місце, а не ім'я в каталозі
 /// (codeReview261009 #20).
 fn absolute(cwd: &Path, path: &str) -> String {
-    if path.starts_with('/') || path.contains("://") {
+    if path.starts_with('/') || is_address(path) {
         path.to_string()
     } else {
         cwd.join(path).to_string_lossy().into_owned()
     }
 }
+
+// Наприкінці: файл несе свій модуль тестів.
+include!("../../mc_cmd/src/address.rs");

@@ -92,8 +92,11 @@ impl Calls {
         let calls = Rc::downgrade(self);
         spawn_local(async move {
             let answer: Answer = match reply.await {
-                // Обрив з'єднання вікна: виклик лишається в таблиці.
-                Err(_) => return,
+                // Обрив з'єднання вікна: виклик лишається в таблиці до
+                // повтору новому приймачу (PT-7.2); виняток приймача на
+                // живому з'єднанні — відповідь статусом 1 (CE-1.2, R-329).
+                Err(err) if mc_session::is_lost(&err) => return,
+                Err(err) => (Status::Failed as u8, err.to_string(), Vec::new(), Vec::new()),
                 Ok(reply) => match reply.get().and_then(|r| r.get_result()).and_then(|r| Ok(r.which()?)) {
                     Ok(mc_proto::opsbox_capnp::result::Ok(Ok(reply))) => {
                         let text = |t: capnp::text::Reader<'_>| t.to_string().unwrap_or_default();
@@ -142,7 +145,7 @@ impl Commands {
     /// Слухає `<каталог сокетів>/<pid Opsbox>-<сесія>.sock` (`0600`): так
     /// `zmc-cmd` знаходить і живі сесії, і процес, якому вони належать.
     /// `Get … local` копіює місця сам і віддає копію Run сесії, якому
-    /// належить процес виклику, чи сесії (TS-3.5).
+    /// належить процес виклику, чи сесії (TS-3.3).
     pub(crate) fn bind(state: &Rc<crate::session::SessionState>) -> std::io::Result<Self> {
         let session = state.id;
         let owner = Rc::downgrade(state);
@@ -229,13 +232,13 @@ async fn serve(stream: UnixStream, calls: std::rc::Weak<Calls>, session: std::rc
         return;
     }
     // Run сесії, якому належить процес виклику: копії `Get … local` — його
-    // (TS-3.5). Факт народжується тут і тут лишається.
+    // (TS-3.3). Факт народжується тут і тут лишається.
     let run = mc_paths::peer_pid(&stream).and_then(|pid| session.upgrade()?.runner.borrow().as_ref()?.run_of(pid));
     let Ok(read) = stream.try_clone() else {
         return;
     };
     // Запит читається блокуюче — у пулі потоків.
-    let request = smol::unblock(move || protocol::read_request(&mut BufReader::new(read), mc_cmd::registry::takes_data)).await;
+    let request = smol::unblock(move || protocol::read_request(&mut BufReader::new(read), mc_cmd::registry::takes_data, mc_proto::DATA_LIMIT)).await;
     let (status, message, items) = match request {
         Err((status, message)) => (status as u8, message, Vec::new()),
         Ok(request) => match call(&calls, request) {
@@ -277,7 +280,7 @@ fn call(calls: &std::rc::Weak<Calls>, request: protocol::Request) -> Option<ones
     Some(answered)
 }
 
-/// `Get … local` (TS-3.5): місця, які вікно назвало, — у локальні копії
+/// `Get … local` (TS-3.3): місця, які вікно назвало, — у локальні копії
 /// насосом; копія — Run, що кличе, поки він не скінчився, інакше сесії.
 /// Відповідь — шляхи копій у порядку запиту; перша невдача — `Failed` із
 /// «`{шлях}: {помилка}`».

@@ -7,18 +7,23 @@ use std::path::PathBuf;
 
 use futures::channel::mpsc::UnboundedSender;
 
+mod asker;
 mod compare;
 mod contract;
 mod delete;
 mod engine;
 mod mask;
 mod pace;
+mod target;
+mod trash;
+pub use asker::Tally;
 pub use compare::{Compared, compare};
 pub use contract::{Answer, FileInfo, Masks, Mode, Options, Overwrite, QUERY_NO_ANSWER, QueryKind, Recursive, Request};
 pub use delete::delete;
+pub use trash::trash;
 pub use engine::copy;
 use pace::Paced;
-pub use mask::{capture, rename as rename_by_mask, rename_by_regex, rename_with, substitute, valid_source};
+pub use mask::{capture, escape as escape_mask, is_wildcarded, rename as rename_by_mask, rename_by_regex, rename_with, substitute, unescape as unescape_mask, valid_source};
 
 /// Рішення користувача щодо помилки (F-3.15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +53,12 @@ pub enum Progress {
     Item { path: PathBuf, done: usize },
     /// Помилка на конкретному записі. У цьому кроці задача пропускає і йде далі.
     Failed { path: PathBuf, error: String },
-    /// Кінець: скільки помилок було і чи операцію перервано (Abort у
-    /// питанні чи Kill). «Перервано» вирішує рушій, а не вікно: так його
-    /// бачать і підсумок Opsbox, і вікно, і `zmc-cmd`, хоч би яке питання
-    /// людина перервала.
-    Finished { errors: usize, aborted: bool },
+    /// Кінець: скільки помилок було, чи операцію перервано (Abort у
+    /// питанні чи Kill) і чи якийсь запис свідомо пропущено (TA-5.3).
+    /// «Перервано» вирішує рушій, а не вікно: так його бачать і підсумок
+    /// Opsbox, і вікно, і `zmc-cmd`, хоч би яке питання людина перервала.
+    /// Пропуск помилкою не є — лише лишає позначки (SO-5.3).
+    Finished { errors: usize, aborted: bool, skipped: bool },
 }
 
 /// Керування задачею ззовні (I-12.15): перервати, пропустити поточний файл,

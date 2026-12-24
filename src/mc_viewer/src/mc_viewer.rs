@@ -11,8 +11,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 
+use mc_scroll::{Glide, Pace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -183,9 +185,13 @@ pub struct Viewer {
     /// Підсвітка синтаксису (B-021): вікно навколо видимого, без читання
     /// файла цілком.
     pub highlighter: Option<Highlighter>,
-    /// Кольори останнього вікна: `top`, довжина вікна й розмір файла —
+    /// Кольори довкола останнього вікна —
     /// кадр без прокрутки не розбирає текст знову.
-    syntax_cache: Option<(u64, usize, u64, std::rc::Rc<Vec<Option<u32>>>)>,
+    syntax_cache: Option<SyntaxCache>,
+    /// Показане відстає від місця (`top`) на лишок, у рядках екрана.
+    pub glide: Glide,
+    /// Крок, що зараз виконується, — зсув, а не перехід.
+    scrolled: bool,
     pages: Pages,
     /// Вміст файла без розміру (`/proc`, `/sys`: `st_size` 0,
     /// `mcview_set_datasource_vfs_pipe`) прочитано цілком: розмір не росте.
@@ -244,6 +250,8 @@ impl Viewer {
             binary,
             highlighter: None,
             syntax_cache: None,
+            glide: Glide::default(),
+            scrolled: false,
             pages,
             whole,
         }
@@ -359,6 +367,8 @@ impl Viewer {
     /// вони прийдуть.
     pub fn attempt(&mut self, step: &dyn Fn(&mut Self)) -> bool {
         let before = self.position();
+        let place = (self.top, self.row_start());
+        self.scrolled = false;
         self.pages.missed = false;
         self.pages.step_missed.clear();
         step(self);
@@ -369,6 +379,10 @@ impl Viewer {
             return false;
         }
         self.pages.pinned.clear();
+        // Перехід на назване місце показується одразу.
+        if !self.scrolled && place != (self.top, self.row_start()) {
+            self.glide.stop();
+        }
         true
     }
 
@@ -604,20 +618,30 @@ impl Viewer {
 
     /// Колір підсвітки кожного байта вікна `window` із зміщення `top`:
     /// підсвітці віддається ще й контекст перед ним, від початку рядка.
-    /// Порожньо — підсвітки нема (двійковий файл, інша сторінка, hex).
+    /// Порожньо — підсвітки нема (двійковий файл, hex).
     /// Кольори підсвітки вікна показу, що починається з байта `start`.
-    fn syntax_colors(&mut self, start: u64, window_len: usize) -> std::rc::Rc<Vec<Option<u32>>> {
-        if self.highlighter.is_none() || self.binary || !matches!(self.charset, Charset::Utf8) {
+    /// Кольори байтів вікна і де воно в них починається. Лічаться із запасом у
+    /// вікно по обидва боки: поки аркуш їде, їх не перелічують щокадру (GL-5.4).
+    fn syntax_colors(&mut self, start: u64, window_len: usize) -> (std::rc::Rc<Vec<Option<u32>>>, usize) {
+        if self.highlighter.is_none() || self.binary {
             return Default::default();
         }
-        if let Some((top, len, size, colors)) = &self.syntax_cache
-            && (*top, *len, *size) == (start, window_len, self.size)
+        if let Some(cache) = &self.syntax_cache
+            && cache.size == self.size
+            && cache.from <= start
+            && cache.from + cache.colors.len() as u64 >= start + window_len as u64
         {
-            return colors.clone();
+            return (cache.colors.clone(), (start - cache.from) as usize);
         }
-        let colors = std::rc::Rc::new(self.compute_syntax_colors(start, window_len));
-        self.syntax_cache = Some((start, window_len, self.size, colors.clone()));
-        colors
+        let mut from = start.saturating_sub(window_len as u64);
+        let mut len = self.read_at(from, (start - from) as usize + window_len * 2).len();
+        // Сторінки запасу ще не прийшли — саме вікно.
+        if from + (len as u64) < start + window_len as u64 {
+            (from, len) = (start, window_len);
+        }
+        let colors = std::rc::Rc::new(self.compute_syntax_colors(from, len));
+        self.syntax_cache = Some(SyntaxCache { from, size: self.size, colors: colors.clone() });
+        (colors, (start - from) as usize)
     }
 
     fn compute_syntax_colors(&mut self, start: u64, window_len: usize) -> Vec<Option<u32>> {
@@ -631,17 +655,23 @@ impl Viewer {
         }
         let before = (start - from) as usize;
         let bytes = self.read_at(from, before + window_len);
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default(),
-        };
+        // Текст для розбору — сторінкою переглядача, як його показано
+        // (I-18.9, FO-5.2, R-151): не UTF-8 теж фарбується, а кольори
+        // повертаються на байти файла через відповідність знаків байтам.
+        let (text, _, sources) = self.decode_attrs(&bytes);
+        // Показ малює керівні знаки крапками, а розборові потрібні самі рядки:
+        // без них коментар `//` тягнувся б до кінця вікна.
+        let text: String = text.chars().zip(&sources).map(|(c, &at)| if bytes[at] == b'\n' { '\n' } else { c }).collect();
+        let char_starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let source_of = |at: usize| sources.get(char_starts.partition_point(|&s| s < at)).copied().unwrap_or(bytes.len());
         let Some(highlighter) = &self.highlighter else {
             return Vec::new();
         };
         let mut colors = vec![None; window_len];
-        for (range, color) in highlighter(text) {
-            let start = range.start.max(before) - before;
-            let end = range.end.saturating_sub(before).min(window_len);
+        for (range, color) in highlighter(&text) {
+            let (range_start, range_end) = (source_of(range.start), source_of(range.end));
+            let start = range_start.max(before) - before;
+            let end = range_end.saturating_sub(before).min(window_len);
             if start < end {
                 colors[start..end].fill(Some(color));
             }
@@ -688,17 +718,41 @@ impl Viewer {
         self.marked_lines().into_iter().map(|line| line.text).collect()
     }
 
-    /// Рядки з позначкою знайденого й виглядом знаків.
+    /// Рядки з місця, з позначкою знайденого й виглядом знаків.
     pub fn marked_lines(&mut self) -> Vec<ViewLine> {
-        let (rows, columns) = (self.rows, self.columns);
-        match self.mode {
-            Mode::Ascii => self.ascii_lines(rows, columns),
+        let mut lines = self.shown_lines(0);
+        lines.truncate(self.rows);
+        lines
+    }
+
+    /// Рядки показаного: воно починається на `up` рядків вище за місце (мінус —
+    /// нижче); на рядок більше, ніж уміщує вікно. Кінець показаного (`dpy_end`),
+    /// за яким живуть відсоток і межа прокрутки, лічиться від місця (GL-5.4).
+    pub fn shown_lines(&mut self, up: i64) -> Vec<ViewLine> {
+        let (above, below) = (up.max(0) as usize, (-up).max(0) as usize);
+        let mut start = self.row_start();
+        if above > 0 {
+            let place = self.position();
+            self.pages.missed = false;
+            self.walk(-(above as isize));
+            // Сторінок над місцем нема — цей кадр показує саме місце.
+            if !self.pages.missed {
+                start = self.row_start();
+            }
+            self.set_position(place);
+        }
+        let above = if start == self.row_start() { 0 } else { above };
+        let (count, end) = (above + below + self.rows + 1, above + self.rows);
+        let mut lines = match self.mode {
+            Mode::Ascii => self.ascii_lines(start, count, end),
             Mode::Hex => self
-                .hex_lines(rows)
+                .hex_lines(start, count, end)
                 .into_iter()
                 .map(|text| ViewLine { text, found: None, attrs: Vec::new(), colors: Vec::new() })
                 .collect(),
-        }
+        };
+        lines.drain(..below.min(lines.len()));
+        lines
     }
 
     /// Знаки рядка `raw` з файлового зсуву `at`, що потрапили в знайдене.
@@ -714,18 +768,27 @@ impl Viewer {
         Some(chars(from)..chars(to))
     }
 
-    fn ascii_lines(&mut self, rows: usize, columns: usize) -> Vec<ViewLine> {
+    /// `rows` екранних рядків від байта `start` — початку екранного рядка; з них
+    /// вікно, що стоїть на місці, закінчується на `end`-му.
+    fn ascii_lines(&mut self, start: u64, rows: usize, end: usize) -> Vec<ViewLine> {
+        let columns = self.columns;
         // Читаємо із запасом: довгий рядок не має обриватись на межі вікна.
         // З переносом — від першого показаного екранного рядка: вікно сталого
         // розміру, хоч би як глибоко прокручено рядок (codeReview261011
         // R-13; R-01 другого кола).
-        let start = self.row_start();
-        let window = self.read_at(start, rows * columns.max(1) * 4 + 4096);
-        let syntax = self.syntax_colors(start, window.len());
+        // Без переносу рядок показується зі знакомісця `left`: прочитане мусить
+        // сягати його й екрана за ним, інакше Ctl-e чи знахідка далеко в довгому
+        // рядку дають порожній екран (R-92). Межа — та сама, що в пошуку
+        // початку рядка: її досягають і Ctl-e, і знахідка.
+        let screen = rows * columns.max(1) * 4 + 4096;
+        let want = if self.wrap { screen } else { (rows * (self.left + columns.max(1)) * 4 + 4096).clamp(screen, SCAN_LIMIT as usize) };
+        let window = self.read_at(start, want);
+        let (syntax, ahead) = self.syntax_colors(start, window.len());
         let mut out = Vec::with_capacity(rows);
         // Рядки ріжемо по байтах, щоб знати, де в файлі закінчився показаний
         // текст (`dpy_end` MC — з нього відсоток у рядку стану).
         let mut consumed = 0usize;
+        let mut shown = 0usize;
         let mut pieces = window.split(|&b| b == b'\n').peekable();
         while let Some(raw) = pieces.next() {
             if out.len() >= rows {
@@ -745,7 +808,7 @@ impl Viewer {
                         .iter()
                         .skip(from)
                         .take(len)
-                        .map(|s| syntax.get(consumed + s).copied().flatten())
+                        .map(|s| syntax.get(ahead + consumed + s).copied().flatten())
                         .collect()
                 }
             };
@@ -781,30 +844,46 @@ impl Viewer {
                 }
             } else {
                 // Без переносу — зі знакомісця `left` (`dpy_text_column`):
-                // лівий край, Ctrl+E і знайдене рахують знакомісця, а
+                // лівий край, Ctl-e і знайдене рахують знакомісця, а
                 // показ відкидає знаки, що їх займають (codeReview261009
                 // #24). Позначка, атрибути й кольори — у знаках рядка.
+                // Знак, що перетинає лівий край, пропускається, а його частину
+                // правіше за край займають пробіли (`ascii.c:672`): інакше
+                // рядок став би на знакомісце правіше (R-182).
                 let width = columns.max(1);
                 let skip = chars_before_column(line, self.left);
-                let shown = chunks(&line.chars().skip(skip).collect::<String>(), width)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
-                let len = shown.chars().count();
+                let before: usize = line.chars().take(skip).map(shown_width).sum();
+                let crossing = line.chars().nth(skip).map(shown_width).filter(|w| before + w > self.left && before < self.left);
+                let (skip, pad) = match crossing {
+                    Some(w) => (skip + 1, before + w - self.left),
+                    None => (skip, 0),
+                };
+                let padded = format!("{}{}", " ".repeat(pad), line.chars().skip(skip).collect::<String>());
+                let text = chunks(&padded, width).into_iter().next().unwrap_or_default();
+                let len = text.chars().count().saturating_sub(pad);
                 let part_mark = mark.as_ref().and_then(|m| {
                     let (s, e) = (m.start.max(skip), m.end.min(skip + len));
-                    (s < e).then(|| s - skip..e - skip)
+                    (s < e).then(|| s - skip + pad..e - skip + pad)
                 });
-                let part_attrs = attrs_of(skip, len);
-                let colors = colors_of(skip, len);
-                out.push(ViewLine { text: shown, found: part_mark, attrs: part_attrs, colors });
+                let mut part_attrs = attrs_of(skip, len);
+                if pad > 0 && !part_attrs.is_empty() {
+                    part_attrs.splice(0..0, std::iter::repeat_n(Attr::Normal, pad));
+                }
+                let mut colors = colors_of(skip, len);
+                if pad > 0 && !colors.is_empty() {
+                    colors.splice(0..0, std::iter::repeat_n(None, pad));
+                }
+                out.push(ViewLine { text, found: part_mark, attrs: part_attrs, colors });
             }
             if !shown_all {
                 break;
             }
             consumed += raw.len() + usize::from(has_newline);
+            if out.len() <= end {
+                shown = consumed;
+            }
         }
-        self.dpy_end = (start + consumed as u64).min(self.size);
+        self.dpy_end = (start + shown as u64).min(self.size);
         out
     }
 
@@ -817,14 +896,14 @@ impl Viewer {
         }
     }
 
-    fn hex_lines(&mut self, rows: usize) -> Vec<String> {
-        let bytes = self.read_at(self.top, rows * 16);
-        self.dpy_end = self.top + bytes.len() as u64;
+    fn hex_lines(&mut self, start: u64, rows: usize, end: usize) -> Vec<String> {
+        let bytes = self.read_at(start, rows * 16);
+        self.dpy_end = start + bytes.len().min(end * 16) as u64;
         bytes
             .chunks(16)
             .enumerate()
             .map(|(row, chunk)| {
-                let offset = self.top + (row * 16) as u64;
+                let offset = start + (row * 16) as u64;
                 let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
                 let ascii: String = chunk
                     .iter()
@@ -1046,8 +1125,84 @@ impl Viewer {
         self.wrap_at = (top, at);
     }
 
-    /// Прокрутка на `delta` рядків. Назад шукаємо межі рядків від запасу.
-    pub fn scroll(&mut self, delta: isize) {
+    /// Прокрутка на `delta` рядків: місце — одразу, показане доїжджає.
+    pub fn scroll(&mut self, delta: isize, pace: Pace) {
+        let moved = self.lead(delta);
+        // Крок, якому забракло сторінок, повторять, коли вони прийдуть.
+        if !self.pages.missed {
+            self.glide.go(moved as f64, pace, Instant::now());
+        }
+    }
+
+    /// Пальці на тачпаді зсунули показане на `by` рядків; місце — найближчий
+    /// рядок (GL-3.4).
+    pub fn follow(&mut self, by: f64, pace: Pace) {
+        let to = by - self.glide.rest();
+        let asked = to.round() as i64;
+        let moved = self.lead(asked as isize);
+        if !self.pages.missed {
+            self.glide.follow(moved as f64 - to, pace, Instant::now());
+            // За краями файла показувати нема чого.
+            let at_end = moved < asked || moved == 0 && self.dpy_end >= self.size;
+            let back = if self.row_start() == 0 { 0. } else { f64::INFINITY };
+            self.glide.limit(back, if at_end { 0. } else { f64::INFINITY });
+        }
+    }
+
+    /// Веде місце на `delta` рядків і каже, на скільки екранних рядків воно
+    /// справді зсунулося: біля кінця файла це менше за просте.
+    fn lead(&mut self, delta: isize) -> i64 {
+        let from = (self.top, self.row_start());
+        self.walk(delta);
+        self.scrolled = true;
+        let to = (self.top, self.row_start());
+        if to.1 >= from.1 { self.rows_between(from, to) } else { -self.rows_between(to, from) }
+    }
+
+    /// Екранних рядків між двома місцями; `from` — вище.
+    fn rows_between(&mut self, from: (u64, u64), to: (u64, u64)) -> i64 {
+        if self.mode == Mode::Hex {
+            return ((to.0 - from.0) / 16) as i64;
+        }
+        if !self.wrap {
+            let mut rows = 0;
+            let mut at = from.0;
+            while at < to.0 {
+                let chunk = self.read_at(at, (to.0 - at).min(PAGE) as usize);
+                if chunk.is_empty() {
+                    break;
+                }
+                rows += chunk.iter().filter(|b| **b == b'\n').count() as i64;
+                at += chunk.len() as u64;
+            }
+            return rows;
+        }
+        let width = self.columns.max(1);
+        let mut rows = 0;
+        let mut at = from.1;
+        while at < to.1 {
+            let window = self.read_at(at, (to.1 - at) as usize);
+            if window.is_empty() {
+                break;
+            }
+            match window.iter().position(|b| *b == b'\n') {
+                Some(index) => {
+                    let (count, _) = self.line_rows(at, width, index + 1);
+                    rows += count as i64;
+                    at += index as u64 + 1;
+                }
+                // Той самий файловий рядок: `to` — межа його екранного рядка.
+                None => {
+                    rows += self.row_starts(at, to.1, width, false).len() as i64;
+                    break;
+                }
+            }
+        }
+        rows
+    }
+
+    /// Місце на `delta` рядків далі. Назад шукаємо межі рядків від запасу.
+    fn walk(&mut self, delta: isize) {
         let columns = self.columns;
         if delta == 0 {
             return;
@@ -1190,7 +1345,7 @@ impl Viewer {
                     self.wrap_at = (last, at);
                     self.scroll_back_wrapped(rows - 1, width);
                 } else {
-                    self.scroll(-(rows as isize - 1));
+                    self.walk(-(rows as isize - 1));
                 }
             }
         }
@@ -1207,12 +1362,28 @@ impl Viewer {
         self.moved();
     }
 
-    /// Сторінка — усі рядки даних вікна (`view->data_area.lines`).
-    pub fn page(&self) -> isize {
-        self.rows as isize
+    /// Рядків даних у вікні (`view->data_area.lines`).
+    pub fn rows(&self) -> usize {
+        self.rows
     }
 
-    /// End (`mcview_moveto_eol`, Ctrl+E): без переносу — до кінця верхнього
+    /// Знайдене — у вікні й по горизонталі (UT-5.1): без переносу збіг лівіше
+    /// чи правіше за видиму частину ставить лівий край так, щоб його було
+    /// видно (R-302). MC краю не рухає, і збіг лишався невидимим.
+    pub fn reveal_column(&mut self, offset: u64) {
+        if self.wrap || self.mode != Mode::Ascii {
+            return;
+        }
+        let start = self.line_start_of(offset);
+        let bytes = self.read_at(start, offset.saturating_sub(start).min(SCAN_LIMIT) as usize);
+        let column: usize = self.decode(&bytes).chars().map(shown_width).sum();
+        let columns = self.columns.max(1);
+        if column < self.left || column >= self.left + columns {
+            self.left = column.saturating_sub(columns / 4);
+        }
+    }
+
+    /// End (`mcview_moveto_eol`, Ctl-e): без переносу — до кінця верхнього
     /// рядка, так що його останні знаки стають біля правого краю. Лівий
     /// край — у знакомісцях, як і показ (codeReview261009 #24).
     pub fn line_end(&mut self) {
@@ -1220,8 +1391,8 @@ impl Viewer {
         if self.wrap || self.mode != Mode::Ascii {
             return;
         }
-        // Рядок до переносу; довший за мегабайт — до межі прочитаного.
-        let window = self.read_at(self.top, 1 << 20);
+        // Рядок до переносу; довший за межу пошуку рядка — до неї.
+        let window = self.read_at(self.top, SCAN_LIMIT as usize);
         let raw = match window.iter().position(|b| *b == b'\n') {
             Some(end) => &window[..end],
             None => &window[..],
@@ -1248,8 +1419,23 @@ impl Viewer {
         self.place_top(offset);
     }
 
+    /// Перехід за зміщенням із діалогу Goto: у тексті — з початку рядка
+    /// (R-220).
+    pub fn goto_offset_line(&mut self, offset: u64) {
+        let top = self.goto_bol(offset);
+        self.place_top(top);
+    }
+
     pub fn goto_percent(&mut self, percent: u64) {
-        self.place_top(self.size * percent.min(100) / 100);
+        let top = self.goto_bol(self.size * percent.min(100) / 100);
+        self.place_top(top);
+    }
+
+    /// Верх переходу за відсотком чи зміщенням: у тексті — початок рядка, як
+    /// `mcview_bol` у `mcview_dialog_goto` (`dialogs.c:212-228`); за край
+    /// файла й у HEX — як є (R-220).
+    fn goto_bol(&mut self, offset: u64) -> u64 {
+        if self.mode == Mode::Ascii && offset < self.size { self.line_start_of(offset) } else { offset }
     }
 
     pub fn goto_line(&mut self, line: u64) {
@@ -1278,6 +1464,12 @@ impl Viewer {
     }
 
     /// Початок рядка, у якому лежить `offset` (`mcview_bol`).
+    /// Підсвітку змінено (тема, Ctl-s): кольори рахуються наново (R-225).
+    pub fn set_highlighter(&mut self, highlighter: Option<Highlighter>) {
+        self.highlighter = highlighter;
+        self.syntax_cache = None;
+    }
+
     pub fn line_start_of(&mut self, offset: u64) -> u64 {
         self.bol(offset, SCAN_LIMIT)
     }
@@ -1401,6 +1593,20 @@ fn chunks(line: &str, width: usize) -> Vec<String> {
     parts
 }
 
+/// Знакомісця знака в переглядачі: керуючий показується крапкою в одне
+/// знакомісце, решта — за єдиною шириною знака (`mc_textfile::column`, B-125).
+fn shown_width(c: char) -> usize {
+    if c.is_control() { 1 } else { mc_textfile::column::char_width(c) }
+}
+
+/// Кольори останнього вікна (`Viewer::syntax_cache`).
+struct SyntaxCache {
+    /// Байт файла, з якого починаються кольори.
+    from: u64,
+    size: u64,
+    colors: std::rc::Rc<Vec<Option<u32>>>,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
@@ -1484,11 +1690,11 @@ mod tests {
         let (_dir, path) = file_with(&text);
         let mut viewer = load(&path);
         let _ = { viewer.set_window(20, 80); viewer.lines() };
-        { viewer.set_window(24, 80); viewer.scroll(20) };
+        { viewer.set_window(24, 80); viewer.walk(20) };
         assert_eq!(viewer.top, 0, "кінець файла вже на екрані");
         viewer.mode = Mode::Hex;
-        let _ = viewer.hex_lines(1);
-        { viewer.set_window(24, 80); viewer.scroll(100) };
+        { viewer.set_window(1, 80); viewer.lines() };
+        { viewer.set_window(24, 80); viewer.walk(100) };
         assert_eq!(viewer.top % 16, 0);
         assert!(viewer.top < viewer.size);
     }
@@ -1503,9 +1709,9 @@ mod tests {
         for wrap in [false, true] {
             let mut viewer = load(&path);
             viewer.wrap = wrap;
-            { viewer.set_window(24, 80); viewer.scroll(24) };
+            { viewer.set_window(24, 80); viewer.walk(24) };
             assert_eq!(viewer.top, line(7), "PgDn, перенос {wrap}");
-            { viewer.set_window(24, 80); viewer.scroll(24) };
+            { viewer.set_window(24, 80); viewer.walk(24) };
             assert_eq!(viewer.top, line(7), "PgDn удруге, перенос {wrap}");
             viewer.goto_offset(0);
             { viewer.set_window(24, 80); viewer.to_last_page() };
@@ -1527,14 +1733,14 @@ mod tests {
             let (_dir, path) = file_with(&text);
             let mut viewer = load(&path);
             viewer.wrap = wrap;
-            { viewer.set_window(33, 111); viewer.scroll(33) };
+            { viewer.set_window(33, 111); viewer.walk(33) };
             assert_eq!(viewer.top, 0, "весь на екрані, перенос {wrap}");
         }
         // Файл, що весь на екрані: з переносом PgDn не гортає.
         let (_dir, path) = file_with("a\nb\n");
         let mut viewer = load(&path);
         viewer.wrap = true;
-        { viewer.set_window(24, 80); viewer.scroll(24) };
+        { viewer.set_window(24, 80); viewer.walk(24) };
         assert_eq!(viewer.top, 0);
     }
 
@@ -1545,7 +1751,7 @@ mod tests {
         let text = format!("{long}\n{long}\nкінець\n");
         let (_dir, path) = file_with(&text);
         let mut viewer = load(&path);
-        { viewer.set_window(1, 10); viewer.scroll(2) };
+        { viewer.set_window(1, 10); viewer.walk(2) };
         assert_eq!(viewer.top, 2 * 10_001);
     }
 
@@ -1557,11 +1763,11 @@ mod tests {
         let bytes = text.into_bytes();
         let head = bytes[..PAGE as usize].to_vec();
         let mut viewer = Viewer::new(PathBuf::from("x"), bytes.len() as u64, head, false);
-        assert!(viewer.attempt(&|v| { v.set_window(24, 80); v.scroll(3) }));
+        assert!(viewer.attempt(&|v| { v.set_window(24, 80); v.walk(3) }));
         let far = bytes.len() as u64 - 10;
         assert!(!viewer.attempt(&|v| {
             v.goto_offset(far);
-            { v.set_window(24, 80); v.scroll(-2) };
+            { v.set_window(24, 80); v.walk(-2) };
         }));
         assert_eq!(viewer.top, 3 * "рядок 0\n".len() as u64, "позиція лишилась");
         for index in viewer.take_wanted() {
@@ -1571,7 +1777,7 @@ mod tests {
         }
         assert!(viewer.attempt(&|v| {
             v.goto_offset(far);
-            { v.set_window(24, 80); v.scroll(-2) };
+            { v.set_window(24, 80); v.walk(-2) };
         }));
         // З середини останнього рядка перше Up — на його початок, друге — на
         // попередній, як у MC (codeReview261011 R-10).
@@ -1587,7 +1793,7 @@ mod tests {
         let mut viewer = Viewer::new(PathBuf::from("x"), size, head, false);
         let mut asked = 0u64;
         for _ in 0..200 {
-            if viewer.attempt(&|v| { v.set_window(24, 80); v.scroll(24) }) {
+            if viewer.attempt(&|v| { v.set_window(24, 80); v.walk(24) }) {
                 break;
             }
             for index in viewer.take_wanted() {
@@ -1615,7 +1821,7 @@ mod tests {
         let far = bytes.len() as u64 - 10;
         assert!(!viewer.attempt(&|v| {
             v.goto_offset(far);
-            { v.set_window(24, 80); v.scroll(-2) };
+            { v.set_window(24, 80); v.walk(-2) };
         }));
         let last = far / PAGE;
         assert!(viewer.waits_for(last));
@@ -1649,19 +1855,19 @@ mod tests {
         let mut viewer = load(&path);
         viewer.wrap = true;
         assert_eq!({ viewer.set_window(2, 3); viewer.lines() }, vec!["abc", "def"]);
-        { viewer.set_window(2, 3); viewer.scroll(2) };
+        { viewer.set_window(2, 3); viewer.walk(2) };
         assert_eq!({ viewer.set_window(2, 3); viewer.lines() }, vec!["gh", "xy"], "середину рядка не пропущено");
-        { viewer.set_window(2, 3); viewer.scroll(1) };
+        { viewer.set_window(2, 3); viewer.walk(1) };
         assert_eq!({ viewer.set_window(2, 3); viewer.lines() }, vec!["xy", "z"]);
-        { viewer.set_window(2, 3); viewer.scroll(-2) };
+        { viewer.set_window(2, 3); viewer.walk(-2) };
         assert_eq!({ viewer.set_window(2, 3); viewer.lines() }, vec!["def", "gh"]);
-        { viewer.set_window(2, 3); viewer.scroll(-5) };
+        { viewer.set_window(2, 3); viewer.walk(-5) };
         assert_eq!({ viewer.set_window(1, 3); viewer.lines() }, vec!["abc"]);
     }
 
     #[test]
     fn кінець_рядка_ієрогліфів() {
-        // 100 ієрогліфів — 200 знакомісць; Ctrl+E у вікні на 80 лишає
+        // 100 ієрогліфів — 200 знакомісць; Ctl-e у вікні на 80 лишає
         // кінець рядка біля правого краю (codeReview261009 #24).
         let line: String = "界".repeat(99) + "端";
         let (_dir, path) = file_with(&format!("{line}\n"));
@@ -1671,6 +1877,13 @@ mod tests {
         let shown = viewer.lines().remove(0);
         assert!(shown.ends_with('端'), "{shown}");
         assert_eq!(shown.chars().count(), 40);
+        // Непарна ширина: край посеред ієрогліфа — пробіл на його місці, і
+        // кінець рядка й далі біля правого краю (R-182).
+        viewer.set_window(1, 81);
+        viewer.line_end();
+        let shown = viewer.lines().remove(0);
+        assert!(shown.starts_with(' ') && shown.ends_with('端'), "{shown}");
+        assert_eq!(1 + 2 * (shown.chars().count() - 1), 81);
     }
 
     #[test]
@@ -1678,9 +1891,9 @@ mod tests {
         let (_dir, path) = file_with("один\nдва\nтри\nчотири\n");
         let mut viewer = load(&path);
         assert_eq!({ viewer.set_window(2, 80); viewer.lines() }, vec!["один", "два"]);
-        { viewer.set_window(2, 80); viewer.scroll(2) };
+        { viewer.set_window(2, 80); viewer.walk(2) };
         assert_eq!({ viewer.set_window(2, 80); viewer.lines() }, vec!["три", "чотири"]);
-        { viewer.set_window(2, 80); viewer.scroll(-1) };
+        { viewer.set_window(2, 80); viewer.walk(-1) };
         assert_eq!({ viewer.set_window(1, 80); viewer.lines() }, vec!["два"]);
     }
 
@@ -1734,14 +1947,14 @@ mod tests {
         let mut viewer = paged(&bytes);
         let last = bytes.len() as u64 - "останній\n".len() as u64;
         step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.goto_offset(last) });
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(-1) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(-1) });
         assert_eq!(viewer.top, "перший\n".len() as u64, "верх — на початку довгого рядка");
         // З середини рядка (перехід за зміщенням) Up — на початок свого
         // рядка, а не через рядок (codeReview261011 R-10).
         step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.goto_offset(50_000) });
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(-1) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(-1) });
         assert_eq!(viewer.top, "перший\n".len() as u64, "з середини — початок свого рядка");
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(-1) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(-1) });
         assert_eq!(viewer.top, 0, "далі — попередній рядок");
     }
 
@@ -1758,7 +1971,7 @@ mod tests {
         let mut viewer = paged(&bytes);
         step(&mut viewer, &bytes, &|v| { v.set_window(1, 80); v.to_last_page() });
         assert_eq!(viewer.top, bytes.len() as u64 - "останній\n".len() as u64);
-        step(&mut viewer, &bytes, &|v| { v.set_window(1, 80); v.scroll(-1) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(1, 80); v.walk(-1) });
         assert_eq!(viewer.top, "перший\n".len() as u64);
     }
 
@@ -1775,7 +1988,7 @@ mod tests {
         // Один Up — останній видимий рядок довгого абзацу: вікно пошуку
         // назад має сягнути початку абзацу на 90 000 байтів, а не на кілька
         // кілобайтів (codeReview261011 R-13).
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(-1) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(-1) });
         // Рядки екрана — з усіма сторінками: тут перевіряється верх, а не
         // довантаження.
         for index in 0..=(bytes.len() as u64 / PAGE) {
@@ -1786,12 +1999,31 @@ mod tests {
         assert!(lines.len() >= 2 && lines[0].chars().all(|c| c == 'y') && lines[1] == "останній", "видимий верх — останній рядок абзацу: {lines:?}");
         // Ще стільки Up, скільки рядків в абзаці, — його початок.
         let rows = 90_000usize.div_ceil(80);
-        step(&mut viewer, &bytes, &move |v| { v.set_window(5, 80); v.scroll(-(rows as isize - 1)) });
+        step(&mut viewer, &bytes, &move |v| { v.set_window(5, 80); v.walk(-(rows as isize - 1)) });
         assert_eq!(viewer.top, "перший\n".len() as u64, "верх — на початку довгого рядка");
         assert_eq!({ viewer.set_window(1, 80); viewer.lines() }, vec!["y".repeat(80)]);
         // Униз посеред абзацу — повні рядки, а не обрізок вікна читання.
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(600) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(600) });
         assert_eq!({ viewer.set_window(2, 80); viewer.lines() }, vec!["y".repeat(80), "y".repeat(80)]);
+    }
+
+    /// R-92: без переносу Ctl-e на рядку, довшому за вікно показу, ставить
+    /// кінець рядка біля правого краю, і його видно.
+    #[test]
+    fn кінець_довгого_рядка_без_переносу() {
+        let text = format!("{}END\nдалі\n", "z".repeat(20_000));
+        let bytes = text.into_bytes();
+        let mut viewer = paged(&bytes);
+        step(&mut viewer, &bytes, &|v| { v.set_window(24, 80); v.line_end() });
+        let mut lines = Vec::new();
+        for _ in 0..4 {
+            lines = { viewer.set_window(24, 80); viewer.lines() };
+            for index in viewer.take_wanted() {
+                let start = (index * PAGE) as usize;
+                viewer.put_page(index, bytes[start..(start + PAGE as usize).min(bytes.len())].to_vec());
+            }
+        }
+        assert!(lines[0].ends_with("END"), "верхній рядок: {:?}", lines[0]);
     }
 
     /// codeReview261011 R-01 (друге коло): з переносом глибше мегабайта в
@@ -1804,7 +2036,7 @@ mod tests {
         let bytes = text.into_bytes();
         let mut viewer = paged(&bytes);
         viewer.wrap = true;
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(25_000) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(25_000) });
         assert!(viewer.row_start() > 1 << 20, "глибше мегабайта");
         // Кадр за кадром: показ просить сторінок, вони приходять — і за
         // кілька кадрів просити більше нічого.
@@ -1824,7 +2056,7 @@ mod tests {
             }
         }
         let deep = viewer.row_start();
-        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.scroll(-1) });
+        step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.walk(-1) });
         assert_eq!(viewer.row_start(), deep - 80, "Up — на екранний рядок вище");
         step(&mut viewer, &bytes, &|v| { v.set_window(5, 80); v.to_last_page() });
         for index in 0..=(bytes.len() as u64 / PAGE) {
@@ -1898,10 +2130,100 @@ mod tests {
         assert_eq!(line.colors, vec![None, Some(1 << 8), None, None, Some(0x010203ff)]);
         assert_eq!(line.attrs[4], Attr::Bold);
     }
-}
 
-/// Знакомісця знака в переглядачі: керуючий показується крапкою в одне
-/// знакомісце, решта — за єдиною шириною знака (`mc_textfile::column`, B-125).
-fn shown_width(c: char) -> usize {
-    if c.is_control() { 1 } else { mc_textfile::column::char_width(c) }
+    const PACE: Pace = Pace { start: 0., fade: 40. };
+
+    /// Прокрутка: місце — одразу, показане відстало рівно на стільки екранних
+    /// рядків, на скільки місце зсунулося; кінець показаного — від місця.
+    #[test]
+    fn показане_відстає_на_пройдені_рядки() {
+        let text: String = (0..60).map(|i| format!("{i:02} {}\n", "x".repeat(i % 25))).collect();
+        let (_dir, path) = file_with(&text);
+        for (mode, wrap) in [(Mode::Ascii, false), (Mode::Ascii, true), (Mode::Hex, false)] {
+            let mut viewer = load(&path);
+            (viewer.mode, viewer.wrap) = (mode, wrap);
+            viewer.set_window(10, 12);
+            let start = viewer.lines();
+            assert!(viewer.attempt(&|v| v.scroll(7, PACE)));
+            assert_eq!(viewer.glide.rest(), 7.);
+            let place = viewer.lines();
+            let end = viewer.dpy_end;
+            let shown: Vec<_> = viewer.shown_lines(7).into_iter().map(|line| line.text).collect();
+            assert_eq!(shown[..10], start[..], "{mode:?} {wrap}: показане ще там, де було");
+            assert_eq!(shown[7..17], place[..]);
+            assert_eq!(viewer.dpy_end, end, "кінець — від місця");
+            // Показане нижче за місце — рух угору.
+            let below: Vec<_> = viewer.shown_lines(-3).into_iter().map(|line| line.text).collect();
+            assert_eq!(below[..7], place[3..]);
+            assert_eq!(viewer.dpy_end, end);
+            // До кінця файла лишилося менше, ніж просили: лишок — пройдене.
+            viewer.glide.stop();
+            assert!(viewer.attempt(&|v| v.scroll(1000, PACE)));
+            let there = viewer.glide.rest();
+            viewer.lines();
+            assert!(viewer.attempt(&|v| v.scroll(-(there as isize), PACE)));
+            assert_eq!(viewer.glide.rest(), 0.);
+            assert_eq!(viewer.lines(), place);
+            // Перехід на назване місце показується одразу.
+            assert!(viewer.attempt(&|v| v.scroll(5, PACE)));
+            assert!(viewer.attempt(&|v| v.goto_offset(0)));
+            assert!(!viewer.glide.is_moving());
+        }
+    }
+
+    #[test]
+    fn пальці_не_ведуть_показане_за_край() {
+        let text: String = (0..60).map(|i| format!("{i}\n")).collect();
+        let (_dir, path) = file_with(&text);
+        let mut viewer = load(&path);
+        viewer.set_window(10, 12);
+        viewer.lines();
+        viewer.attempt(&|v| v.follow(-0.3, PACE));
+        assert_eq!((viewer.top, viewer.glide.rest()), (0, 0.));
+        viewer.attempt(&|v| v.follow(1.3, PACE));
+        assert_eq!((viewer.top, (viewer.glide.rest() * 10.).round()), (2, -3.));
+        viewer.attempt(&|v| v.to_last_page());
+        viewer.lines();
+        viewer.attempt(&|v| v.follow(0.3, PACE));
+        assert_eq!(viewer.glide.rest(), 0.);
+        // Одна подія проходить до кінця більше, ніж лишилося.
+        let last = viewer.top;
+        viewer.attempt(&|v| v.scroll(-3, PACE));
+        viewer.glide.stop();
+        viewer.lines();
+        viewer.attempt(&|v| v.follow(7., PACE));
+        assert_eq!((viewer.top, viewer.glide.rest()), (last, 0.));
+    }
+
+    /// Кольори не залежать від того, чи аркуш їде.
+    #[test]
+    fn кольори_в_русі_ті_самі() {
+        let text: String = (0..3000).map(|i| format!("{i:04} слово\n")).collect();
+        let (_dir, path) = file_with(&text);
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = runs.clone();
+        let mut viewer = load(&path);
+        viewer.set_highlighter(Some(Box::new(move |text: &str| {
+            seen.set(seen.get() + 1);
+            // Колір — від тексту самого рядка.
+            let mut at = 0;
+            text.split_inclusive('\n')
+                .map(|line| {
+                    let range = at..at + line.len();
+                    at += line.len();
+                    (range, line.trim().chars().take(4).filter_map(|c| c.to_digit(10)).sum::<u32>() + 1)
+                })
+                .collect()
+        })));
+        viewer.set_window(10, 20);
+        viewer.goto_offset(1500 * 16);
+        viewer.lines();
+        for up in -20..20 {
+            for line in viewer.shown_lines(up) {
+                let sum: u32 = line.text.chars().take(4).filter_map(|c| c.to_digit(10)).sum();
+                assert_eq!(line.colors.first().copied().flatten(), Some(sum + 1), "{up}: {}", line.text);
+            }
+        }
+        assert_eq!(runs.get(), 1, "у русі кольорів не перелічують");
+    }
 }

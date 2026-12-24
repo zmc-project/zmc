@@ -241,7 +241,7 @@ impl Dialog for ConflictDialog {
         const GAP: usize = 1;
         // Ім'я — повний шлях із `~` (`VPF_STRIP_HOME`), обрізаний посередині.
         let name_line = |label: &str, info: &mc_fileops::FileInfo| {
-            let path = shell.host_facts().tilde(&info.path.to_string_lossy());
+            let path = shell.host_facts().tilde(&info.path.as_path().into()).display();
             let room = width.saturating_sub(mc_text::display_width(label) + GAP);
             let path = mc_text::truncate_middle(&path, room);
             rcx.text(pad_right(&format!("{label} {path}"), width), theme.dialog, Some(width))

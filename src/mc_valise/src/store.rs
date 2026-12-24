@@ -29,9 +29,15 @@ impl Store {
     }
 
     /// Файл валізи цілком: тимчасовий поруч, потім `rename` (P-12.2).
+    /// Каталогу самої валізи запис не створює: валізу, перейменовану чи
+    /// видалену іншим вікном, він не воскрешає напівпорожнім каталогом
+    /// (valise-file VF-1.1, R-18); підкаталоги всередині — так.
     pub fn write(&self, file: &str, bytes: Vec<u8>) -> Result<(), String> {
+        if !self.0.is_dir() {
+            return Err("the valise is gone".into());
+        }
         let path = self.0.join(file);
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|parent| *parent != self.0) {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
         crate::write_atomic(&path, &bytes).map_err(|err| err.to_string())

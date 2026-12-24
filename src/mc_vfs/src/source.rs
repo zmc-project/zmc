@@ -335,10 +335,14 @@ impl Seekable {
                 Ok((seekable, sparse))
             }
             VfsPath::Sftp { server, path } => Ok((Seekable::Sftp(crate::sftp::Reader::open(server, path, offset).await?), false)),
-            // Хост перевіряє вид сам, цією ж функцією (`Files.read`).
-            VfsPath::Ops { server, path } => Ok((Seekable::Ops { server: server.clone(), path: crate::ops::host_local(path) }, false)),
+            // Хост перевіряє вид сам, цією ж функцією (`Files.read`), і
+            // розрідженість каже теж він (EN-2.1, R-133).
+            VfsPath::Ops { server, path } => {
+                let sparse = crate::is_sparse(place).await.unwrap_or(false);
+                Ok((Seekable::Ops { server: server.clone(), path: crate::ops::host_local(path) }, sparse))
+            }
             VfsPath::Markdown { file, inner } if !inner.is_empty() => {
-                let doc = crate::open::open_markdown(file, false).await?;
+                let doc = crate::open::markdown_snapshot(file).await?;
                 let entry = crate::markdown::find(&doc.index, inner).ok_or(VfsError::NotFound)?;
                 Ok((Seekable::Markdown { doc: doc.doc.clone(), range: entry.range.clone() }, false))
             }

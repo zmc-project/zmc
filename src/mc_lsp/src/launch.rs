@@ -16,18 +16,19 @@ pub static SHELL_PRELUDE: std::sync::LazyLock<String> = std::sync::LazyLock::new
 
 /// Одинарні лапки shell.
 pub fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
+    mc_paths::shell::quote(text)
 }
 
 /// Що рядок запуску пише в stderr, коли lscode на хості нема (LC-2.6).
 pub const NOT_INSTALLED: &str = "zmc: lscode is not installed";
 
-/// Рядок `sh -c` запуску lscode в корені `root`.
+/// Рядок `sh -c` запуску lscode в корені `root`: корінь — байтами (PF-3.3,
+/// R-469).
 pub fn launch_line(root: &Path) -> String {
     format!(
         "{}cd {} && {{ command -v lscode >/dev/null 2>&1 || {{ echo '{NOT_INSTALLED}' >&2; exit 127; }}; }} && exec lscode",
-        &*SHELL_PRELUDE,
-        quote(&root.to_string_lossy())
+        *SHELL_PRELUDE,
+        mc_paths::shell::quote_bytes(std::os::unix::ffi::OsStrExt::as_bytes(root.as_os_str()))
     )
 }
 
@@ -42,5 +43,9 @@ mod tests {
         assert!(status.success());
         assert!(line.contains("cd '/tmp/a b'\\''c' && "));
         assert!(line.ends_with("&& exec lscode"));
+        // R-469: корінь з ім'ям не в UTF-8 — тими самими байтами.
+        use std::os::unix::ffi::OsStrExt as _;
+        let line = launch_line(Path::new(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9")));
+        assert!(line.contains("cd '/tmp/caf'\"$(printf '\\351')\" && "), "{line}");
     }
 }

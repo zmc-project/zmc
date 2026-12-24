@@ -60,6 +60,9 @@ pub struct FileWriter {
     path: VfsPath,
     /// Вузол записаного файла: після кінця — його новий відбиток (PT-6.17).
     node: std::rc::Rc<crate::node::NodeImpl>,
+    /// Звіт цілі: квиток наступного запису, якщо його дає сама ціль (SPEC
+    /// section-write SW-1.4).
+    report: Arc<mc_vfs::Report>,
     /// Сигнал «ціль відкрито» вузлу, що чекає тотожності: перший хід
     /// насоса, а не прийшов — кінець запису.
     opened: Arc<std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>>,
@@ -80,13 +83,16 @@ impl FileWriter {
     /// всіх, хто пише через `Files.write`. `sparse` — джерело розріджене
     /// (DR-204).
     /// `opened` — сигнал вузлу `node`, що ціль відкрито (перший шматок
-    /// записано).
+    /// записано). `seen` — квиток писця (SPEC section-write SW-1.1): розділ
+    /// Markdown без нього не пишеться.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         path: VfsPath,
         how: mc_vfs::WriteMode,
         sync: bool,
         sparse: bool,
         create_mode: Option<u32>,
+        seen: Option<mc_vfs::Stamp>,
         opened: Option<futures::channel::oneshot::Sender<()>>,
         node: std::rc::Rc<crate::node::NodeImpl>,
     ) -> Result<(Self, u64), VfsError> {
@@ -106,10 +112,11 @@ impl FileWriter {
         let mut transfer = mc_vfs::Transfer::new(progress, mc_vfs::Control::new());
         transfer.sync = sync;
         let report = transfer.report.clone();
+        let stamped = report.clone();
         let (writable, target) = blocking(move || {
             Ok(mc_vfs::block_on(async {
                 let writable = mc_vfs::writable(&path).await;
-                let target = mc_vfs::Target::open(&path, how, mc_vfs::TransferOptions { create_mode, ..Default::default() }, report).await;
+                let target = mc_vfs::Target::open(&path, how, mc_vfs::TransferOptions { create_mode, seen, ..Default::default() }, report).await;
                 (writable, target)
             }))
         })
@@ -131,7 +138,7 @@ impl FileWriter {
                 attributes: Vec::new(),
             }
         });
-        Ok((Self { path: place, node, opened, feed: RefCell::new(Some(sender)), task: RefCell::new(Some(task)), received: Cell::new(0), waiting: RefCell::default() }, offset))
+        Ok((Self { path: place, node, report: stamped, opened, feed: RefCell::new(Some(sender)), task: RefCell::new(Some(task)), received: Cell::new(0), waiting: RefCell::default() }, offset))
     }
 
     /// Кінець потоку: дочекатися запису. `complete` — усе надіслано.
@@ -156,13 +163,14 @@ impl FileWriter {
 
     /// Атрибути після закриття в порядку I-12.23 (PT-6.16): збої — у звіт.
     /// Помилка всього виклику (вузол хоста `ops://` не той) — збій кожного
-    /// заданого кроку.
+    /// заданого кроку. Правило те саме, що для локальної цілі: записано через
+    /// симлінк — атрибути файлу за ним (item-target IT-2.1, R-01).
     async fn set_attributes(&self, attributes: mc_vfs::Attributes) -> Vec<mc_vfs::AttributeFailure> {
         if attributes.is_empty() {
             return Vec::new();
         }
         let path = self.path.clone();
-        match blocking(move || mc_vfs::block_on(mc_vfs::set_attributes(&path, attributes))).await {
+        match blocking(move || mc_vfs::block_on(mc_vfs::set_written_attributes(&path, attributes))).await {
             Ok(failures) => failures,
             Err(error) => {
                 let steps = [
@@ -210,7 +218,7 @@ impl byte_sink::Server for FileWriter {
         if written.error.is_none() {
             written.attributes = self.set_attributes(attributes).await;
         }
-        self.node.wrote().await;
+        self.node.wrote(self.report.stamp()).await;
         mc_proto::convert::write_written(results.get().init_result(), &written);
         Ok(())
     }

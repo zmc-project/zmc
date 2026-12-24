@@ -84,11 +84,11 @@ pub fn selected(selection: Option<Selection>, point: DocPoint) -> bool {
 /// Сигнальна клавіша термінала (PT-2.39).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
-    /// Ctrl+C.
+    /// Ctl-c.
     Interrupt,
-    /// Ctrl+\.
+    /// Ctl-\.
     Quit,
-    /// Ctrl+Z.
+    /// Ctl-z.
     Suspend,
 }
 
@@ -138,6 +138,11 @@ impl Canvas {
             self.rows = rows;
             self.lines = vec![Row::default(); rows];
         }
+        // Повний кадр несе свою таблицю стилів: Opsbox міг почати номери
+        // наново (R-199).
+        if frame.full {
+            self.styles.clear();
+        }
         for (id, def) in &frame.styles {
             self.styles.insert(*id, style(def));
         }
@@ -151,10 +156,15 @@ impl Canvas {
             for run in &line.runs {
                 let mc_frame::Run { style: id, kind, len } = mc_frame::Run::unpack(*run);
                 let (kind, len) = (kind, len as usize);
-                if kind == mc_frame::RunKind::Combined {
-                    // Комбінований: одна клітинка з `len` знаків.
+                if matches!(kind, mc_frame::RunKind::Combined | mc_frame::RunKind::WideCombined) {
+                    // Комбінований: одна клітинка з `len` знаків; широкий — ще й
+                    // заступник другої половини, як у широкого (R-42).
                     let text: String = chars.by_ref().take(len).collect();
-                    row.cells.push(Cell { text, wide: false, style: id });
+                    let wide = kind == mc_frame::RunKind::WideCombined;
+                    row.cells.push(Cell { text, wide, style: id });
+                    if wide {
+                        row.cells.push(Cell { text: String::new(), wide: false, style: id });
+                    }
                     continue;
                 }
                 for _ in 0..len {
@@ -190,12 +200,14 @@ impl Canvas {
         line.cells.resize_with(col.max(line.cells.len()), || Cell { text: " ".into(), wide: false, style: 0 });
         line.cells.truncate(col);
         let mut column = col;
-        for c in text.chars() {
-            let wide = mc_text::display_width(c.encode_utf8(&mut [0; 4])) == 2;
+        // Клітинки — одним правилом із сіткою екрана: комбінувальний знак —
+        // у клітинці свого знака, а не окремою клітинкою (Н4, R-994).
+        for (cell, width) in mc_text::column::cells(text) {
+            let wide = width == 2;
             if column + usize::from(wide) >= cols {
                 break;
             }
-            line.cells.push(Cell { text: c.to_string(), wide, style: 0 });
+            line.cells.push(Cell { text: cell.to_string(), wide, style: 0 });
             column += 1;
             if wide {
                 line.cells.push(Cell { text: String::new(), wide: false, style: 0 });
@@ -245,6 +257,13 @@ impl Canvas {
         Some(first..last + 1)
     }
 
+    /// Скільки рядків екрана зайнято: порожніх унизу запит рядків документа не
+    /// віддає (`Emulator::lines`), хоч на екрані вони є.
+    pub fn filled(&self) -> usize {
+        let blank = |row: &Row| row.cells.iter().all(|cell| cell.text.trim().is_empty());
+        self.lines.iter().rposition(|row| !blank(row)).map_or(0, |last| last + 1)
+    }
+
     /// Точка документа під клітинкою екрана: за кінцем рядка — кінець рядка.
     pub fn point_at(&self, (row, column): Point) -> Option<DocPoint> {
         let line = self.lines.get(row.min(self.lines.len().checked_sub(1)?))?;
@@ -289,8 +308,8 @@ impl Canvas {
         out
     }
 
-    /// Що клавіша дає програмі; `None` — клавіша не для програми. Ctrl+C,
-    /// Ctrl+\ і Ctrl+Z — сигнальні клавіші: їх власник термінала шле
+    /// Що клавіша дає програмі; `None` — клавіша не для програми. Ctl-c,
+    /// Ctl-\ і Ctl-z — сигнальні клавіші: їх власник термінала шле
     /// сигналом поза потоком вводу, а Opsbox робить те, що драйвер
     /// термінала (PT-2.39).
     pub fn key(&self, keystroke: &Keystroke) -> Option<KeyInput> {
@@ -443,6 +462,18 @@ mod tests {
 
     /// NF-1 PRD: набране стає після запрошення, решта рядка — порожня,
     /// курсор — за набраним; не ширше за полотно.
+    #[test]
+    fn порожнє_внизу_екрана_не_зайняте() {
+        let mut canvas = Canvas::default();
+        let line = |row, text: &str| FrameLine { row, wrap: false, text: text.into(), runs: vec![text.len() as u32], line: 0, offset: 0 };
+        canvas.apply(&frame(vec![line(0, "$ ls"), line(1, "  ")]));
+        assert_eq!(canvas.filled(), 1);
+        canvas.apply(&frame(vec![line(0, ""), line(1, "a")]));
+        assert_eq!(canvas.filled(), 2);
+        canvas.apply(&frame(vec![]));
+        assert_eq!(canvas.filled(), 0);
+    }
+
     #[test]
     fn набране_після_запрошення() {
         let mut canvas = Canvas::default();

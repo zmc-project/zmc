@@ -1,0 +1,155 @@
+diff --git a/crates/editor/src/actions.rs b/crates/editor/src/actions.rs
+--- a/crates/editor/src/actions.rs
++++ b/crates/editor/src/actions.rs
+@@ -178,7 +178,7 @@
+ #[serde(deny_unknown_fields)]
+ pub struct MoveUpByLines {
+     #[serde(default)]
+-    pub(super) lines: u32,
++    pub lines: u32,
+ }
+ 
+ /// Moves the cursor down by a specified number of lines.
+@@ -187,7 +187,7 @@
+ #[serde(deny_unknown_fields)]
+ pub struct MoveDownByLines {
+     #[serde(default)]
+-    pub(super) lines: u32,
++    pub lines: u32,
+ }
+ 
+ /// Extends selection up by a specified number of lines.
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -1145,6 +1145,10 @@
+     /// ZMC: number of the buffer's first line in the gutter is `base + 1`;
+     /// `None` leaves the line number band empty (width unchanged).
+     pub line_number_base: Option<u32>,
++    /// ZMC: the row to paint at the top of this frame. Called once per frame
++    /// with the scroll position, the last row and, if an autoscroll was
++    /// requested, how many rows it has just moved the editor by.
++    pub shown_scroll: Option<Rc<dyn Fn(f64, f64, Option<f64>) -> f64>>,
+     /// The right margin (vertical scrollbar + minimap width) the editor was
+     /// last laid out with, updated on every prepaint.
+     /// Used later in the frame by `SplitBufferHeadersElement` to shrink the
+@@ -2488,6 +2492,7 @@
+             last_bounds: None,
+             last_position_map: None,
+             line_number_base: Some(0),
++            shown_scroll: None,
+             last_right_margin: Pixels::ZERO,
+             last_horizontal_scrollbar_visible: false,
+             expect_bounds_change: None,
+diff --git a/crates/editor/src/element.rs b/crates/editor/src/element.rs
+--- a/crates/editor/src/element.rs
++++ b/crates/editor/src/element.rs
+@@ -34,7 +34,7 @@
+     inlay_hint_settings,
+     scroll::{
+         ActiveScrollbarState, ScrollOffset, ScrollPixelOffset, ScrollbarThumbState,
+-        scroll_amount::ScrollAmount,
++        scroll_amount::ScrollAmount, snap_to_whole_rows,
+     },
+ };
+ use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
+@@ -8659,7 +8659,7 @@
+                         editor.last_bounds = Some(bounds);
+                         editor.gutter_dimensions = gutter_dimensions;
+                         editor.set_visible_line_count(
+-                            (bounds.size.height / line_height) as f64,
++                            snap_to_whole_rows((bounds.size.height / line_height) as f64),
+                             window,
+                             cx,
+                         );
+@@ -8703,7 +8703,8 @@
+                     let content_offset = point(editor_margins.gutter.margin, Pixels::ZERO);
+                     let content_origin = text_hitbox.origin + content_offset;
+ 
+-                    let height_in_lines = f64::from(bounds.size.height / line_height);
++                    let height_in_lines =
++                        snap_to_whole_rows(f64::from(bounds.size.height / line_height));
+                     let max_row = snapshot.max_point().row().as_f64();
+ 
+                     // Calculate how much of the editor is clipped by parent containers (e.g., List).
+@@ -8715,7 +8716,8 @@
+                     let clipped_top = (visible_top - bounds.top()).max(px(0.));
+                     let visible_height = (visible_bottom - visible_top).max(px(0.));
+                     let clipped_top_in_lines = f64::from(clipped_top / line_height);
+-                    let visible_height_in_lines = f64::from(visible_height / line_height);
++                    let visible_height_in_lines =
++                        snap_to_whole_rows(f64::from(visible_height / line_height));
+ 
+                     // The max scroll position for the top of the window
+                     let scroll_beyond_last_line = self.editor.read(cx).scroll_beyond_last_line(cx);
+@@ -8733,8 +8735,10 @@
+                         autoscroll_request,
+                         autoscroll_containing_element,
+                         needs_horizontal_autoscroll,
++                        autoscrolled_rows,
+                     ) = self.editor.update(cx, |editor, cx| {
+                         let autoscroll_request = editor.scroll_manager.take_autoscroll_request();
++                        let scroll_top = snapshot.scroll_position().y;
+ 
+                         let autoscroll_containing_element =
+                             autoscroll_request.is_some() || editor.has_pending_selection();
+@@ -8755,14 +8759,25 @@
+                             autoscroll_request,
+                             autoscroll_containing_element,
+                             needs_horizontal_autoscroll,
++                            autoscroll_request
++                                .is_some()
++                                .then(|| snapshot.scroll_position().y - scroll_top),
+                         )
+                     });
+ 
+                     let mut scroll_position = snapshot.scroll_position();
++                    if let Some(shown_scroll) = self.editor.read(cx).shown_scroll.clone() {
++                        scroll_position.y = shown_scroll(
++                            scroll_position.y,
++                            snapshot.max_point().row().as_f64(),
++                            autoscrolled_rows,
++                        );
++                    }
+                     if !line_height.is_zero() {
+-                        scroll_position.y = window
+-                            .pixel_snap_f64(scroll_position.y * f64::from(line_height))
+-                            / f64::from(line_height);
++                        scroll_position.y = snap_to_whole_rows(
++                            window.pixel_snap_f64(scroll_position.y * f64::from(line_height))
++                                / f64::from(line_height),
++                        );
+                     }
+                     // The scroll position is a fractional point, the whole number of which represents
+                     // the top of the window in terms of display rows.
+diff --git a/crates/editor/src/scroll.rs b/crates/editor/src/scroll.rs
+--- a/crates/editor/src/scroll.rs
++++ b/crates/editor/src/scroll.rs
+@@ -31,6 +31,14 @@
+ 
+ pub type ScrollOffset = f64;
+ pub type ScrollPixelOffset = f64;
++
++/// ZMC: a line height that is not a whole logical pixel leaves the noise of the
++/// division in row counts, and 39.9999 rows would put the editor between rows.
++pub(crate) fn snap_to_whole_rows(rows: ScrollOffset) -> ScrollOffset {
++    let whole = rows.round();
++    if (rows - whole).abs() < 0.01 { whole } else { rows }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct ScrollAnchor {
+     pub offset: gpui::Point<ScrollOffset>,
+diff --git a/crates/editor/src/scroll/autoscroll.rs b/crates/editor/src/scroll/autoscroll.rs
+--- a/crates/editor/src/scroll/autoscroll.rs
++++ b/crates/editor/src/scroll/autoscroll.rs
+@@ -134,7 +134,8 @@
+         cx: &mut Context<Editor>,
+     ) -> (NeedsHorizontalAutoscroll, WasScrolled) {
+         let viewport_height = bounds.size.height;
+-        let visible_lines = ScrollOffset::from(viewport_height / line_height);
++        let visible_lines =
++            super::snap_to_whole_rows(ScrollOffset::from(viewport_height / line_height));
+         let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+         let mut scroll_position = self.scroll_manager.scroll_position(&display_map, cx);
+         let original_y = scroll_position.y;

@@ -93,7 +93,7 @@ impl Spec {
         }
         if list
             && plain.last().is_some_and(|a| a.ty == ArgType::Paths)
-            && args.iter().skip(fixed).any(|a| !a.starts_with('/') && !a.contains("://"))
+            && args.iter().skip(fixed).any(|a| !a.starts_with('/') && !crate::is_address(a))
         {
             return Err(format!("{}: paths must be absolute", self.name));
         }
@@ -104,7 +104,7 @@ impl Spec {
                 }
                 // Адреса місця (`sftp://…`, `ops://…`) — теж повний шлях
                 // (codeReview261009 #20).
-                ArgType::Path | ArgType::Location if !value.starts_with('/') && !value.contains("://") => {
+                ArgType::Path | ArgType::Location if !value.starts_with('/') && !crate::is_address(value) => {
                     return Err(format!("{}: {} is not an absolute path", self.name, arg.name));
                 }
                 _ => {}
@@ -140,7 +140,7 @@ fn with_args() -> Vec<Spec> {
         bare,
     };
     vec![
-        spec("CdQuick", vec![arg("dir", Path)], Output::None, true, "Change the active panel to a directory"),
+        spec("Cd", vec![arg("dir", Path)], Output::None, false, "Change the active panel to a directory"),
         spec("Edit", vec![arg("target", Location)], Output::None, true, "Edit a file, optionally at file:line[:column]"),
         spec("View", vec![arg("file", Path)], Output::None, true, "View a file"),
         spec("Reindex", vec![optional("files", List)], Output::None, true, "Index the project for lscode: [project] [changed files]"),
@@ -219,10 +219,9 @@ const PLAIN: &[(&str, &str)] = &[
     ("HistoryNext", "Next directory in history"),
     ("HotList", "Directory hotlist"),
     ("VfsList", "Active VFS list"),
-    ("ValiseList", "Valises"),
+    ("ValiseList", "Valises and the projects of the current valise"),
     ("ValiseSave", "Save the valise to its origin"),
     ("AgentNew", "Claude Code chats of the current project"),
-    ("ProjectList", "Claude Code projects"),
     ("ClaudeMention", "Mention the marked files in the Claude Code chat of the current project"),
     ("MoveCamp", "Move the window to the camp of another host"),
     ("SessionList", "Sessions of the camp: pick up one left without a window"),
@@ -240,6 +239,8 @@ const PLAIN: &[(&str, &str)] = &[
     ("ExternalPanelize", "External panelize"),
     ("ConnectSftp", "Connect to an SFTP server"),
     ("RunToPanels", "Back to the panels; the Run goes on"),
+    ("TerminalInterrupt", "Interrupt the terminal program, as Ctl-c does"),
+    ("TerminalSuspend", "Stop the terminal program, as Ctl-z does (job control)"),
     ("TerminalPageUp", "Scroll the terminal screen one page back"),
     ("TerminalPageDown", "Scroll the terminal screen one page forward"),
     ("FreshPrompt", "Open a new shell in the current directory"),
@@ -261,15 +262,16 @@ const PLAIN: &[(&str, &str)] = &[
     ("ViewRaw", "View the file without filters"),
     ("ViewFiltered", "View the output of a command"),
     ("EditNew", "Edit a new file"),
+    ("EditAlternative", "Edit a symbolic link itself, or a file by the Edit action of mc.ext.ini"),
     ("EditorViewerHistory", "Viewed and edited files history"),
     ("CopySingle", "Copy the file under the cursor"),
     ("MoveSingle", "Move the file under the cursor"),
     ("Delete", "Delete the selected files"),
     ("DeleteSingle", "Delete the file under the cursor"),
+    ("DeletePermanent", "Delete the selected files permanently, bypassing the trash"),
     ("Link", "Create a hard link"),
     ("LinkSymbolic", "Create a symbolic link"),
     ("LinkSymbolicRelative", "Create a relative symbolic link"),
-    ("LinkSymbolicEdit", "Edit a symbolic link"),
     ("ChangeMode", "Change permissions"),
     ("ChangeOwn", "Change owner"),
     ("ChangeOwnAdvanced", "Advanced chown"),
@@ -288,20 +290,25 @@ const PLAIN: &[(&str, &str)] = &[
     ("ShowShell", "The shell you worked in last"),
     ("ViewLast", "The file you worked with last, in the viewer"),
     ("EditLast", "The file you worked with last, in the editor"),
+    ("JumpBack", "Back to the place you jumped from"),
+    ("JumpForward", "Forward again, after going back"),
     ("ScreenNext", "Next screen"),
     ("ScreenPrev", "Previous screen"),
     ("ScreenList", "Screen list"),
     ("ShowMenu", "Show the menu bar"),
+    ("CommandPalette", "All commands by groups, with a filter by name"),
     ("MenuLastSelected", "Open the last used menu"),
     ("Complete", "Complete the command line"),
-    ("PromptKillLine", "Command line: delete to the start (Ctrl+U)"),
-    ("PromptHistorySearch", "Command line: search the history backwards (Ctrl+R)"),
-    ("PromptTransposeChars", "Command line: swap two characters (Ctrl+T)"),
-    ("PromptTransposeWords", "Command line: swap two words (Alt+T)"),
-    ("PromptUpcaseWord", "Command line: uppercase the word (Alt+U)"),
-    ("PromptDowncaseWord", "Command line: lowercase the word (Alt+L)"),
-    ("PromptCapitalizeWord", "Command line: capitalize the word (Alt+C)"),
-    ("PromptYankLastArg", "Command line: insert the last word of the previous command (Alt+.)"),
+    ("PromptKillLine", "Command line: delete to the start"),
+    ("PromptWordRubout", "Command line: delete back to a space"),
+    ("PromptUndo", "Command line: undo the last change"),
+    ("PromptHistorySearch", "Command line: search the history backwards"),
+    ("PromptTransposeChars", "Command line: swap two characters"),
+    ("PromptTransposeWords", "Command line: swap two words"),
+    ("PromptUpcaseWord", "Command line: uppercase the word"),
+    ("PromptDowncaseWord", "Command line: lowercase the word"),
+    ("PromptCapitalizeWord", "Command line: capitalize the word"),
+    ("PromptYankLastArg", "Command line: insert the last word of the previous command"),
     ("PromptLeft", "Command line: move left"),
     ("PromptRight", "Command line: move right"),
     ("PromptHome", "Command line: move to the start"),
@@ -317,14 +324,73 @@ const PLAIN: &[(&str, &str)] = &[
     ("PutOtherTagged", "Put the other panel's tagged files into the command line"),
     ("PutCurrentLink", "Put the link target into the command line"),
     ("PutOtherLink", "Put the other panel's link target into the command line"),
-    ("ClipboardCopy", "Copy the selected files to the clipboard"),
-    ("ClipboardCut", "Cut the selected files to the clipboard"),
-    ("ClipboardPaste", "Paste files or text from the clipboard"),
+    ("ClipboardCopy", "Copy what is marked to the clipboard"),
+    ("ClipboardCut", "Cut what is marked to the clipboard"),
+    ("ClipboardPaste", "Paste from the clipboard where input goes"),
     ("About", "About ZMC"),
     ("FullScreen", "Toggle full screen"),
     ("Quit", "Quit"),
     ("QuitQuiet", "Quit without asking"),
 ];
+
+/// Групи палітри команд (B-215, DR-522): системні назви в порядку дерева.
+/// Кожна команда реєстру, що має форму клавіші, — рівно в одній групі;
+/// команди лише для протоколу (`Get`, `Input`…) — ні в якій.
+const GROUPS: &[(&str, &[&str])] = &[
+    ("Navigation", &[
+        "Up", "Down", "Left", "Right", "PageUp", "PageDown", "Top", "Bottom", "TopOnScreen", "MiddleOnScreen", "BottomOnScreen",
+        "Enter", "CdParent", "CdChild", "ChangePanel", "Search", "ScrollLeft", "ScrollRight", "ScrollHome", "ScrollEnd",
+    ]),
+    ("Directories", &[
+        "History", "HistoryPrev", "HistoryNext", "HotList", "HotListAdd", "PanelOtherCd", "PanelOtherCdLink", "PanelOtherSync",
+        "Reread", "VfsList", "ConnectSftp",
+    ]),
+    ("Tagging", &["Mark", "MarkUp", "MarkDown", "Select", "Unselect", "SelectInvert"]),
+    ("Panels", &[
+        "Swap", "Filter", "ShowHidden", "CycleListingFormat", "SetupListingFormat", "PanelListing", "PanelInfo", "PanelQuickView",
+        "SplitVertHoriz", "SplitEqual", "SplitMore", "SplitLess", "DirSize", "ExternalPanelize",
+    ]),
+    ("Sorting", &["Sort", "SortNext", "SortPrev", "SortReverse", "SortByName", "SortByExt", "SortBySize", "SortByMTime", "SortByVersion"]),
+    ("Files", &[
+        "View", "ViewFile", "ViewRaw", "ViewFiltered", "Edit", "EditNew", "EditAlternative", "EditorViewerHistory", "Find", "BackupFile",
+        "CompareFiles", "CompareDirs",
+    ]),
+    ("File operations", &[
+        "Copy", "CopySingle", "Move", "MoveSingle", "MakeDir", "Delete", "DeleteSingle", "DeletePermanent", "Link", "LinkSymbolic",
+        "LinkSymbolicRelative", "ChangeMode", "ChangeOwn", "ChangeOwnAdvanced", "Jobs",
+    ]),
+    ("Command line", &[
+        "Complete", "PromptKillLine", "PromptWordRubout", "PromptUndo", "PromptHistorySearch", "PromptTransposeChars", "PromptTransposeWords", "PromptUpcaseWord",
+        "PromptDowncaseWord", "PromptCapitalizeWord", "PromptYankLastArg", "PromptLeft", "PromptRight", "PromptHome", "PromptEnd",
+        "CommandHistory", "CommandHistoryPrev", "CommandHistoryNext", "PutCurrentSelected", "PutCurrentFullSelected", "PutCurrentPath",
+        "PutOtherPath", "PutCurrentTagged", "PutOtherTagged", "PutCurrentLink", "PutOtherLink",
+    ]),
+    ("Shell and Runs", &[
+        "Shell", "ShowShell", "RunToPanels", "TerminalInterrupt", "TerminalSuspend", "TerminalPageUp", "TerminalPageDown", "FreshPrompt", "SuperFreshPrompt", "RunsPrev", "RunsNext",
+        "RunsView", "RunsSearch", "AnswerQuestion", "DismissQuestion", "QuestionLeft", "QuestionRight", "QuestionHome", "QuestionEnd",
+    ]),
+    ("Screens", &["ShowPanels", "ViewLast", "EditLast", "JumpBack", "JumpForward", "ScreenNext", "ScreenPrev", "ScreenList"]),
+    ("Valises and projects", &[
+        "ValiseList", "ValiseSave", "MoveCamp", "SessionList", "AgentNew", "ClaudeMention", "LanguageExtensions", "CodeIndex", "Reindex",
+    ]),
+    ("Settings", &[
+        "Options", "OptionsLayout", "OptionsPanel", "OptionsConfirm", "OptionsAppearance", "UserMenu", "EditUserMenu", "EditExtensionsFile",
+        "EditFileHighlightFile",
+    ]),
+    ("Window", &[
+        "ShowMenu", "MenuLastSelected", "CommandPalette", "ClipboardCopy", "ClipboardCut", "ClipboardPaste", "FullScreen", "About", "Quit",
+        "QuitQuiet",
+    ]),
+];
+
+/// Команди реєстру за групами палітри, у порядку дерева.
+pub fn groups() -> Vec<(&'static str, Vec<Spec>)> {
+    let specs = builtin();
+    GROUPS
+        .iter()
+        .map(|(group, names)| (*group, names.iter().filter_map(|name| specs.iter().find(|spec| spec.name == *name).cloned()).collect()))
+        .collect()
+}
 
 /// Вбудовані команди реєстру.
 pub fn builtin() -> Vec<Spec> {
@@ -369,8 +435,8 @@ mod tests {
 
     #[test]
     fn перевірка_аргументів() {
-        let cd = find("CdQuick");
-        assert!(cd.check(&[], false).is_ok());
+        let cd = find("Cd");
+        assert!(cd.check(&[], false).is_err());
         assert!(cd.check(&["/tmp".into()], false).is_ok());
         assert!(cd.check(&["tmp".into()], false).is_err());
         assert!(cd.check(&["/a".into(), "/b".into()], false).is_err());
@@ -382,6 +448,23 @@ mod tests {
         assert!(panelize.check(&["/a".into(), "b".into()], false).is_err());
         assert!(find("ViewData").check(&[], true).is_ok());
         assert!(takes_data("ViewData") && !takes_data("View"));
+    }
+
+    /// Кожна команда з формою клавіші — рівно в одній групі палітри, і в
+    /// групах нема імен поза реєстром.
+    #[test]
+    fn групи_палітри() {
+        let specs = builtin();
+        let mut seen = std::collections::HashMap::new();
+        for (group, names) in GROUPS {
+            for name in *names {
+                assert!(specs.iter().any(|spec| spec.name == *name), "{name} у групі {group}, але не в реєстрі");
+                assert!(seen.insert(*name, *group).is_none(), "{name} у двох групах");
+            }
+        }
+        for spec in specs.iter().filter(|spec| spec.bare) {
+            assert!(seen.contains_key(spec.name.as_str()), "{} без групи палітри", spec.name);
+        }
     }
 
     #[test]

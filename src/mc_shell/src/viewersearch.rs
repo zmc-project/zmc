@@ -8,6 +8,7 @@ use std::sync::{
 };
 
 use super::*;
+use crate::open::FileScreen;
 use crate::editsearch::{NOT_FOUND, SearchDialog, SearchOptions, compile, find};
 
 /// Фоновий пошук переглядача екрана (SO-4.6): задача і її скасування —
@@ -18,6 +19,24 @@ pub(crate) struct ViewerHunt {
     task: Option<gpui::Task<()>>,
     /// Пошук, що йде: прапорець його скасування.
     cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Де шукає фоновий пошук: у тексті вікна файла чи документа Markdown або у
+/// файлі простого переглядача.
+enum Searched {
+    Window(crate::open::WinText),
+    Markdown(crate::open::WinText),
+    Viewer(crate::viewerlink::ViewOrigin, mc_session::ViewFile),
+}
+
+impl Searched {
+    /// Що назвати в повідомленні про помилку.
+    fn shown(&self, shell: &McShell) -> String {
+        match self {
+            Searched::Window(_) | Searched::Markdown(_) => shell.file().map(|file| file.shown_name()).unwrap_or_default(),
+            Searched::Viewer(origin, _) => origin.shown(),
+        }
+    }
 }
 
 /// Що робити, коли збігу нема (`mcview_do_search`).
@@ -36,16 +55,34 @@ impl McShell {
     /// Переглядач: `mc_viewer` або редактор read-only — пошук у них один,
     /// `mcview` (позиція пошуку, а не каретка).
     fn is_viewer(&self) -> bool {
-        self.file().and_then(|file| file.body()).and_then(|body| body.view_search_start()).is_some()
+        // Перший етап F4 шукає, як вигляд вікна: по всьому файлу (FS-4.2,
+        // R-120).
+        self.file().and_then(FileScreen::shown).is_some_and(|shown| shown.is_viewer()) || self.first_stage_window()
+    }
+
+    /// Активний екран — перший етап F4 над вікном файла.
+    pub(crate) fn first_stage_window(&self) -> bool {
+        self.file().is_some_and(|file| matches!(file.shown(), Some(crate::open::Shown::Editor(_, Some(_)))))
     }
 
     /// Звідки шукати далі (`search_start`). Вигляд вікна файла — зміщенням
-    /// у файлі (FO-4.2).
-    fn viewer_search_start(&mut self, cx: &mut Context<Self>) -> u64 {
-        let start = self.file().and_then(|file| file.body()).and_then(|body| body.view_search_start()).unwrap_or(0);
-        match self.file().and_then(|file| file.window.as_deref()) {
-            Some(win) => win.file_of_buffer(start as usize, cx),
-            None => start,
+    /// у файлі (FO-4.2). Місце пошуку, яке прокрутка лишила поза видимим
+    /// (дії редактора першого етапу, миша), — верх видимого, як
+    /// `mcview_movement_fixups` (FS-4.3, SS-2.3, R-48, R-407): правило одне
+    /// для кожного тіла над вікном, а не рух у кожному місці прокрутки.
+    fn viewer_search_start(&mut self, window: &Window, cx: &mut Context<Self>) -> u64 {
+        let Some(file) = self.file() else { return 0 };
+        let Some(win) = file.win() else {
+            return file.shown().and_then(|shown| shown.view_search_start(window, cx)).unwrap_or(0);
+        };
+        let Some(state) = file.window_editor() else { return win.search_from };
+        let ((top_row, top_col), (bottom_row, bottom_col)) = state.visible_points(cx);
+        let (top, bottom) = (win.offset_of(top_row, top_col as usize), win.offset_of(bottom_row, bottom_col as usize));
+        // Кінець файла (End, Ctl-End) — місце пошуку саме.
+        if win.search_from >= win.size || (top..=bottom).contains(&win.search_from) {
+            win.search_from
+        } else {
+            top
         }
     }
 
@@ -77,7 +114,7 @@ impl McShell {
         self.open_viewer_search(Some(true), cx);
     }
 
-    /// `n`, Shift+F7 (`mcview_continue_search_cmd`): без рядка — діалог.
+    /// `n`, Sht-F7 (`mcview_continue_search_cmd`): без рядка — діалог.
     /// `backwards` — напрям для цього й подальших пошуків; `once` — лише
     /// для цього.
     fn viewer_continue(&mut self, backwards: Option<bool>, once: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -92,7 +129,7 @@ impl McShell {
         if let Some(b) = backwards {
             self.viewer_search.options.checks[1] = b;
         }
-        let start = self.viewer_search_start(cx);
+        let start = self.viewer_search_start(window, cx);
         self.viewer_do_search(&last, start, window, cx);
         if once {
             self.viewer_search.options = saved;
@@ -103,7 +140,7 @@ impl McShell {
         self.viewer_continue(None, false, window, cx);
     }
 
-    /// Ctrl+S (`CK_SearchForwardContinue`).
+    /// Ctl-s (`CK_SearchForwardContinue`).
     pub(crate) fn viewer_search_forward_continue(
         &mut self,
         _: &ViewerSearchForwardContinue,
@@ -113,7 +150,7 @@ impl McShell {
         self.viewer_continue(Some(false), false, window, cx);
     }
 
-    /// Ctrl+R (`CK_SearchBackwardContinue`).
+    /// Ctl-r (`CK_SearchBackwardContinue`).
     pub(crate) fn viewer_search_backward_continue(
         &mut self,
         _: &ViewerSearchBackwardContinue,
@@ -123,7 +160,7 @@ impl McShell {
         self.viewer_continue(Some(true), false, window, cx);
     }
 
-    /// Shift+N (`CK_SearchOppositeContinue`): протилежний напрям разово.
+    /// N (`CK_SearchOppositeContinue`): протилежний напрям разово.
     pub(crate) fn viewer_search_opposite_continue(
         &mut self,
         _: &ViewerSearchOppositeContinue,
@@ -147,7 +184,7 @@ impl McShell {
         }
         self.viewer_search.options = options;
         self.viewer_search.last = Some(text.clone());
-        let start = self.viewer_search_start(cx);
+        let start = self.viewer_search_start(window, cx);
         self.viewer_do_search(&text, start, window, cx);
     }
 
@@ -170,12 +207,19 @@ impl McShell {
             Miss::NotFound
         };
         // Вигляд вікна файла: шукає Opsbox по всьому файлу (FO-4.2).
-        if let Some(size) = self.file().and_then(|file| file.window.as_deref()).map(|win| win.size) {
+        if let Some(size) = self.file().and_then(FileScreen::win).map(|win| win.size) {
             self.viewer_search_background(options, start, size, pattern, miss, window, cx);
             return;
         }
-        // Дані переглядача — файл екрана, а не підпис (B-123).
-        if let Some(size) = self.active_text_viewer().filter(|_| self.file().is_some_and(|file| file.named().is_some())).map(|viewer| viewer.size) {
+        // Відрендерений Markdown шукає в тексті документа (B-192, MR-7.5) — теж
+        // в Opsbox, до теперішнього кінця файла: документ могли дописати.
+        if self.active_markdown().is_some() {
+            self.viewer_search_background(options, start, u64::MAX, pattern, miss, window, cx);
+            return;
+        }
+        // Дані переглядача — файл екрана, а не підпис (B-123); вивід фільтра
+        // знаходиться своїм об'єктом, хоч і без імені (PT-6.24, R-09).
+        if let Some(size) = self.active_text_viewer().filter(|_| self.file().is_some_and(|file| file.view_origin().is_some())).map(|viewer| viewer.size) {
             self.viewer_search_background(options, start, size, pattern, miss, window, cx);
             return;
         }
@@ -233,23 +277,31 @@ impl McShell {
         }
         // Шукає Opsbox на файлі переглядача (PT-6.23); вигляд вікна — на файлі
         // вікна, сторінкою вікна (FO-3.4).
-        let windowed = self.file().and_then(|file| file.window.as_deref()).map(|win| (win.file.clone(), win.path.clone(), win.charset.as_ref().map(|c| c.name.clone()).unwrap_or_default()));
-        let (id, origin, file, generation, codepage) = match windowed {
-            Some((file, path, codepage)) => (None, crate::viewerlink::ViewOrigin::Path(path), file, 0, codepage),
-            None => {
+        let asker = self.win_asker(cx);
+        let windowed = self.file().and_then(FileScreen::win).map(|win| (win.text.clone(), win.charset.as_ref().map(|c| c.name.clone()).unwrap_or_default()));
+        // Markdown — на файлі свого документа; фраза в ньому буває розірвана
+        // переносом рядка (MR-7.5).
+        let markdown = self.active_markdown().map(|view| view.read(cx).text().clone());
+        let (wanted, options) = if markdown.is_some() { crate::markdown::across_lines(pattern, options) } else { (pattern.to_string(), options) };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (id, searched, generation, codepage) = match (windowed, markdown) {
+            (Some((text, codepage)), _) => (None, Searched::Window(text), 0, codepage),
+            (None, Some(text)) => (None, Searched::Markdown(text), 0, String::new()),
+            (None, None) => {
                 let Some((id, origin, file, generation)) = self.active_view_file() else {
                     return;
                 };
-                (Some(id), origin, file, generation, String::new())
+                // Сторінка переглядача (Alt-e): шаблон перекладається в неї,
+                // як `mc_search_new (…, cp_source)` (`search.c:386`, R-73).
+                let codepage = self.active_text_viewer().and_then(|viewer| viewer.codepage).and_then(|index| mc_viewer::CODEPAGES.get(index)).map(|(name, _)| name.to_string()).unwrap_or_default();
+                (Some(id), Searched::Viewer(origin, file), generation, codepage)
             }
         };
         let screen = self.active_screen();
-        let cancel = Arc::new(AtomicBool::new(false));
         if let Some(old) = self.file_mut().and_then(|file| file.hunt.cancel.replace(cancel.clone())) {
             old.store(true, Ordering::Relaxed);
         }
-        let wanted = pattern.to_string();
-        let searched = origin.shown();
+        let shown = searched.shown(self);
         let label = format!("Searching {pattern}");
         // Квиток вікна «Searching …»: ставить його таймер, а знімає — кінець
         // пошуку, і лише його.
@@ -279,8 +331,28 @@ impl McShell {
         // Відповідь — вікну: вікно «Searching …» знімається, хоч би екран уже
         // був не згори; збіг застосовується лише на ньому.
         let task = self.call_owned_in(crate::targets::Target::Window, crate::call::Call::background(),
-            move |host| crate::viewerlink::on_view_file(Some(host), origin, file, move |file| file.search(&wanted, &options, from, to, &codepage)),
-            move |this, (hit, refound), window, cx| {
+            {
+                let cancel = cancel.clone();
+                move |host| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<_, std::convert::Infallible>>>> {
+                    let asked: crate::open::Asked<Option<Range<u64>>> = match searched {
+                        // Документ шукає в теперішньому тексті (MR-7.6).
+                        Searched::Markdown(text) => {
+                            let found = text.live(|text| text.search(&asker, wanted, options, from, to, codepage, cancel));
+                            return Box::pin(crate::call::in_reply(async move {
+                                let (hit, text) = found.await;
+                                ((hit, None), Some(text))
+                            }));
+                        }
+                        // Вікно шукає своїм джерелом: файл Opsbox чи текст репліки (FO-3.4).
+                        Searched::Window(text) => text.search(&asker, wanted, options, from, to, codepage, cancel),
+                        Searched::Viewer(origin, file) => Box::pin(crate::viewerlink::on_view_file(Some(host), origin, file, move |file| file.search(&wanted, &options, from, to, &codepage))),
+                    };
+                    // Збій пошуку — частина відповіді: розбір нижче.
+                    Box::pin(crate::call::in_reply(async move { (asked.await, None) }))
+                }
+            },
+            move |this, asked, window, cx| {
+                let ((hit, refound), text) = asked.value();
                 if !this.hunt_running(screen, &cancel) || cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -292,7 +364,18 @@ impl McShell {
                 }
                 let current = match id {
                     Some(id) => this.viewer_current(id, generation, refound),
-                    None => true,
+                    // Файл вікна знайдено наново — знахідка з нового файла стає
+                    // новим вікном (PT-6.24, FO-4.5).
+                    None => {
+                        let markdown = this.file_by_id(screen).and_then(FileScreen::shown_view).and_then(crate::views::FileView::markdown).cloned();
+                        match (markdown, text) {
+                            (Some(view), Some(text)) => view.update(cx, |view, _| view.renew(text)),
+                            _ => {
+                                this.window_refound(screen, refound, false, cx);
+                            }
+                        }
+                        true
+                    }
                 };
                 if !this.still(&target) || !current {
                     return;
@@ -300,7 +383,7 @@ impl McShell {
                 // Помилка читання — помилка, а не «не знайдено» (OP-2.3).
                 match hit {
                     Ok(hit) => this.viewer_search_done(hit, miss, window, cx),
-                    Err(err) => this.viewer_read_error("Search", &searched, err, cx),
+                    Err(err) => this.viewer_read_error("Search", &shown, err, cx),
                 }
             },
             window,
@@ -309,6 +392,23 @@ impl McShell {
         if let Some(file) = self.file_mut() {
             file.hunt.task = task;
         }
+    }
+
+    /// Знахідка в простому переглядачі (`mcview_moveto_match`).
+    pub(crate) fn viewer_show_found(&mut self, hit: Range<u64>, cx: &mut Context<Self>) {
+        self.viewer_step(
+            move |viewer| {
+                // Верх у hex — рядок hex зі збігом (`mcview_moveto_match`):
+                // початок текстового рядка у двійковому файлі буває на
+                // мегабайти вище, і збігу на екрані нема (R-91).
+                let top = if viewer.mode == mc_viewer::Mode::Hex { hit.start } else { viewer.line_start_of(hit.start) };
+                viewer.goto_offset(top);
+                viewer.reveal_column(hit.start);
+                viewer.search_start = hit.start + 1;
+                viewer.found = Some(hit.clone());
+            },
+            cx,
+        );
     }
 
     /// Пошук `cancel` — досі той, що йде на екрані `screen`.
@@ -329,19 +429,18 @@ impl McShell {
     /// `mcview_search_show_result` + `mcview_moveto_match`: далі — від збігу
     /// + 1, рядок збігу — першим на екрані, збіг підсвічено.
     fn viewer_show_hit(&mut self, hit: Range<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let pattern = self.viewer_search.last.clone().unwrap_or_default();
+        self.trail_search(&pattern, hit.start, window, cx);
         let found = crate::editsearch::found_style(&self.theme);
-        if self.file().is_some_and(|file| file.window.is_some()) {
-            self.window_show_hit(hit, window, cx);
+        // Пошук по файлу вікна — ціль екрана (FQ-1.4): у вікно, переходом, а
+        // на першому етапі — і в репліку, що стала, поки Opsbox шукав (R-16).
+        if self.file().is_some_and(|file| file.win().is_some() || file.mode() == crate::views::FileMode::Edit) {
+            let id = self.active_screen();
+            self.aim_screen(id, crate::open::Aim::Hit(hit), false, window, cx);
         } else if self.active_text_viewer().is_some() {
-            self.viewer_step(
-                move |viewer| {
-                    let top = viewer.line_start_of(hit.start);
-                    viewer.goto_offset(top);
-                    viewer.search_start = hit.start + 1;
-                    viewer.found = Some(hit.clone());
-                },
-                cx,
-            );
+            self.viewer_show_found(hit, cx);
+        } else if let Some(view) = self.active_markdown().cloned() {
+            view.update(cx, |view, cx| view.show_found(hit, window, cx));
         } else if let Some(state) = self.active_source_mut() {
             let range = hit.start as usize..hit.end as usize;
             state.view_search_start = range.start + 1;
@@ -361,8 +460,8 @@ impl McShell {
             Ok(regex) => regex,
             Err(err) => return self.search_error(&err, cx),
         };
-        let windowed = self.file().is_some_and(|file| file.window.is_some());
-        if windowed || self.active_text_viewer().is_some() && self.file().is_some_and(|file| file.named().is_some()) {
+        let windowed = self.file().is_some_and(|file| file.win().is_some());
+        if windowed || self.active_markdown().is_some() || self.active_text_viewer().is_some() && self.file().is_some_and(|file| file.view_origin().is_some()) {
             self.viewer_search_background(options, 0, orig, &last, Miss::NotFound, window, cx);
             return;
         }
@@ -401,7 +500,7 @@ impl McShell {
         self.viewer_shift(1, cx);
     }
 
-    /// Ctrl+←/→: на десять колонок.
+    /// Ctl-←/→: на десять колонок.
     pub(crate) fn viewer_left_quick(&mut self, _: &ViewerLeftQuick, _w: &mut Window, cx: &mut Context<Self>) {
         if self.source_shift(Some(-10), _w, cx) {
             return;
@@ -416,7 +515,7 @@ impl McShell {
         self.viewer_shift(10, cx);
     }
 
-    /// Ctrl+A (`mcview_moveto_bol`): до першої колонки.
+    /// Ctl-a (`mcview_moveto_bol`): до першої колонки.
     pub(crate) fn viewer_line_start(&mut self, _: &ViewerLineStart, _w: &mut Window, cx: &mut Context<Self>) {
         if self.source_shift(None, _w, cx) {
             return;
@@ -427,7 +526,7 @@ impl McShell {
         }
     }
 
-    /// Ctrl+E (`mcview_moveto_eol`): до кінця верхнього рядка.
+    /// Ctl-e (`mcview_moveto_eol`): до кінця верхнього рядка.
     pub(crate) fn viewer_line_end(&mut self, _: &ViewerLineEnd, window: &mut Window, cx: &mut Context<Self>) {
         if self.source_shift(Some(isize::MAX / 4), window, cx) {
             return;

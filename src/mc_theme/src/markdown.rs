@@ -22,7 +22,6 @@ pub struct Colors {
     pub heading: Hsla,
     /// `**strong**`; у темі необов'язковий — тоді колір тексту.
     pub strong: Hsla,
-    pub muted: Hsla,
     pub rule: Hsla,
     pub table_rule: Hsla,
     pub table_header_rule: Hsla,
@@ -124,17 +123,18 @@ fn pixels(points: f32, percent: f32) -> Pixels {
     px((points * 4. / 3. * percent / 100.).round())
 }
 
-/// Рядок заввишки ціле число пікселів.
-fn line(size: Pixels, leading: f32) -> Pixels {
-    px((f32::from(size) * leading).round())
-}
-
 impl MarkdownTheme {
-    pub fn metrics(&self, points: f32) -> Metrics {
-        let size = |percent: f32| pixels(points, percent);
-        let text = size(self.sizes.text);
-        let code = size(self.sizes.code);
-        let headings = self.sizes.headings.map(size);
+    /// Розміри за кеглем `points`. Рядки й відступи — ціле число пікселів
+    /// екрана з масштабом `scale`: інакше рядки тексту стоять нерівно, а під
+    /// час гортання здригаються один відносно одного (MR-6.6).
+    pub fn metrics(&self, points: f32, scale: f32) -> Metrics {
+        let snap = |value: f32| px((value * scale).round() / scale);
+        let font = |percent: f32| pixels(points, percent);
+        let size = |percent: f32| snap(font(percent).into());
+        let line = |size: Pixels, leading: f32| snap(f32::from(size) * leading);
+        let text = font(self.sizes.text);
+        let code = font(self.sizes.code);
+        let headings = self.sizes.headings.map(font);
         let s = &self.spacing;
         Metrics {
             text,
@@ -178,8 +178,8 @@ impl MarkdownTheme {
         }
         let name = root.get("name").and_then(|v| v.as_str()).ok_or("no `name`")?.to_string();
         let colors = table(&root, "colors")?;
-        const COLORS: [&str; 17] = [
-            "background", "text", "heading", "strong", "muted", "rule", "table_rule", "table_header_rule",
+        const COLORS: [&str; 16] = [
+            "background", "text", "heading", "strong", "rule", "table_rule", "table_header_rule",
             "code_block_background", "code_block_border", "inline_code_background", "inline_code_border",
             "inline_code_text", "quote_border", "quote_text", "link", "selection",
         ];
@@ -195,7 +195,6 @@ impl MarkdownTheme {
             text: color("text")?,
             heading: color("heading")?,
             strong: if colors.contains_key("strong") { color("strong")? } else { color("text")? },
-            muted: color("muted")?,
             rule: color("rule")?,
             table_rule: color("table_rule")?,
             table_header_rule: color("table_header_rule")?,
@@ -345,15 +344,15 @@ mod tests {
     #[test]
     fn пікселі_цілі() {
         let theme = MarkdownTheme::parse(BUILTIN[0].1).unwrap();
-        let m = theme.metrics(12.);
+        let m = theme.metrics(12., 1.);
         assert_eq!(m.text, px(16.));
         assert_eq!(m.headings[0], px(36.));
         assert_eq!(m.code, px(14.));
         // Інтервал тексту: `midnight` — 1.4, `light` — 1.6.
         assert_eq!(m.text_line, px(22.));
         let light = MarkdownTheme::parse(BUILTIN[1].1).unwrap();
-        assert_eq!(light.metrics(12.).text_line, px(26.));
-        let m = theme.metrics(13.);
+        assert_eq!(light.metrics(12., 1.).text_line, px(26.));
+        let m = theme.metrics(13., 1.);
         for size in [m.text, m.code, m.text_line, m.block, m.headings[2]] {
             assert_eq!(f32::from(size).fract(), 0.);
         }

@@ -93,8 +93,10 @@ impl Alacritty {
             _ => return None,
         };
         let exit = if kind == MarkKind::D { prompt.params.first().and_then(|code| code.parse().ok()) } else { None };
+        let key = prompt.params.iter().find_map(|param| param.strip_prefix("zmc=")).map(str::to_string);
+        let number = prompt.params.iter().find_map(|param| param.strip_prefix("n=")?.parse().ok());
         let line = if prompt.alt { None } else { self.line_of_row(prompt.row) };
-        Some(Mark { kind, exit, row: prompt.point.line.0.max(0) as usize, col: prompt.point.column.0, grid_row: prompt.row, line })
+        Some(Mark { kind, exit, key, prompt: number, row: prompt.point.line.0.max(0) as usize, col: prompt.point.column.0, grid_row: prompt.row, line })
     }
 
     /// Логічний рядок, якому належить рядок сітки з наскрізним номером `row`;
@@ -134,13 +136,17 @@ impl Alacritty {
         if self.term.mode().contains(TermMode::ALT_SCREEN) {
             return Vec::new();
         }
-        let grid = self.term.grid();
+        Self::groups_in(self.term.grid())
+    }
+
+    /// Межі логічних рядків сітки `grid` (`groups`).
+    fn groups_in(grid: &Grid<alacritty_terminal::term::cell::Cell>) -> Vec<(i32, i32)> {
         let columns = grid.columns();
         let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
         let mut groups = Vec::new();
         let mut start = top;
         for line in top..=bottom {
-            if !self.wrapped(line) || line == bottom {
+            if !Self::wraps(grid, line) || line == bottom {
                 groups.push((start, line));
                 start = line + 1;
             }
@@ -194,7 +200,11 @@ impl Alacritty {
 
     /// Клітинки рядків сітки `first..=last` підряд.
     fn group_cells(&self, first: i32, last: i32) -> Vec<Cell> {
-        let grid = self.term.grid();
+        Self::cells_in(self.term.grid(), first, last)
+    }
+
+    /// Клітинки рядків `first..=last` сітки `grid`.
+    fn cells_in(grid: &Grid<alacritty_terminal::term::cell::Cell>, first: i32, last: i32) -> Vec<Cell> {
         let columns = grid.columns();
         let mut cells = Vec::with_capacity(columns * (last - first + 1) as usize);
         for line in first..=last {
@@ -211,7 +221,12 @@ impl Alacritty {
 
 /// Клітинка alacritty — у нашу; `links` — таблиця гіперпосилань екрана.
 fn convert(from: &alacritty_terminal::term::cell::Cell, to: &mut Cell, links: Option<&mut Vec<String>>) {
-    to.c = from.c;
+    // На початку пропуску табуляції alacritty кладе сам `\t` — мітку для
+    // копіювання тексту. Клітинка екрана — одне знакомісце, і табуляція в ній
+    // — пробіл: інакше рядок журналу мав би `\t` і ще пробіли пропуску, і
+    // гортання розгорнуло б табуляцію вдруге (`modified:` git status їхав
+    // праворуч).
+    to.c = if from.c == '\t' { ' ' } else { from.c };
     to.extra.clear();
     if let Some(extra) = from.zerowidth() {
         to.extra.extend_from_slice(extra);
@@ -389,6 +404,18 @@ impl Emulator for Alacritty {
         let groups = self.groups();
         let skip = (from.0 - dropped) as usize;
         Ok(groups.iter().skip(skip).take(count).map(|&(first, last)| self.group_cells(first, last)).collect())
+    }
+
+    fn final_lines(&self) -> Vec<Vec<Cell>> {
+        let grid = self.term.primary_grid();
+        let (_, partial) = self.dropped();
+        Self::groups_in(grid).into_iter().skip(usize::from(partial)).map(|(first, last)| Self::cells_in(grid, first, last)).collect()
+    }
+
+    fn filled_rows(&self) -> usize {
+        let grid = self.term.primary_grid();
+        let columns = grid.columns();
+        (0..grid.screen_lines() as i32).filter(|&line| (0..columns).any(|c| grid[Line(line)][Column(c)].c != ' ')).count()
     }
 
     fn first_line(&self) -> LineNo {

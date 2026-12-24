@@ -6,7 +6,6 @@
 use crate::asked::Ask as _;
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::future::Future;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,20 +18,11 @@ use mc_vfs::{DirEntry, Meta, VfsError, VfsPath, VfsResult};
 /// Номери й імена користувачів чи груп.
 pub type IdNames = Vec<(u32, String)>;
 
-/// Перше читання вікна файла (`ViewFile.window`, SPEC instant-open FO-11.5):
-/// байти `[start, end)`; `cut` — `start` посеред рядка, на межі шматка, і
-/// тоді `utf8` — сторінка вікна, а `chars` і `bytes` — довжина рядка перед
-/// `start` у знаках і байтах файла (FO-2.3, FO-3.2).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileWindow {
-    pub start: u64,
-    pub end: u64,
-    pub data: Vec<u8>,
-    pub cut: bool,
-    pub utf8: bool,
-    pub chars: u64,
-    pub bytes: u64,
-}
+/// Вивід команди `Launch::capture`: stdout, stderr, код (`None` — убито сигналом).
+pub type Captured = (Vec<u8>, Vec<u8>, Option<i32>);
+
+/// Перше читання вікна файла — правило й тип у `mc_vfs::viewtext`.
+pub use mc_vfs::viewtext::FileWindow;
 
 /// Початок файла для переглядача (`Viewer.open`, `ViewFile.probe`).
 #[derive(Clone)]
@@ -170,14 +160,16 @@ pub struct Listing {
 }
 
 /// Виклик без відповіді для людини з `result :Result(Void)` (SC-8.3): і
-/// помилка зв'язку, і помилка хоста — у журнал.
-pub(crate) async fn fire_result<T: ResultReply + 'static>(what: &'static str, promise: impl Future<Output = capnp::Result<capnp::capability::Response<T>>>) {
-    let checked = match promise.await {
-        Ok(reply) => T::check(&reply),
-        Err(err) => Err(rpc(err)),
-    };
-    if let Err(err) = checked {
-        log::warn!("{what}: {err}");
+/// помилка зв'язку, і помилка хоста — у журнал. Читач відповіді для `Ask`.
+pub(crate) fn fire_result<T: ResultReply + 'static>(what: &'static str) -> impl FnOnce(crate::asked::Answer<T>) + 'static {
+    move |answer| {
+        let checked = match answer {
+            Ok(reply) => T::check(&reply),
+            Err(err) => Err(rpc(err)),
+        };
+        if let Err(err) = checked {
+            log::warn!("{what}: {err}");
+        }
     }
 }
 
@@ -199,10 +191,12 @@ macro_rules! result_reply {
 result_reply!(history::forget_results::Owned);
 
 /// Виклик без відповіді для людини (SC-8.3): помилка — у журнал, а не
-/// мовчки.
-pub(crate) async fn fire<T: capnp::traits::Owned + 'static>(what: &'static str, promise: impl Future<Output = capnp::Result<capnp::capability::Response<T>>>) {
-    if let Err(err) = promise.await {
-        log::warn!("{what}: {err}");
+/// мовчки. Читач відповіді для `Ask`.
+pub(crate) fn fire<A: 'static>(what: &'static str) -> impl FnOnce(capnp::Result<A>) + 'static {
+    move |answer| {
+        if let Err(err) = answer {
+            log::warn!("{what}: {err}");
+        }
     }
 }
 
@@ -215,7 +209,7 @@ use crate::rpc;
 /// відповіді треба лише тоді, коли наступний крок залежить від її даних.
 pub struct Found<O, T = ()> {
     pub object: O,
-    pub reply: futures::future::LocalBoxFuture<'static, VfsResult<T>>,
+    pub reply: crate::Reply<VfsResult<T>>,
 }
 
 /// `Result(T)` відповіді: значення читає `read`.
@@ -336,10 +330,9 @@ impl Host {
     }
 
     /// Усе, що живе в сесії, з подробицями (підхоплення сесії, S-3.1).
-    pub fn session_state(&self) -> impl Future<Output = VfsResult<SessionState>> + 'static + use<> {
-        let sent = self.session.state_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn session_state(&self) -> crate::Reply<VfsResult<SessionState>> {
+        self.session.state_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let reply = reply.get().map_err(rpc)?;
             let entries = crate::document::read_entries(reply.get_entries().map_err(rpc)?)?;
             let mut operations = Vec::new();
@@ -361,29 +354,28 @@ impl Host {
                 });
             }
             Ok(SessionState { entries, operations })
-        }
+        })
     }
 
     /// Закрити свою сесію (PT-5.14): відповідь — коли Opsbox її справді
     /// закрив; `Gone` — з'єднання її вже не тримає.
-    pub fn close(&self) -> impl Future<Output = VfsResult<crate::SessionClose>> + 'static + use<> {
-        let sent = self.session.close_request().ask();
-        async move {
+    pub fn close(&self) -> crate::Reply<VfsResult<crate::SessionClose>> {
+        self.session.close_request().ask(move |reply| {
             use mc_proto::opsbox_capnp::session_close;
-            let reply = sent.await.map_err(rpc)?;
+            let reply = reply.map_err(rpc)?;
             let result = reply.get().and_then(|r| r.get_result()).map_err(rpc)?;
             Ok(match result.which().map_err(|err| mc_vfs::VfsError::Protocol(err.to_string()))? {
                 session_close::Closed(_) => crate::SessionClose::Closed,
                 session_close::Gone(_) => crate::SessionClose::Gone,
             })
-        }
+        })
     }
 
     /// Точка повернення вікна — у сесію (S-2.3).
-    pub fn set_return_point(&self, text: &str) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn set_return_point(&self, text: &str) -> crate::Reply<()> {
         let mut request = self.session.set_return_point_request();
         request.get().set_text(text.as_bytes());
-        fire("setReturnPoint", request.ask())
+        request.ask(fire("setReturnPoint"))
     }
 }
 
@@ -444,20 +436,20 @@ impl Files {
     }
 
     /// `write`, дочекавшись відповіді: відмова — тут, місце — у `Writer`.
-    pub fn open_writer(&self, path: &VfsPath, how: mc_vfs::WriteMode, sync: bool, sparse: bool, create_mode: Option<u32>) -> impl Future<Output = VfsResult<Writer>> + 'static + use<> {
+    pub fn open_writer(&self, path: &VfsPath, how: mc_vfs::WriteMode, sync: bool, sparse: bool, create_mode: Option<u32>) -> crate::Reply<VfsResult<Writer>> {
         let Found { object, reply } = self.write(path, how, sync, sparse, create_mode);
-        async move { reply.await.map(|offset| object.at(offset)) }
+        reply.map(move |offset| offset.map(|offset| object.at(offset)))
     }
 
     /// Файл цілком — потоком у Opsbox, який пише його на місце з `fsync`
     /// (P-8.2, SPEC §45.2); шматки йдуть, не чекаючи відповіді запису.
-    pub fn write_stream(&self, path: &VfsPath, data: Vec<u8>) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn write_stream(&self, path: &VfsPath, data: Vec<u8>) -> crate::Reply<VfsResult<()>> {
         let Found { object, reply } = self.write(path, mc_vfs::WriteMode::Replace, true, false, None);
         object.send_all(data, reply)
     }
 
     /// Невеликий файл цілком (скрипт меню, блок редактора).
-    pub fn write_all(&self, path: &VfsPath, data: &[u8]) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn write_all(&self, path: &VfsPath, data: &[u8]) -> crate::Reply<VfsResult<()>> {
         self.write_stream(path, data.to_vec())
     }
 
@@ -466,134 +458,138 @@ impl Files {
 
     /// Дія `act` над вузлом `path` конвеєром: помилку знаходження несе сама
     /// дія (об'єкт-відмова, PT-2.30).
-    fn on<T, F, A>(&self, path: &VfsPath, follow: bool, act: A) -> impl Future<Output = VfsResult<T>> + 'static + use<T, F, A>
-    where
-        F: Future<Output = VfsResult<T>> + 'static,
-        A: FnOnce(&Node) -> F,
-    {
+    fn on<T: 'static>(&self, path: &VfsPath, follow: bool, act: impl FnOnce(&Node) -> crate::Reply<VfsResult<T>>) -> crate::Reply<VfsResult<T>> {
         let Found { object, reply } = self.node(path, follow);
         let done = act(&object);
-        async move { futures::join!(reply, done).1 }
+        reply.join(done).map(|(_, done)| done)
     }
 
-    pub fn metadata(&self, path: &VfsPath, follow: bool) -> impl Future<Output = VfsResult<Meta>> + 'static + use<> {
+    pub fn metadata(&self, path: &VfsPath, follow: bool) -> crate::Reply<VfsResult<Meta>> {
         self.node(path, follow).reply
     }
 
-    pub fn read_link(&self, path: &VfsPath) -> impl Future<Output = VfsResult<PathBuf>> + 'static + use<> {
+    pub fn read_link(&self, path: &VfsPath) -> crate::Reply<VfsResult<PathBuf>> {
         self.on(path, false, Node::read_link)
     }
 
     /// Файл, симлінк, спецфайл чи порожній каталог — за видом.
-    pub fn remove(&self, path: &VfsPath) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn remove(&self, path: &VfsPath) -> crate::Reply<VfsResult<()>> {
         self.on(path, false, Node::remove)
     }
 
-    pub fn rename(&self, from: &VfsPath, to: &VfsPath) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn rename(&self, from: &VfsPath, to: &VfsPath) -> crate::Reply<VfsResult<()>> {
         let to = to.clone();
         self.on(from, false, move |node| {
-            let renamed = node.rename(&to).reply;
-            async move { renamed.await.map(drop) }
+            node.rename(&to).reply.map(|renamed| renamed.map(drop))
         })
     }
 
     /// Власник, права, часи одним викликом (PT-6.15).
-    pub fn set_attributes(&self, path: &VfsPath, attributes: &mc_vfs::Attributes) -> impl Future<Output = VfsResult<(Meta, Vec<mc_vfs::AttributeFailure>)>> + 'static + use<> {
+    pub fn set_attributes(&self, path: &VfsPath, attributes: &mc_vfs::Attributes) -> crate::Reply<VfsResult<(Meta, Vec<mc_vfs::AttributeFailure>)>> {
         let attributes = *attributes;
         self.on(path, true, move |node| node.set_attributes(&attributes))
     }
 
-    pub fn undo_append(&self, path: &VfsPath, anchor: mc_vfs::Anchor) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn undo_append(&self, path: &VfsPath, anchor: mc_vfs::Anchor) -> crate::Reply<VfsResult<()>> {
         self.on(path, true, move |node| node.undo_append(anchor))
     }
 
     /// Вільне й усе місце; не дізнатися — помилка.
-    pub fn statfs(&self, path: &VfsPath) -> impl Future<Output = VfsResult<(u64, u64)>> + 'static + use<> {
+    pub fn statfs(&self, path: &VfsPath) -> crate::Reply<VfsResult<(u64, u64)>> {
         self.on(path, true, Node::statfs)
     }
 
-    pub fn dir_size(&self, path: &VfsPath) -> impl Future<Output = VfsResult<u64>> + 'static + use<> {
+    pub fn dir_size(&self, path: &VfsPath) -> crate::Reply<VfsResult<u64>> {
         self.on(path, true, Node::dir_size)
     }
 
-    pub fn canonicalize(&self, path: &VfsPath) -> impl Future<Output = VfsResult<VfsPath>> + 'static + use<> {
+    /// Чи файл розріджений (EN-2.1, R-133).
+    pub fn is_sparse(&self, path: &VfsPath) -> crate::Reply<VfsResult<bool>> {
+        self.on(path, true, Node::is_sparse)
+    }
+
+    pub fn canonicalize(&self, path: &VfsPath) -> crate::Reply<VfsResult<VfsPath>> {
         self.on(path, false, Node::canonicalize)
     }
 
     /// Режим Info (F-1.18, PT-6.19) за повним шляхом — для панелізованого
     /// списку: вузол і `info` конвеєром, одне очікування.
-    pub fn info(&self, path: &VfsPath) -> impl Future<Output = VfsResult<PathInfo>> + 'static + use<> {
+    pub fn info(&self, path: &VfsPath) -> crate::Reply<VfsResult<PathInfo>> {
         self.on(path, false, Node::info)
     }
 
     /// Чи можна писати місце на хості до запису (SPEC §45.2): наявне — його
     /// вузол, нове — каталог, де воно з'явиться.
-    pub fn writable(&self, path: &VfsPath) -> impl Future<Output = mc_vfs::Writable> + 'static + use<> {
+    pub fn writable(&self, path: &VfsPath) -> crate::Reply<mc_vfs::Writable> {
         let Found { object, reply } = self.node(path, true);
         let answer = object.writable();
         let parent = path.parent().map(|dir| self.node(&dir, true).object);
-        async move {
-            let (found, answer) = futures::join!(reply, answer);
+        // Каталог питають лише тоді, коли місця нема: продовженням.
+        reply.join(answer).then(move |(found, answer)| -> futures::future::LocalBoxFuture<'static, mc_vfs::Writable> {
             match (found, parent) {
-                (Err(VfsError::NotFound), Some(dir)) => dir.writable().await,
-                _ => answer,
+                (Err(VfsError::NotFound), Some(dir)) => Box::pin(dir.writable()),
+                _ => Box::pin(std::future::ready(answer)),
             }
-        }
+        })
     }
 
     /// `count` байтів від `offset` (переглядач, P-6.2).
-    pub fn read_range(&self, path: &VfsPath, offset: u64, count: usize) -> impl Future<Output = VfsResult<Vec<u8>>> + 'static + use<> {
+    pub fn read_range(&self, path: &VfsPath, offset: u64, count: usize) -> crate::Reply<VfsResult<Vec<u8>>> {
         self.on(path, true, move |node| node.read(offset, count.max(1) as u64))
     }
 
     /// Файл цілком: Opsbox шле його шматками в приймач (P-5.3).
-    pub fn read_all(&self, path: &VfsPath) -> impl Future<Output = VfsResult<Vec<u8>>> + 'static + use<> {
+    pub fn read_all(&self, path: &VfsPath) -> crate::Reply<VfsResult<Vec<u8>>> {
         self.on(path, true, Node::read_all)
     }
 
     /// Файл цілком потоком у файл `file` машини Pult (копія для програми
     /// робочого столу): у пам'яті він не збирається.
-    pub fn read_into(&self, path: &VfsPath, file: std::fs::File) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn read_into(&self, path: &VfsPath, file: std::fs::File) -> crate::Reply<VfsResult<()>> {
         self.on(path, true, move |node| node.read_into(file))
     }
 
     /// Користувачі й групи машини, де лежить `path` (діалог chown).
-    pub fn owner_tables(&self, path: &VfsPath) -> impl Future<Output = VfsResult<(IdNames, IdNames)>> + 'static + use<> {
+    pub fn owner_tables(&self, path: &VfsPath) -> crate::Reply<VfsResult<(IdNames, IdNames)>> {
         self.on(path, true, Node::owner_tables)
     }
 
     /// Тимчасовий файл `name` з умістом `data` на хості — копія вікна
     /// (bigjob entities EN-4); `executable` — команда користувача,
     /// привезена з машини Pult (P-8.1). Копія — з об'єктом `Copy` (PT-6.26).
-    pub fn temp_file(&self, name: &std::ffi::OsStr, data: &[u8], executable: bool) -> impl Future<Output = VfsResult<(CopyInfo, copy::Client)>> + 'static + use<> {
+    /// Дані понад `DATA_LIMIT` — відмова `TooLarge` без виклику: одним
+    /// повідомленням вони обірвали б з'єднання (P-5.3, R-23).
+    pub fn temp_file(&self, name: &std::ffi::OsStr, data: &[u8], executable: bool) -> crate::Reply<VfsResult<(CopyInfo, copy::Client)>> {
+        let size = data.len();
+        if size > mc_proto::DATA_LIMIT {
+            return crate::Reply::ready(Err(mc_vfs::VfsError::TooLarge(size as u64)));
+        }
         let mut request = self.client.temp_file_request();
         request.get().set_name(name.as_bytes());
         request.get().set_data(data);
         request.get().set_executable(executable);
-        let sent = request.ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let info = take(reply.get().and_then(|r| r.get_result()), CopyInfo::read)?;
             Ok((info, reply.get().and_then(|r| r.get_copy()).map_err(rpc)?))
-        }
+        })
     }
 
     /// Місце — у локальну копію вікна на хості Opsbox; `policy` — чи
     /// повертати змінене на кінці власника (EN-4.1). Копія — з об'єктом
     /// `Copy` (PT-6.26).
-    pub fn local_copy(&self, path: &VfsPath, policy: CopyPolicy) -> impl Future<Output = VfsResult<(CopyInfo, copy::Client)>> + 'static + use<> {
+    pub fn local_copy(&self, path: &VfsPath, policy: CopyPolicy) -> crate::Reply<VfsResult<(CopyInfo, copy::Client)>> {
         let mut request = self.client.local_copy_request();
         convert::write_path(request.get().init_path(), path);
         request.get().set_policy(match policy {
             CopyPolicy::Never => mc_proto::opsbox_capnp::CopyPolicy::Never,
             CopyPolicy::AtEnd => mc_proto::opsbox_capnp::CopyPolicy::AtEnd,
         });
-        let sent = request.ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let info = take(reply.get().and_then(|r| r.get_result()), CopyInfo::read)?;
             Ok((info, reply.get().and_then(|r| r.get_copy()).map_err(rpc)?))
-        }
+        })
     }
 
     /// Копія вікна `id` за номером — конвеєром, без очікування (PT-5.13):
@@ -608,22 +604,21 @@ impl Files {
 
 /// Копію вікна відпущено (`Copy.release`); `keep` — лишити людині.
 /// Результат — черзі звільнень (PT-5.1): помилку транспорту вона відрізняє.
-pub(crate) fn release_copy(copy: &copy::Client, keep: bool) -> impl Future<Output = capnp::Result<()>> + 'static + use<> {
+pub(crate) fn release_copy(copy: &copy::Client, keep: bool) -> crate::Reply<capnp::Result<()>> {
     let mut request = copy.release_request();
     request.get().set_keep(keep);
-    let sent = request.ask();
-    async move { sent.await.map(drop) }
+    request.ask(|reply| reply.map(drop))
 }
 
 impl Panel {
-    pub fn entry(&self, name: OsString, path: &VfsPath) -> impl Future<Output = VfsResult<DirEntry>> + 'static + use<> {
+    pub fn entry(&self, name: OsString, path: &VfsPath) -> crate::Reply<VfsResult<DirEntry>> {
         let mut request = self.client.entry_request();
         request.get().set_name(name.as_bytes());
         convert::write_path(request.get().init_path(), path);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), convert::read_entry)
-        }
+        })
     }
 
     /// Панелізація на хості: корінь списку й записи з позиціями.
@@ -631,24 +626,24 @@ impl Panel {
     pub fn panelize(
         &self,
         root: &VfsPath,
-        names: &[String],
-    ) -> impl Future<Output = VfsResult<(VfsPath, Vec<(DirEntry, Option<mc_textfile::position::Position>)>)>> + 'static + use<> {
+        names: &[OsString],
+    ) -> crate::Reply<VfsResult<(VfsPath, Vec<(DirEntry, Option<mc_textfile::position::Position>)>)>> {
         let mut request = self.client.panelize_request();
         convert::write_path(request.get().init_root(), root);
         {
             let mut list = request.get().init_names(names.len() as u32);
             for (i, name) in names.iter().enumerate() {
-                list.set(i as u32, name);
+                list.set(i as u32, name.as_encoded_bytes());
             }
         }
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |panelized: mc_proto::opsbox_capnp::panelized::Reader<'_>| {
                 let root = convert::read_path(panelized.get_root()?)?;
                 let items = panelized.get_items()?.iter().map(convert::read_panel_item).collect::<capnp::Result<Vec<_>>>()?;
                 Ok((root, items))
             })
-        }
+        })
     }
 
     /// Перечитати записи панелізованого списку.
@@ -657,7 +652,7 @@ impl Panel {
         &self,
         root: &VfsPath,
         names: &[(OsString, Option<mc_textfile::position::Position>)],
-    ) -> impl Future<Output = VfsResult<Vec<(DirEntry, Option<mc_textfile::position::Position>)>>> + 'static + use<> {
+    ) -> crate::Reply<VfsResult<Vec<(DirEntry, Option<mc_textfile::position::Position>)>>> {
         let mut request = self.client.restat_request();
         convert::write_path(request.get().init_root(), root);
         {
@@ -671,77 +666,71 @@ impl Panel {
                 }
             }
         }
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |items: mc_proto::opsbox_capnp::panel_items::Reader<'_>| {
                 items.get_items()?.iter().map(convert::read_panel_item).collect::<capnp::Result<Vec<_>>>()
             })
-        }
+        })
     }
 }
 
 impl Vfs {
     /// Підключення SFTP-панелі з хоста Opsbox (P-8.4).
     /// Підключення до машини SFTP-панелі чи `ops://` (`ops`).
-    pub fn connect(&self, server: &mc_vfs::Server, ops: bool, password: Option<&str>, trust: bool) -> impl Future<Output = VfsResult<()>> + 'static + use<> {
+    pub fn connect(&self, server: &mc_vfs::Server, ops: bool, questions: mc_vfs::ssh::Questions) -> crate::Reply<VfsResult<()>> {
         let mut request = self.client.connect_request();
         convert::write_server(request.get().init_server(), server);
         request.get().set_ops(ops);
-        if let Some(password) = password {
-            request.get().set_password(password);
-            request.get().set_has_password(true);
-        }
-        request.get().set_trust(trust);
-        async move {
-            let reply = request.long().await.map_err(rpc)?;
+        request.get().set_asker(crate::camp::asker_client(questions));
+        request.long(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
-        }
+        })
     }
 
     /// Active VFS (B-045): архіви в кеші й сервери SFTP Opsbox.
-    pub fn active(&self) -> impl Future<Output = VfsResult<Vec<String>>> + 'static + use<> {
-        let sent = self.client.active_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn active(&self) -> crate::Reply<VfsResult<Vec<String>>> {
+        self.client.active_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let paths = reply.get().and_then(|r| r.get_paths()).map_err(rpc)?;
             paths.iter().map(|p| p.map(|p| String::from_utf8_lossy(p).into_owned())).collect::<capnp::Result<Vec<_>>>().map_err(rpc)
-        }
+        })
     }
 
     /// «Free VFSs now» (PT-6.22): усе, чого не тримає жоден живий об'єкт
     /// сесій табору (каталог панелі, вузол, файл переглядача, пункт списку).
-    pub fn free(&self) -> impl Future<Output = ()> + 'static + use<> {
-        fire("freeVfs", self.client.free_request().ask())
+    pub fn free(&self) -> crate::Reply<()> {
+        self.client.free_request().ask(fire("freeVfs"))
     }
 }
 
 impl History {
     /// Записи історії файлів — геть (B-015).
-    pub fn forget(&self, paths: &[String]) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn forget(&self, paths: &[String]) -> crate::Reply<()> {
         let mut request = self.client.forget_request();
         let mut list = request.get().init_paths(paths.len() as u32);
         for (index, path) in paths.iter().enumerate() {
             list.set(index as u32, path.as_bytes());
         }
-        fire_result("forgetFiles", request.ask())
+        request.ask(fire_result("forgetFiles"))
     }
 
     /// Історія переглянутих і редагованих файлів, від старих до свіжих.
-    pub fn files(&self) -> impl Future<Output = VfsResult<Vec<String>>> + 'static + use<> {
-        let sent = self.client.files_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn files(&self) -> crate::Reply<VfsResult<Vec<String>>> {
+        self.client.files_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |list| {
                 list.get_paths()?.iter().map(|p| p.map(|p| String::from_utf8_lossy(p).into_owned())).collect()
             })
-        }
+        })
     }
 }
 
 impl Launch {
     /// `sh -c command` на хості в каталозі `cwd`: stdout, stderr, код
     /// (`None` — процес убито сигналом).
-    pub fn capture(&self, command: &str, cwd: &Path) -> impl Future<Output = VfsResult<(Vec<u8>, Vec<u8>, Option<i32>)>> + 'static + use<> {
+    pub fn capture(&self, command: &str, cwd: &Path) -> crate::Reply<VfsResult<Captured>> {
         let mut request = self.client.run_request();
         {
             let mut params = request.get();
@@ -752,12 +741,12 @@ impl Launch {
             params.set_cwd(cwd.as_os_str().as_bytes());
             params.set_capture_stdout(true);
         }
-        async move {
-            let reply = request.long().await.map_err(rpc)?;
+        request.long(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), |out| {
                 Ok((out.get_stdout()?.to_vec(), out.get_stderr()?.to_vec(), out.get_has_code().then(|| out.get_code())))
             })
-        }
+        })
     }
 }
 

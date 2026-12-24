@@ -5,8 +5,9 @@
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::rc::Rc;
 
 use mc_session::{CampLink, Found, Host, Take};
 use mc_vfs::{AttributeStep, Attributes, ModeMasks, Times, VfsError, VfsPath, WriteMode};
@@ -54,27 +55,22 @@ impl Opsbox {
         std::env::temp_dir().join(format!("zmc-{}", self.id))
     }
 
-    /// `attach` і рукостискання.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, std::process::Child) {
+    /// З'єднання і рукостискання.
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, common::Wire) {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        let mut child = command
+        command.arg("ensure");
+        command
             .env("ZMC_TMPDIR", self.run_dir())
-            .env("XDG_STATE_HOME", self.state_dir())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+            .env("XDG_STATE_HOME", self.state_dir());
+        let mut child = common::enter(&mut command, None);
+        let (connection, driver) = child.connection();
         ex.spawn(driver).detach();
         (CampLink::hello_as(connection, "laptop", mc_proto::BUILD).await.unwrap(), child)
     }
 }
 
 async fn host(camp: &CampLink) -> Host {
-    camp.take(Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap().host
+    camp.take(Take::New, 1).await.unwrap().host
 }
 
 /// Під root права не діють: сценарії з відмовою тоді не перевірити.
@@ -195,6 +191,36 @@ fn rewrite_з_unchanged() {
     });
 }
 
+/// SPEC section-write SW-1.4 (R-24): копія розділу Markdown пише назад
+/// `rewrite` вузла; записане, що розпалось на два розділи, дає вузлу
+/// зіпсований квиток, і наступний запис відмовляє — і з `unchanged`, і за
+/// шляхом («Overwrite it? Yes»), — а не пише весь текст у першу частину.
+#[test]
+fn розділ_після_розпаду_не_переписується() {
+    run(async |host, dir| {
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "# A\nперший\n# B\nдругий\n").unwrap();
+        let root = VfsPath::Markdown { file: Box::new(local(&path)), inner: String::new() };
+        host.panel().read_dir(&root, true).await.unwrap();
+        let section = root.join("01 A.md");
+        let node = host.files().node(&section, true);
+        node.reply.await.unwrap();
+        let rewrite = |content: &str, unchanged: bool| {
+            let Found { object, reply } = node.object.rewrite(WriteMode::Replace, false, false, unchanged);
+            object.send_all(content.as_bytes().to_vec(), reply)
+        };
+        assert_eq!(rewrite("# A\nперший\n# Next\nще\n", true).await, Ok(()));
+        let split = "# A\nперший\n# Next\nще\n# B\nдругий\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), split);
+        let refused = rewrite("# A\nперший\n# Next\nще і ще\n", true).await;
+        assert!(matches!(&refused, Err(VfsError::Io(text)) if text.contains("no longer where it was")), "{refused:?}");
+        assert!(rewrite("# A\nперший\n# Next\nще і ще\n", false).await.is_err());
+        let Found { object, reply } = host.files().write(&section, WriteMode::Replace, true, false, None);
+        assert!(object.send_all("# A\nчуже\n".as_bytes().to_vec(), reply).await.is_err(), "за шляхом без квитка — ні");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), split, "документ не змінено");
+    });
+}
+
 /// PT-6.15: `setAttributes` з масками дає права, як `chmod.c`; чужий
 /// власник без прав root — збій кроку `owner` у переліку, а права й час
 /// поставлено.
@@ -218,7 +244,8 @@ fn атрибути_одним_викликом() {
         let node = host.files().node(&local(&path), true);
         let (meta, failures) = node.object.set_attributes(&attributes).await.unwrap();
         assert_eq!(failures.iter().map(|f| f.step).collect::<Vec<_>>(), vec![AttributeStep::Owner]);
-        assert_eq!(failures[0].error, VfsError::PermissionDenied);
+        // chown не від root — EPERM, текстом MC, а не «Permission denied» (R-231).
+        assert_eq!(failures[0].error, VfsError::Io("Operation not permitted (1)".into()));
         assert_eq!(meta.mode & 0o7777, 0o600);
         let on_disk = std::fs::metadata(&path).unwrap();
         assert_eq!((on_disk.mtime(), on_disk.mtime_nsec()), (1_100_000_000, 3));

@@ -73,7 +73,7 @@ pub struct Waiting {
     pub secret: bool,
 }
 
-/// Сигнальна клавіша термінала (PT-2.39): Ctrl+C, Ctrl+\, Ctrl+Z.
+/// Сигнальна клавіша термінала (PT-2.39): Ctl-c, Ctl-\, Ctl-z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Interrupt,
@@ -120,6 +120,10 @@ pub struct Terminal {
     input: RefCell<VecDeque<u8>>,
     /// Шматок, який цикл запису зараз пише в pty.
     inflight: Cell<bool>,
+    /// Шматок, що пишеться, відкинуто: ставить `control` синхронно, до
+    /// `tcflush`, а цикл запису перевіряє перед кожним `write` (R-171) —
+    /// канал лише будить цикл, що чекає місця в pty.
+    dropped: Cell<bool>,
     /// Ті, хто чекає, поки ввід дописано (`flushed`).
     flushed: RefCell<Vec<smol::channel::Sender<()>>>,
     wake: smol::channel::Sender<()>,
@@ -157,6 +161,7 @@ impl Terminal {
             held: RefCell::default(),
             input: RefCell::default(),
             inflight: Cell::new(false),
+            dropped: Cell::new(false),
             flushed: RefCell::default(),
             wake,
             discard,
@@ -175,6 +180,13 @@ impl Terminal {
 
     pub fn pid(&self) -> u32 {
         self.pty.pid()
+    }
+
+    /// Текст на екран повз програму й фільтр — як ехо оболонки до запуску
+    /// програми (рядок команди Run, B-167). Кличеться до першого виводу.
+    pub fn preface(&self, bytes: &[u8]) {
+        self.emulator.borrow_mut().feed(bytes);
+        self.after_feed();
     }
 
     /// Ввід програмі.
@@ -228,6 +240,7 @@ impl Terminal {
         if termios.is_some_and(|t| t.c_lflag & libc::NOFLSH == 0) {
             self.input.borrow_mut().clear();
             if self.inflight.get() {
+                self.dropped.set(true);
                 let _ = self.discard.try_send(());
             }
             self.pty.flush_input();
@@ -281,8 +294,18 @@ impl Terminal {
         self.emulator.borrow().first_line()
     }
 
+    /// Кінцевий текст основного екрана (`Emulator::final_lines`).
+    pub fn final_lines(&self) -> Vec<Vec<ScreenCell>> {
+        self.emulator.borrow().final_lines()
+    }
+
     pub fn end_line(&self) -> LineNo {
         self.emulator.borrow().end_line()
+    }
+
+    /// Непорожніх рядків основного екрана (`Emulator::filled_rows`).
+    pub fn filled_rows(&self) -> usize {
+        self.emulator.borrow().filled_rows()
     }
 
     pub fn text(&self, from: DocPoint, to: DocPoint) -> String {
@@ -487,11 +510,13 @@ async fn write_loop(weak: Weak<Terminal>, handle: Rc<Handle>, woken: smol::chann
                 }
                 let n = input.len().min(CHUNK);
                 terminal.inflight.set(true);
+                terminal.dropped.set(false);
                 input.drain(..n).collect::<Vec<u8>>()
             };
             // Відкидання до цього шматка його не стосується.
             while discard.try_recv().is_ok() {}
-            let written = smol::future::or(async { Some(handle.write_all(&chunk).await) }, async {
+            let dropped = || weak.upgrade().is_none_or(|terminal| terminal.dropped.get());
+            let written = smol::future::or(async { Some(handle.write_all(&chunk, dropped).await) }, async {
                 let _ = discard.recv().await;
                 None
             })
@@ -618,6 +643,18 @@ mod tests {
         });
     }
 
+    /// Пароль через `/dev/tty`, як питають ssh, git і `getpass` (R-52).
+    #[test]
+    fn пароль_через_dev_tty() {
+        with_terminal("stty -echo; printf 'Password: ' >/dev/tty; read -r secret </dev/tty; stty echo; echo \"<$secret>\"", async |terminal, _, events| {
+            let password = Some(Waiting { question: "Password: ".into(), secret: true });
+            assert!(until(|| terminal.waiting() == password).await, "пароль: {:?} {}", terminal.waiting(), text(&terminal));
+            terminal.write(b"pw\r");
+            assert_eq!(exited(&events).await, 0);
+            assert!(text(&terminal).contains("<pw>"), "{}", text(&terminal));
+        });
+    }
+
     #[test]
     fn не_читає_не_чекає() {
         with_terminal("echo start; sleep 1", async |terminal, _, events| {
@@ -629,9 +666,9 @@ mod tests {
     }
 
     /// Виконавець, чий будильник на кожному опитуванні — новий об'єкт:
-    /// `Waker::will_wake` між двома опитуваннями завжди хибне. Так буває в
-    /// debug-збірці, де async-task дає будильнику задачі дві адреси vtable
-    /// (живий прогін бігджобу opsbox-protocol, 100% ядра в Opsbox).
+    /// `Waker::will_wake` між двома опитуваннями завжди хибне. Так було з
+    /// async-task до DR-541 (100% ядра в Opsbox), і так законно буває, коли
+    /// майбутнє опитують із різних задач.
     fn block_on_fresh_wakers<T>(future: impl Future<Output = T>) -> T {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};

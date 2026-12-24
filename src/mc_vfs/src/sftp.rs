@@ -1,29 +1,26 @@
-//! Провайдер sftp (F-11.4, §21.5): власний клієнт на `russh` і
-//! `russh-sftp` (DR-106). З'єднання на сервер одне, живе, поки живе ZMC.
+//! Провайдер sftp (F-11.4, §21.5): протокол — `russh-sftp`, дорога до
+//! сервера — системний `ssh` (`crate::ssh`, DR-537): підсистема `sftp`
+//! каналом його спільного з'єднання. Сесія SFTP на сервер одна, жива, поки
+//! живе ZMC.
 //!
-//! Налаштування — ті самі, що в `ssh` користувача: `~/.ssh/config` (Host,
-//! HostName, User, Port, IdentityFile), агент (`SSH_AUTH_SOCK`), ключі
-//! `~/.ssh/id_*`, `~/.ssh/known_hosts`. Невідомий ключ машини й пароль
-//! вирішує людина: провайдер повертає `ConnectError`, інтерфейс питає й
-//! підключається знову.
-//!
-//! `russh` працює на `tokio`, тож провайдер тримає свій рушій на два потоки,
-//! а назовні віддає звичайні `Future`, які можна чекати будь-де.
+//! `russh-sftp` працює на `tokio`, тож провайдер тримає свій рушій на два
+//! потоки, а назовні віддає звичайні `Future`, які можна чекати будь-де.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::{ConnectError, DirEntry, Meta, Server, VfsError, VfsResult};
+use crate::ssh::{Questions, Ssh};
+use crate::{DirEntry, Meta, Server, VfsError, VfsResult};
 
 pub use crate::path::SFTP_PREFIX as PREFIX;
 
-/// Рушій `tokio` для `russh`.
+/// Рушій `tokio` для `russh-sftp`.
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -44,9 +41,11 @@ async fn on_runtime<T: Send + 'static>(future: impl Future<Output = T> + Send + 
     }
 }
 
-/// Підключення: SSH і сесія SFTP поверх нього, таблиці імен сервера.
+/// Підключення: сесія SFTP у процесі `ssh`, таблиці імен сервера. Кинуте
+/// — кінець процесу `ssh`, а з ним і каналу.
 struct Conn {
-    handle: russh::client::Handle<Client>,
+    ssh: Ssh,
+    _child: smol::process::Child,
     sftp: SftpSession,
     /// Чи відповідає сервер на запити цієї сесії (I-21.18).
     answers: Arc<Answers>,
@@ -105,14 +104,6 @@ pub async fn id_tables(server: &Server) -> VfsResult<Arc<IdTables>> {
 }
 
 
-/// Відбиток, показаний людині в питанні про невідомий ключ машини: «Yes»
-/// довіряє саме йому, а не ключу, що прийде наступним підключенням
-/// (codeReview260929 WGF #70).
-fn shown_fingerprints() -> &'static Mutex<HashMap<(String, u16), String>> {
-    static SHOWN: OnceLock<Mutex<HashMap<(String, u16), String>>> = OnceLock::new();
-    SHOWN.get_or_init(Default::default)
-}
-
 fn connections() -> &'static Mutex<HashMap<Server, Arc<Conn>>> {
     static CONNS: OnceLock<Mutex<HashMap<Server, Arc<Conn>>>> = OnceLock::new();
     CONNS.get_or_init(Default::default)
@@ -124,12 +115,13 @@ const REQUEST_TIMEOUT: u64 = 10;
 /// Чи відповідає сервер: з якої миті клієнт надіслав байти, на які ще
 /// нічого не прийшло. SFTP — запит і відповідь, тож тиша після надісланого
 /// довша за межу запиту означає мертве з'єднання: тихий обрив без RST (сон
-/// ноутбука, падіння VPN) `is_closed` не показує, доки keepalive (15 с × 3)
-/// не закриє сесію. Позначку ставить сам потік сесії (`Watched`), тож її
+/// ноутбука, падіння VPN) `ssh` помічає лише за 20 с (`ServerAliveInterval`). Позначку ставить сам потік сесії (`Watched`), тож її
 /// бачить кожна операція — і запит, і читання чи запис файла.
 #[derive(Default)]
 struct Answers {
     unanswered_since: Mutex<Option<std::time::Instant>>,
+    /// Потік скінчився: процесу `ssh` чи каналу вже нема.
+    ended: AtomicBool,
 }
 
 impl Answers {
@@ -165,8 +157,10 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Watched<S> {
     ) -> std::task::Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(poll, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.answers.received();
+        match &poll {
+            std::task::Poll::Ready(Ok(())) if buf.filled().len() > before => self.answers.received(),
+            std::task::Poll::Ready(_) => self.answers.ended.store(true, Ordering::Relaxed),
+            std::task::Poll::Pending => {}
         }
         poll
     }
@@ -196,15 +190,16 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Watched<S> {
 }
 
 impl Conn {
-    /// Живе: сесія не закрита й сервер не мовчить у відповідь на запит.
+    /// Живе: `ssh` не скінчився й сервер не мовчить у відповідь на запит.
     fn alive(&self) -> bool {
-        !self.handle.is_closed()
+        !self.answers.ended.load(Ordering::Relaxed)
             && !self.answers.silent_at(std::time::Instant::now(), std::time::Duration::from_secs(REQUEST_TIMEOUT))
     }
 }
 
 /// Живе підключення до сервера з таблиці. Мертве (сервер мовчить на запит)
-/// — геть із таблиці й закрити: наступна дія відкриє нове (I-21.18).
+/// — геть із таблиці, а з ним і його `ssh`: наступна дія відкриє нове
+/// (I-21.18).
 fn live(server: &Server) -> Option<Arc<Conn>> {
     let mut conns = connections().lock().ok()?;
     let conn = conns.get(server)?.clone();
@@ -212,446 +207,52 @@ fn live(server: &Server) -> Option<Arc<Conn>> {
         return Some(conn);
     }
     conns.remove(server);
-    drop(conns);
-    if !conn.handle.is_closed() {
-        runtime().spawn(async move {
-            let _ = conn.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-        });
-    }
     None
 }
 
-/// Що з сервера бачив клієнт під час обміну ключами.
-#[derive(Default)]
-struct HostCheck {
-    verdict: Option<ConnectError>,
-}
-
-struct Client {
-    host: String,
-    port: u16,
-    known_hosts: PathBuf,
-    trust_new_key: bool,
-    check: Arc<Mutex<HostCheck>>,
-}
-
-impl russh::client::Handler for Client {
-    type Error = russh::Error;
-
-    async fn check_server_key(&mut self, key: &russh::keys::ssh_key::PublicKey) -> Result<bool, Self::Error> {
-        let fingerprint = format!("{} {}", key.algorithm().as_str(), key.fingerprint(HashAlg::Sha256));
-        let place = (self.host.clone(), self.port);
-        // Усі рядки машини, а не перший того самого алгоритму: кілька ключів
-        // одного алгоритму в `known_hosts` — не зміна ключа (codeReview260929
-        // WGF #76).
-        let known = if self.known_hosts.exists() {
-            russh::keys::known_hosts::known_host_keys_path(&self.host, self.port, &self.known_hosts)
-        } else {
-            Ok(Vec::new())
-        };
-        let verdict = match known {
-            Ok(keys) if keys.iter().any(|(_, known)| known.key_data() == key.key_data()) => None,
-            Ok(keys) if keys.iter().any(|(_, known)| known.algorithm() == key.algorithm()) => Some(ConnectError::HostKeyChanged),
-            // «Yes» — лише ключу з відбитком, який людина бачила.
-            Ok(_) if self.trust_new_key && shown_fingerprints().lock().ok().and_then(|shown| shown.get(&place).cloned()).as_deref() == Some(fingerprint.as_str()) => {
-                if let Ok(mut shown) = shown_fingerprints().lock() {
-                    shown.remove(&place);
-                }
-                if let Some(dir) = self.known_hosts.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
-                    .err()
-                    .map(|err| ConnectError::Network(format!("Cannot write known_hosts\n{err}")))
-            }
-            Ok(_) => {
-                if let Ok(mut shown) = shown_fingerprints().lock() {
-                    shown.insert(place, fingerprint.clone());
-                }
-                Some(ConnectError::UnknownHost { fingerprints: vec![fingerprint] })
-            }
-            Err(err) => Some(ConnectError::Network(err.to_string())),
-        };
-        let accept = verdict.is_none();
-        if let Ok(mut check) = self.check.lock() {
-            check.verdict = verdict;
-        }
-        Ok(accept)
-    }
-}
-
-/// Рядки `~/.ssh/config`, що стосуються машини: HostName, User, Port,
-/// IdentityFile. Перший знайдений параметр виграє, як у `ssh`.
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-struct HostConfig {
-    host_name: Option<String>,
-    user: Option<String>,
-    port: Option<u16>,
-    identity_files: Vec<PathBuf>,
-}
-
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-}
-
-fn expand_tilde(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => home().join(rest),
-        None => PathBuf::from(path),
-    }
-}
-
-/// Шаблон `Host` (`*`, `?`, `!`-заперечення — без нього).
-fn host_matches(patterns: &str, host: &str) -> bool {
-    let mut matched = false;
-    for pattern in patterns.split_whitespace() {
-        let (negated, pattern) = match pattern.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, pattern),
-        };
-        if wildcard(pattern, host) {
-            if negated {
-                return false;
-            }
-            matched = true;
-        }
-    }
-    matched
-}
-
-fn wildcard(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some('*') => (0..=t.len()).any(|i| go(&p[1..], &t[i..])),
-            Some('?') => !t.is_empty() && go(&p[1..], &t[1..]),
-            Some(c) => t.first().is_some_and(|x| x.eq_ignore_ascii_case(c)) && go(&p[1..], &t[1..]),
-        }
-    }
-    go(&p, &t)
-}
-
-fn parse_ssh_config(text: &str, host: &str) -> HostConfig {
-    let mut config = HostConfig::default();
-    let mut active = true;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
-            Some((k, v)) => (k.to_ascii_lowercase(), v.trim_matches(|c: char| c.is_whitespace() || c == '=').trim_matches('"')),
-            None => continue,
-        };
-        match key.as_str() {
-            "host" => active = host_matches(value, host),
-            "match" => active = false,
-            _ if !active => {}
-            "hostname" if config.host_name.is_none() => config.host_name = Some(value.replace("%h", host)),
-            "user" if config.user.is_none() => config.user = Some(value.to_string()),
-            "port" if config.port.is_none() => config.port = value.parse().ok(),
-            "identityfile" => config.identity_files.push(expand_tilde(value)),
-            _ => {}
-        }
-    }
-    config
-}
-
-fn host_config(host: &str) -> HostConfig {
-    std::fs::read_to_string(home().join(".ssh/config"))
-        .map(|text| parse_ssh_config(&text, host))
-        .unwrap_or_default()
-}
-
-fn current_user() -> String {
-    std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "root".into())
-}
-
-/// Підключається до сервера (агент, ключі, потім `password`). `trust_new_key`
-/// — людина погодилась довіряти новому ключу машини: він дописується в
-/// `known_hosts`. Уже підключений сервер — нічого не робить.
-pub async fn connect(server: &Server, password: Option<String>, trust_new_key: bool) -> Result<(), ConnectError> {
+/// Підключається до сервера; питання `ssh` — через `questions`. Уже
+/// підключений сервер — нічого не робить.
+pub async fn connect(server: &Server, questions: &Questions) -> VfsResult<()> {
     if live(server).is_some() {
         return Ok(());
     }
-    let server = server.clone();
-    let conn = on_runtime(async move { open(&server, password, trust_new_key).await.map(|c| (server, c)) }).await?;
+    let ssh = Ssh::to(server);
+    ssh.open(questions).await?;
+    let conn = on_runtime(open(ssh)).await?;
     if let Ok(mut conns) = connections().lock() {
-        conns.insert(conn.0, Arc::new(conn.1));
+        conns.insert(server.clone(), Arc::new(conn));
     }
     Ok(())
 }
 
-async fn open(server: &Server, password: Option<String>, trust_new_key: bool) -> Result<Conn, ConnectError> {
-    let handle = ssh_open(server, password, trust_new_key).await?;
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|err| ConnectError::Network(err.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|err| ConnectError::Network(err.to_string()))?;
+/// Сесія SFTP каналом відкритого з'єднання `ssh`.
+async fn open(ssh: Ssh) -> VfsResult<Conn> {
+    let failed = |err: std::io::Error| VfsError::Connect(format!("ssh: {err}"));
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(failed)?;
+    let mut child = ssh.subsystem("sftp", theirs).map_err(failed)?;
+    ours.set_nonblocking(true).map_err(failed)?;
     let answers = Arc::new(Answers::default());
-    let stream = Watched { inner: channel.into_stream(), answers: answers.clone() };
-    let sftp = SftpSession::new(stream)
-        .await
-        .map_err(|err| ConnectError::Network(err.to_string()))?;
+    let stream = Watched { inner: tokio::net::UnixStream::from_std(ours).map_err(failed)?, answers: answers.clone() };
+    let sftp = match SftpSession::new(stream).await {
+        Ok(sftp) => sftp,
+        // Сервер не дав SFTP: слова `ssh`, а мовчить — причина протоколу.
+        Err(err) => {
+            let _ = child.kill();
+            let ran = child.output().await.map(|out| String::from_utf8_lossy(&out.stderr).trim().to_string()).unwrap_or_default();
+            return Err(VfsError::Connect(if ran.is_empty() { err.to_string() } else { ran }));
+        }
+    };
     sftp.set_timeout(REQUEST_TIMEOUT).await;
-    Ok(Conn {
-        handle,
-        sftp,
-        answers,
-        ids: tokio::sync::OnceCell::new(),
-        exec_ok: tokio::sync::OnceCell::new(),
-    })
+    Ok(Conn { ssh, _child: child, sftp, answers, ids: tokio::sync::OnceCell::new(), exec_ok: tokio::sync::OnceCell::new() })
 }
 
-/// SSH-з'єднання з сервером: `~/.ssh/config`, `known_hosts`, агент, ключі,
-/// потім пароль. Виконується на рушії `tokio`.
-async fn ssh_open(server: &Server, password: Option<String>, trust_new_key: bool) -> Result<russh::client::Handle<Client>, ConnectError> {
-    let config = host_config(&server.host);
-    let host = config.host_name.clone().unwrap_or_else(|| server.host.clone());
-    let port = server.port.or(config.port).unwrap_or(22);
-    let user = server.user.clone().or(config.user.clone()).unwrap_or_else(current_user);
-    let check = Arc::new(Mutex::new(HostCheck::default()));
-    let client = Client {
-        host: host.clone(),
-        port,
-        known_hosts: home().join(".ssh/known_hosts"),
-        trust_new_key,
-        check: check.clone(),
-    };
-    let ssh_config = Arc::new(russh::client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(std::time::Duration::from_secs(15)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
-    let connecting = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        russh::client::connect(ssh_config, (host.as_str(), port), client),
-    )
-    .await;
-    let mut handle = match connecting {
-        Err(_) => return Err(ConnectError::Network(format!("Connection to {host} timed out"))),
-        Ok(Ok(handle)) => handle,
-        Ok(Err(err)) => {
-            let verdict = check.lock().ok().and_then(|mut c| c.verdict.take());
-            return Err(verdict.unwrap_or_else(|| ConnectError::Network(err.to_string())));
-        }
-    };
-    if !authenticate(&mut handle, &user, &config, password).await {
-        return Err(ConnectError::AuthFailed);
-    }
-    Ok(handle)
-}
-
-/// SSH-з'єднання без SFTP — для команд на машині (мультиплексор, bigjob
-/// pult-opsbox P-4.2).
-pub struct Ssh {
-    handle: Arc<russh::client::Handle<Client>>,
-}
-
-/// Подія команди на машині.
-pub enum ExecEvent {
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
-    /// Кінець команди: вихід, сигнал чи обрив (PT-7.9).
-    Exit(ExecEnd),
-}
-
-/// Як скінчилась команда в каналі exec (PT-7.9).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExecEnd {
-    /// Вийшла з кодом.
-    Exited(i32),
-    /// Убита сигналом: назва без `SIG`.
-    Signalled(String),
-    /// Кінця не видно: потік повідомлень каналу скінчився без статусу —
-    /// обірвалось SSH-з'єднання. Причина — текстом для людини.
-    Lost(String),
-}
-
-/// Потік каналу скінчився без статусу й без закриття (PT-7.9).
-pub const EXEC_LOST: &str = "the connection was lost";
-
-impl ExecEnd {
-    /// Код виходу, коли команда вийшла сама.
-    pub fn code(&self) -> Option<i32> {
-        match self {
-            Self::Exited(code) => Some(*code),
-            _ => None,
-        }
-    }
-
-    /// Причина для людини, коли команда не вийшла з кодом 0.
-    pub fn reason(&self) -> String {
-        match self {
-            Self::Exited(code) => format!("the command exited with code {code}"),
-            Self::Signalled(signal) => format!("the command was killed by signal {signal}"),
-            Self::Lost(reason) => reason.clone(),
-        }
-    }
-}
-
-/// Назва сигналу `exit-signal` без `SIG` (RFC 4254 §6.10).
-fn signal_name(signal: &russh::Sig) -> String {
-    use russh::Sig;
-    match signal {
-        Sig::ABRT => "ABRT",
-        Sig::ALRM => "ALRM",
-        Sig::FPE => "FPE",
-        Sig::HUP => "HUP",
-        Sig::ILL => "ILL",
-        Sig::INT => "INT",
-        Sig::KILL => "KILL",
-        Sig::PIPE => "PIPE",
-        Sig::QUIT => "QUIT",
-        Sig::SEGV => "SEGV",
-        Sig::TERM => "TERM",
-        Sig::USR1 => "USR1",
-        Sig::Custom(name) => name.as_str(),
-    }
-    .to_string()
-}
-
-/// Кінець команди з повідомлень каналу: статус чи сигнал, що прийшли; без
-/// них — закриття каналу без статусу чи обрив з'єднання (PT-7.9).
-fn exec_end(end: Option<ExecEnd>, closed: bool) -> ExecEnd {
-    end.unwrap_or_else(|| ExecEnd::Lost(if closed { "the command ended without an exit status".to_string() } else { EXEC_LOST.to_string() }))
-}
-
-/// Команда на машині: stdin — `Some(шматок)`, `None` — кінець вводу; вивід
-/// і вихід — подіями.
-pub struct Exec {
-    pub stdin: futures::channel::mpsc::UnboundedSender<Option<Vec<u8>>>,
-    pub events: futures::channel::mpsc::UnboundedReceiver<ExecEvent>,
-}
-
-impl Ssh {
-    /// Підключається (P-4.2): невідомий ключ, пароль — помилкою для питання.
-    pub async fn connect(server: &Server, password: Option<String>, trust_new_key: bool) -> Result<Self, ConnectError> {
-        let server = server.clone();
-        let handle = on_runtime(async move { ssh_open(&server, password, trust_new_key).await }).await?;
-        Ok(Self { handle: Arc::new(handle) })
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.handle.is_closed()
-    }
-
-    /// Команда `command` у каналі exec. sshd виконує її login shell людини,
-    /// а він буває не POSIX (fish, tcsh): команда — завжди в `sh -c`.
-    pub async fn exec(&self, command: &str) -> VfsResult<Exec> {
-        let handle = self.handle.clone();
-        let command = format!("sh -c '{}'", command.replace('\'', "'\\''"));
-        on_runtime(async move {
-            let channel = handle.channel_open_session().await.map_err(|err| VfsError::Protocol(err.to_string()))?;
-            channel.exec(true, command).await.map_err(|err| VfsError::Protocol(err.to_string()))?;
-            let (mut read, write) = channel.split();
-            let (stdin, mut input) = futures::channel::mpsc::unbounded::<Option<Vec<u8>>>();
-            let (events, received) = futures::channel::mpsc::unbounded::<ExecEvent>();
-            tokio::spawn(async move {
-                use futures::StreamExt as _;
-                loop {
-                    match input.next().await {
-                        Some(Some(bytes)) => {
-                            if write.data(&bytes[..]).await.is_err() {
-                                break;
-                            }
-                        }
-                        // Явний кінець вводу: вивід команди ще потрібен.
-                        Some(None) => {
-                            let _ = write.eof().await;
-                            break;
-                        }
-                        // Власник вводу зник (клієнт мультиплексора
-                        // відключився): відпускання половини каналу серверу
-                        // нічого не шле, тож кінець і закриття — явно, інакше
-                        // `attach` на хості чекає вводу вічно.
-                        None => {
-                            let _ = write.eof().await;
-                            let _ = write.close().await;
-                            break;
-                        }
-                    }
-                }
-            });
-            tokio::spawn(async move {
-                let (mut end, mut closed) = (None, false);
-                while let Some(message) = read.wait().await {
-                    match message {
-                        russh::ChannelMsg::Data { data } => {
-                            let _ = events.unbounded_send(ExecEvent::Stdout(data.to_vec()));
-                        }
-                        russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
-                            let _ = events.unbounded_send(ExecEvent::Stderr(data.to_vec()));
-                        }
-                        russh::ChannelMsg::ExitStatus { exit_status } => end = Some(ExecEnd::Exited(exit_status as i32)),
-                        russh::ChannelMsg::ExitSignal { signal_name: signal, .. } => end = Some(ExecEnd::Signalled(signal_name(&signal))),
-                        russh::ChannelMsg::Close => {
-                            closed = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                let _ = events.unbounded_send(ExecEvent::Exit(exec_end(end, closed)));
-            });
-            Ok(Exec { stdin, events: received })
-        })
-        .await
-    }
-}
-
-/// Агент, ключі з `IdentityFile` і `~/.ssh/id_*` без пароля, потім пароль.
-async fn authenticate(handle: &mut russh::client::Handle<Client>, user: &str, config: &HostConfig, password: Option<String>) -> bool {
-    let rsa_hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-    if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
-        && let Ok(keys) = agent.request_identities().await
-    {
-        for key in keys {
-            if handle
-                .authenticate_publickey_with(user, key, rsa_hash, &mut agent)
-                .await
-                .is_ok_and(|r| r.success())
-            {
-                return true;
-            }
-        }
-    }
-    let mut files = config.identity_files.clone();
-    for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-        files.push(home().join(".ssh").join(name));
-    }
-    for file in files {
-        let Ok(key) = russh::keys::load_secret_key(&file, None) else {
-            continue;
-        };
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
-        if handle.authenticate_publickey(user, key).await.is_ok_and(|r| r.success()) {
-            return true;
-        }
-    }
-    if let Some(password) = password {
-        return handle.authenticate_password(user, password).await.is_ok_and(|r| r.success());
-    }
-    false
-}
-
-/// Підключення до сервера; нема — спроба ключами й агентом.
+/// Підключення до сервера; нема — спроба без людини: ключем чи агентом.
 async fn conn(server: &Server) -> VfsResult<Arc<Conn>> {
     if let Some(conn) = live(server) {
         return Ok(conn);
     }
-    connect(server, None, false).await.map_err(VfsError::Connect)?;
-    connections()
-        .lock()
-        .ok()
-        .and_then(|c| c.get(server).cloned())
-        .ok_or(VfsError::Connect(ConnectError::Network("not connected".into())))
+    connect(server, &crate::ssh::nobody()).await?;
+    connections().lock().ok().and_then(|c| c.get(server).cloned()).ok_or(VfsError::Connect("not connected".into()))
 }
 
 /// Чи сервер підключено.
@@ -670,9 +271,9 @@ pub fn connected_servers() -> Vec<Server> {
 }
 
 /// «Free VFSs now» (B-045, bigjob opsbox-protocol PT-6.22): закриває
-/// з'єднання, крім утриманих живими об'єктами сесій (`crate::hold`) і тих,
+/// підключення, крім утриманих живими об'єктами сесій (`crate::hold`) і тих,
 /// на яких саме йде робота (копіювання, Find, інше вікно): кожна дія тримає
-/// своє посилання на з'єднання, тож зайняте — те, на яке посилається ще
+/// своє посилання на підключення, тож зайняте — те, на яке посилається ще
 /// хтось, крім таблиці. MC так само звільняє лише VFS, якими ніхто не
 /// користується.
 pub fn disconnect_unheld() {
@@ -684,31 +285,8 @@ pub fn disconnect_unheld() {
             _ => None,
         })
         .collect();
-    let conns: Vec<Arc<Conn>> = connections()
-        .lock()
-        .map(|mut c| {
-            let gone: Vec<Server> = c
-                .iter()
-                .filter(|(server, conn)| !held.contains(server) && Arc::strong_count(conn) == 1)
-                .map(|(server, _)| server.clone())
-                .collect();
-            gone.iter().filter_map(|server| c.remove(server)).collect()
-        })
-        .unwrap_or_default();
-    for conn in conns {
-        runtime().spawn(async move {
-            let _ = conn.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-        });
-    }
-}
-
-/// Закриває всі з'єднання (вихід).
-pub fn disconnect_all() {
-    let conns: Vec<Arc<Conn>> = connections().lock().map(|mut c| c.drain().map(|(_, v)| v).collect()).unwrap_or_default();
-    for conn in conns {
-        runtime().spawn(async move {
-            let _ = conn.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-        });
+    if let Ok(mut conns) = connections().lock() {
+        conns.retain(|server, conn| held.contains(server) || Arc::strong_count(conn) > 1);
     }
 }
 
@@ -939,6 +517,7 @@ impl Writer {
             let conn = conn(&server).await?;
             let flags = match how {
                 crate::WriteMode::Replace => OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                crate::WriteMode::Create => OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
                 _ => OpenFlags::CREATE | OpenFlags::WRITE,
             };
             // Нова ціль — з правами джерела (R-28); наявній сервер прав не міняє.
@@ -950,7 +529,7 @@ impl Writer {
                 }
                 None => conn.sftp.open_with_flags(path, flags).await.map_err(map_err)?,
             };
-            if how != crate::WriteMode::Replace {
+            if !matches!(how, crate::WriteMode::Replace | crate::WriteMode::Create) {
                 file.seek(std::io::SeekFrom::End(0)).await.map_err(|e| VfsError::Io(e.to_string()))?;
             }
             // SFTP v3 тотожності файла не дає: лише розмір того самого хендла.
@@ -1079,40 +658,22 @@ pub async fn exec(server: &Server, command: &str) -> VfsResult<(u32, Vec<u8>, Ve
 }
 
 /// Команда на сервері, яку можна перервати: `cancelled` питається раз на
-/// 200 мс, і `true` закриває канал (процес на сервері отримує SIGTERM).
+/// 200 мс, і `true` гасить команду на сервері (SIGTERM її групі).
 pub async fn exec_with(
     server: &Server,
     command: &str,
-    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    cancelled: crate::ssh::Cancelled,
 ) -> VfsResult<(u32, Vec<u8>, Vec<u8>)> {
     let command = command.to_string();
     with_sftp(server, move |c| async move { exec_on(&c, command, cancelled).await }).await
 }
 
-async fn exec_on(
-    c: &Conn,
-    command: String,
-    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> VfsResult<(u32, Vec<u8>, Vec<u8>)> {
-    let mut channel = c.handle.channel_open_session().await.map_err(|e| VfsError::Protocol(e.to_string()))?;
-    channel.exec(true, command).await.map_err(|e| VfsError::Protocol(e.to_string()))?;
-    let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), 255u32);
-    loop {
-        match tokio::time::timeout(std::time::Duration::from_millis(200), channel.wait()).await {
-            Ok(Some(russh::ChannelMsg::Data { data })) => out.extend_from_slice(&data),
-            Ok(Some(russh::ChannelMsg::ExtendedData { data, ext: 1 })) => err.extend_from_slice(&data),
-            Ok(Some(russh::ChannelMsg::ExitStatus { exit_status })) => code = exit_status,
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(_) if cancelled() => {
-                let _ = channel.signal(russh::Sig::TERM).await;
-                let _ = channel.close().await;
-                return Err(VfsError::Cancelled);
-            }
-            Err(_) => {}
-        }
-    }
-    Ok((code, out, err))
+async fn exec_on(c: &Conn, command: String, cancelled: crate::ssh::Cancelled) -> VfsResult<(u32, Vec<u8>, Vec<u8>)> {
+    let ran = c.ssh.run_until(&command, &*cancelled).await?;
+    let code = ran.code as u32;
+    // Обрив — своєю причиною, а не «exit code 255» (R-274).
+    let err = if code == 0 { ran.stderr } else { ran.reason().into_bytes() };
+    Ok((code, ran.stdout, err))
 }
 
 const EXEC_MARKER: &str = "zmc-command-done";
@@ -1145,7 +706,7 @@ pub async fn can_exec(server: &Server) -> bool {
 pub async fn exec_checked(
     server: &Server,
     command: &str,
-    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    cancelled: crate::ssh::Cancelled,
 ) -> VfsResult<()> {
     let (code, out, err) = exec_with(server, &format!("{command} && echo {EXEC_MARKER}"), cancelled).await?;
     if code == 0 && has_marker(&out) {
@@ -1157,7 +718,26 @@ pub async fn exec_checked(
 
 /// Шлях у лапках для `sh` на сервері.
 pub fn shell_quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', "'\\''"))
+    mc_paths::shell::quote(path)
+}
+
+/// Розмір дерева командою shell на сервері чи хості — тим самим правилом,
+/// що локальний обхід і `do_compute_dir_size` MC (`file.c:656-665`): сума
+/// `st_size` усього, що не каталог, кожен жорсткий лінк окремо (host-rule
+/// HR-2.1, R-79). Друкує байти й кількість; `find` без `-printf` (BusyBox)
+/// не дає нічого, і тоді — запасний обхід. Нечитаний підкаталог лише
+/// пропускається, як локально.
+pub fn tree_size_command(quoted: &str) -> String {
+    format!("{{ find {quoted} ! -type d -printf '%s\\n' 2>/dev/null || echo FAIL; }} | awk '/^FAIL$/ {{ f = 1; next }} {{ s += $1; n++ }} END {{ if (f && n == 0) exit 1; printf \"%.0f\\n%d\\n\", s, n }}'")
+}
+
+/// Відповідь `tree_size_command`: байти й кількість.
+pub fn parse_tree_size(out: &[u8]) -> Option<(u64, usize)> {
+    let out = String::from_utf8_lossy(out);
+    let mut lines = out.lines();
+    let bytes = lines.next()?.trim().parse().ok()?;
+    let count = lines.next()?.trim().parse().ok()?;
+    Some((bytes, count))
 }
 
 #[cfg(test)]
@@ -1193,19 +773,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn конфіг_ssh_для_машини() {
-        let text = "Host other\n  User nobody\nHost web* !web2\n  HostName %h.example.org\n  User deploy\n  Port 2200\n  IdentityFile ~/.ssh/deploy\nHost *\n  User fallback\n";
-        let c = parse_ssh_config(text, "web1");
-        assert_eq!(c.host_name.as_deref(), Some("web1.example.org"));
-        assert_eq!(c.user.as_deref(), Some("deploy"));
-        assert_eq!(c.port, Some(2200));
-        assert_eq!(c.identity_files.len(), 1);
-        assert_eq!(parse_ssh_config(text, "web2").user.as_deref(), Some("fallback"));
-    }
-
-    /// Живий сервер: `ZMC_TEST_SFTP=користувач@127.0.0.1:2222`, ключ —
-    /// у `~/.ssh` чи агенті, машина — у `known_hosts`.
+    /// Живий сервер: `ZMC_TEST_SFTP=користувач@127.0.0.1:2222`, ключ і
+    /// машина — у конфізі `ssh`, який бере `ssh` з `PATH`.
     #[test]
     fn живий_сервер() {
         let Ok(target) = std::env::var("ZMC_TEST_SFTP") else {
@@ -1216,11 +785,11 @@ mod tests {
             panic!()
         };
         smol::block_on(async {
-            connect(&server, None, true).await.unwrap();
+            connect(&server, &crate::ssh::nobody()).await.unwrap();
             let dir = format!("/tmp/zmc-sftp-test-{}", std::process::id());
             let _ = create_dir(&server, &dir).await;
             let a = crate::VfsPath::Sftp { server: server.clone(), path: format!("{dir}/a.txt") };
-            crate::write_all(&a, b"hello".to_vec()).await.unwrap();
+            crate::write_all(&a, b"hello".to_vec(), None).await.unwrap();
             let entries = read_dir(&server, &dir).await.unwrap();
             assert!(entries.iter().any(|e| e.name == "a.txt" && e.meta.size == 5));
             assert_eq!(crate::read_all(&a).await.unwrap(), b"hello");
@@ -1267,6 +836,13 @@ mod tests {
             assert!(can_exec(&server).await);
             let (code, out, _) = exec(&server, &format!("cat {}", shell_quote(&format!("{dir}/a.txt")))).await.unwrap();
             assert_eq!((code, out.as_slice()), (0, &b"hello"[..]));
+            // Скасована команда гине й на сервері, а не лише тут.
+            let mark = format!("{dir}/still-running");
+            let start = std::time::Instant::now();
+            let cancelled = exec_with(&server, &format!("sleep 3; touch {mark}"), Arc::new(move || start.elapsed().as_millis() > 500)).await;
+            assert_eq!(cancelled.err(), Some(VfsError::Cancelled));
+            smol::Timer::after(std::time::Duration::from_secs(4)).await;
+            assert_eq!(metadata(&server, &mark, false).await.err(), Some(VfsError::NotFound));
             remove_file(&server, &format!("{dir}/a.txt")).await.unwrap();
             remove_dir(&server, &dir).await.unwrap();
         });
@@ -1286,7 +862,7 @@ mod speed {
         let src = dir.path().join("big");
         std::fs::write(&src, vec![0x5au8; 1 << 30]).unwrap();
         smol::block_on(async {
-            super::connect(&server, None, true).await.unwrap();
+            super::connect(&server, &crate::ssh::nobody()).await.unwrap();
             let remote = crate::VfsPath::Sftp { server: server.clone(), path: format!("/tmp/zmc-speed-{}", std::process::id()) };
             let t = crate::Transfer::quiet();
             let start = std::time::Instant::now();
@@ -1303,19 +879,20 @@ mod speed {
 }
 
 #[cfg(test)]
-mod exec_end_tests {
+mod tree_size_tests {
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
-    /// R-112, PT-7.9: кінець каналу без статусу — `lost`; `exit-signal` —
-    /// `signalled` з назвою; статус — `exited`.
     #[test]
-    fn кінець_команди_з_причиною() {
-        assert_eq!(exec_end(None, false), ExecEnd::Lost(EXEC_LOST.to_string()));
-        assert!(matches!(exec_end(None, true), ExecEnd::Lost(_)));
-        assert_eq!(exec_end(Some(ExecEnd::Exited(3)), false), ExecEnd::Exited(3));
-        assert_eq!(signal_name(&russh::Sig::TERM), "TERM");
-        assert_eq!(signal_name(&russh::Sig::Custom("WINCH".into())), "WINCH");
-        assert_eq!(ExecEnd::Signalled("KILL".into()).reason(), "the command was killed by signal KILL");
-        assert_eq!(ExecEnd::Lost(EXEC_LOST.into()).code(), None);
+    fn розмір_дерева_командою_як_локально() {
+        let dir = std::env::temp_dir().join(format!("zmc-tree-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a"), b"12345").unwrap();
+        std::fs::write(dir.join("sub/b"), b"123").unwrap();
+        std::fs::hard_link(dir.join("a"), dir.join("sub/a2")).unwrap();
+        let command = tree_size_command(&shell_quote(&dir.to_string_lossy()));
+        let out = std::process::Command::new("sh").arg("-c").arg(&command).output().unwrap();
+        assert_eq!(parse_tree_size(&out.stdout), Some((13, 3)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

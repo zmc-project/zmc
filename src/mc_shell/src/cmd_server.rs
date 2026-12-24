@@ -19,7 +19,7 @@ pub(crate) struct Reply {
     status: Status,
     message: String,
     items: Vec<String>,
-    /// `Get … local`: місця, які копіює Opsbox (SPEC transitions TS-3.5).
+    /// `Get … local`: місця, які копіює Opsbox (SPEC §48 TS-3.3).
     local: Vec<mc_vfs::VfsPath>,
 }
 
@@ -154,17 +154,14 @@ impl<T> InputReply<T> {
 /// Дія за іменем команди — таблиця бінарника (`action_for`).
 pub type CommandResolver = fn(&str) -> Option<Box<dyn gpui::Action>>;
 
-/// Дія команди в контексті екрана (`editor`, `viewer`, `diffviewer`) —
-/// таблиці бінарника (`context_action`).
-pub type ScreenResolver = fn(&str, &str) -> Option<Box<dyn gpui::Action>>;
-
 /// Команда екрана для протоколу (CX-2.1, B-106): контекст keymap, ім'я
-/// команди в ньому й клавіші — для самоопису.
+/// команди в ньому й клавіша, як у меню, — для самоопису. Перелік рахує
+/// `keyplace::screen_commands` з поточного keymap (SPEC key-place KP-2.4).
 #[derive(Clone, Debug)]
 pub struct ScreenCommand {
     pub context: &'static str,
     pub name: String,
-    pub keys: String,
+    pub key: Option<String>,
 }
 
 impl ScreenCommand {
@@ -176,7 +173,7 @@ impl ScreenCommand {
     }
 
     /// Шар екрана, на якому команда діє.
-    fn layer(&self) -> crate::input::InputLayer {
+    pub(crate) fn layer(&self) -> crate::input::InputLayer {
         match self.context {
             "editor" => crate::input::InputLayer::Editor,
             "viewer" => crate::input::InputLayer::Viewer,
@@ -192,7 +189,7 @@ impl ScreenCommand {
         }
     }
 
-    fn screen_name(&self) -> &'static str {
+    pub(crate) fn screen_name(&self) -> &'static str {
         match self.context {
             "editor" => "editor",
             "viewer" => "viewer",
@@ -210,13 +207,6 @@ impl McShell {
     /// Дії за іменами команд дає бінарник (`action_for`).
     pub fn set_command_resolver(&mut self, resolver: CommandResolver) {
         self.command_resolver = Some(resolver);
-    }
-
-    /// Команди редактора, переглядача й diff для протоколу (CX-2.1) і дія
-    /// кожної — з keymap бінарника.
-    pub fn set_screen_commands(&mut self, commands: Vec<ScreenCommand>, resolver: ScreenResolver) {
-        self.screen_commands = commands;
-        self.screen_resolver = Some(resolver);
     }
 
     /// Команди сесії приймає Pult: сокет (`<pid Opsbox>-<сесія>.sock`,
@@ -263,30 +253,18 @@ impl McShell {
         .detach();
     }
 
+    /// Частина «вікно звільнилось» (AO-3.1) — лише для дій без власного
+    /// кінця: відкриття файла, виклик Opsbox із заглушкою, перехід панелі,
+    /// що ще йде (PT-7.7). Операція, задача з файлами, Copy і Move з
+    /// аргументами кінчають свої частини самі, тож їхні вікна й питання тут
+    /// не рахуються (AO-3.5, R-182, R-384).
     fn release_op_waiters(&mut self) {
-        // Заглушка очікування — теж «ще не почалось»: Opsbox вирішує ціль, і
-        // відповісти Ok до старту копіювання означало б збрехати (CI-2.7).
-        // Перехід панелі й відкриття файла, що ще йдуть, — теж «зайнято»
-        // (PT-7.7): відповідь — коли каталог прочитано, екран став.
-        let busy = self.modals.contains::<crate::modal::ProgressDialog>()
-            || self.waiting()
-            || self.session.pending_fs > 0
-            || self.modals.top_is::<crate::op_dialogs::ConflictDialog>()
-            || self.modals.top_is::<crate::op_dialogs::OpErrorDialog>()
-            || self.modals.top_is::<crate::messages::WaitDialog>();
+        let busy = self.waiting() || self.modals.top_is::<crate::messages::WaitDialog>();
         if !busy {
             // Частина «вікно звільнилось» скінчилась; невдачу, якщо була,
             // назвали частини самої дії (CI-2.7).
             for waiter in self.session.op_waiters.drain(..) {
                 waiter.done();
-            }
-            // Вікно вільне, а операція так і не стартувала: ціль не
-            // вирішилась чи людина відмовилась (PT-7.6).
-            if !self.session.op_claim.is_empty() {
-                let reason = self.shown_message().unwrap_or_else(|| "the operation did not start".to_string());
-                for waiter in self.session.op_claim.drain(..) {
-                    let _ = waiter.send(Reply::fail(Status::Failed, reason.clone()));
-                }
             }
         }
     }
@@ -308,9 +286,26 @@ impl McShell {
         self.command_reply.as_ref().map(CommandReply::part)
     }
 
+    /// Продовження дії виклику, що йде після відповіді Opsbox (`call_result`):
+    /// частина `part`, взята в самій дії, знову стоїть відповіддю, і те, що
+    /// продовження почне, бере частини від неї (R-141). `f` каже, чим
+    /// продовження скінчилось: `Err` — текст відмови (дію не почато), і
+    /// частина кінчається ним, а не успіхом (AO-3.3).
+    pub(crate) fn within_command(&mut self, part: Option<CommandReply>, f: impl FnOnce(&mut Self) -> Result<(), String>) {
+        match part {
+            Some(part) => match self.with_command_reply(part, f) {
+                (Ok(()), part) => part.done(),
+                (Err(text), part) => part.fail(text),
+            },
+            None => {
+                let _ = f(self);
+            }
+        }
+    }
+
     /// Текст повідомлення, показаного людині зверху: причина для `zmc-cmd`,
     /// чия дія не вдалась (PT-7.7).
-    fn shown_message(&self) -> Option<String> {
+    pub(crate) fn shown_message(&self) -> Option<String> {
         self.modals.top_as::<crate::messages::MessageDialog>().map(|message| message.body.clone())
     }
 
@@ -318,12 +313,20 @@ impl McShell {
     fn registry(&mut self, cx: &mut Context<Self>) -> (Vec<Spec>, Vec<mc_cmd::usercmd::UserCommand>) {
         let user = self.user_commands(cx);
         let mut specs = mc_cmd::registry::builtin();
-        for command in &self.screen_commands {
+        // Клавіша — з робочого keymap, як у меню над панелями з Prompt
+        // (I-6.7a, SPEC key-place KP-2.3), а не вписана в опис.
+        for spec in &mut specs {
+            if let Some(key) = crate::keyplace::section_key("prompt", &spec.name) {
+                spec.description = format!("{} ({key})", spec.description);
+            }
+        }
+        for command in crate::keyplace::screen_commands() {
+            let key = command.key.as_ref().map(|key| format!(" ({key})")).unwrap_or_default();
             specs.push(Spec {
                 name: command.wire_name(),
                 args: Vec::new(),
                 output: mc_cmd::registry::Output::None,
-                description: format!("{}: {} ({})", command.screen_title(), command.name, command.keys),
+                description: format!("{}: {}{key}", command.screen_title(), command.name),
                 bare: true,
             });
         }
@@ -358,6 +361,7 @@ impl McShell {
             return;
         }
         let name = spec.name.as_str();
+        crate::moves::command("zmc-cmd", name);
         // Поки відкритий діалог, виклик не проходить; читання — завжди (CI-2.6).
         let busy = self.input_layer().blocked();
         if busy && !matches!(name, "Get" | "CommandList") {
@@ -377,15 +381,28 @@ impl McShell {
             return;
         }
         // Команда екрана — над активним екраном свого типу (CX-2.1).
-        if let Some(command) = self.screen_commands.iter().find(|c| c.wire_name() == name) {
+        if let Some(command) = crate::keyplace::screen_commands().into_iter().find(|c| c.wire_name() == name) {
             if self.input_layer().screen() != Some(command.layer()) {
                 let _ = reply.send(Reply::fail(Status::Failed, format!("{name}: no active {}", command.screen_name())));
                 return;
             }
-            match self.screen_resolver.and_then(|resolve| resolve(command.context, &command.name)) {
+            match crate::keyplace::action(command.context, &command.name) {
+                // Відповідь — після дії, коли вікно вільне, як у команди панелі
+                // (CI-2.7, R-139): `dispatch_action` лише відкладає дію, тож
+                // чекач стає в чергу наступним відкладеним кроком — уже після
+                // неї; невдача — з показаним текстом.
                 Some(action) => {
-                    window.dispatch_action(action, cx);
-                    let _ = reply.send(Reply::ok(Vec::new()));
+                    // Перший етап F4 розбирає команду, як клавішу, і забрану
+                    // відповідають одразу, як на клавішу (FS-3.3, AO-3.6, R-81).
+                    if self.dispatch_screen_action(action, window, cx) {
+                        let _ = reply.send(Reply::ok(Vec::new()));
+                        return;
+                    }
+                    let reply = CommandReply::new(reply);
+                    cx.defer_in(window, move |this, _, cx| {
+                        this.session.op_waiters.push(reply);
+                        cx.notify();
+                    });
                 }
                 None => {
                     let _ = reply.send(Reply::fail(Status::Failed, format!("{name} is not available")));
@@ -398,11 +415,11 @@ impl McShell {
             // назва проєкту, якщо такий є, решта — змінені файли.
             "Reindex" => {
                 let mut args = request.args.clone();
-                let named = args.first().and_then(|first| self.projects.iter().find(|p| p.name == *first)).map(|p| std::path::PathBuf::from(&p.dir));
+                let named = args.first().filter(|first| self.projects.iter().any(|p| p.name == **first)).cloned();
                 let root = match named {
-                    Some(root) => {
+                    Some(name) => {
                         args.remove(0);
-                        Ok(root)
+                        self.project_camp_dir(&name)
                     }
                     None => self.lscode_root(),
                 };
@@ -424,12 +441,12 @@ impl McShell {
             // Відповідь — коли Opsbox прочитав каталог і панель уже в ньому.
             // Перехід — той самий, що з клавіші (CI-1.2): прихований `cd`
             // Shell, задача вмісту, набір наперед, питання сервера.
-            "CdQuick" if !request.args.is_empty() => {
+            "Cd" => {
                 // Той самий розбір збереженого шляху, що View і Edit: адреса
                 // сервера (`Get dir` іншої панелі) — місце, а не локальний
                 // каталог з іменем `sftp:` (codeReview261011 R-05, друге
                 // коло).
-                let Some(dir) = crate::paths::parse_stored_path(&request.args[0]) else {
+                let Some(dir) = mc_vfs::VfsPath::parse(&request.args[0]) else {
                     let _ = reply.send(Reply::fail(Status::Failed, format!("{}: cannot parse the address", request.args[0])));
                     return;
                 };
@@ -448,17 +465,20 @@ impl McShell {
                 // сервера дає саме її) — і для View, і для Edit, а адреса, що
                 // не розбирається, — відмова, а не локальний файл з іменем
                 // `sftp:` (O-4.3, codeReview261009 #20).
-                let Some(probe) = crate::paths::parse_stored_path(&text) else {
+                let Some(probe) = mc_vfs::VfsPath::parse(&text) else {
                     let _ = reply.send(Reply::fail(Status::Failed, format!("{text}: cannot parse the address")));
                     return;
                 };
-                let meta = self.quiet().map(|host| host.files().metadata(&probe, true));
+                // Сесії нема — так і відповісти (SO-1.4), а не «no such file»:
+                // перевірки існування не було.
+                let Some(host) = self.quiet() else {
+                    let _ = reply.send(Reply::fail(Status::Failed, self.link.absent_text()));
+                    return;
+                };
+                let meta = host.files().metadata(&probe, true);
                 let edit = name == "Edit";
                 cx.spawn_in(window, async move |this, cx| {
-                    let exists = match meta {
-                        Some(meta) => meta.await.is_ok(),
-                        None => false,
-                    };
+                    let exists = meta.await.is_ok();
                     // Відповідь — коли екран став (0) чи показано помилку (1 з
                     // її текстом), а не коли відкриття почалось (PT-7.7).
                     let (open_reply, shown) = crate::open::OpenReply::new();
@@ -470,7 +490,7 @@ impl McShell {
                             // питаємо).
                             let (name, position) = mc_textfile::position::split_position(&text, |name| if name == text { exists } else { !exists });
                             // Шлях `zmc-cmd` — на машині табору чи адреса (B-123).
-                            let Some(file) = crate::paths::parse_stored_path(&name) else {
+                            let Some(file) = mc_vfs::VfsPath::parse(&name) else {
                                 return Some(Reply::fail(Status::Failed, format!("{name}: cannot parse the address")));
                             };
                             this.edit_at(&file, position.as_ref(), open_reply, window, cx);
@@ -517,9 +537,20 @@ impl McShell {
                 .detach();
             }
             // Відповідь — коли список ліг на панель (PT-7.7).
+            // Шляхи — на машині табору, як `Cd` і `View` (R-140): абсолютні
+            // — від кореня табору, хоч би панель стояла на сервері чи в архіві;
+            // адреси місць панелізований список з одним коренем не зведе —
+            // відмова з причиною, а не мовчазне відкидання.
             "Panelize" => {
-                let root = self.list(self.active).cwd.clone();
-                self.panelize_replying(self.active, root, request.args, Some(reply), cx);
+                if let Some(address) = request.args.iter().find(|path| mc_cmd::is_address(path)) {
+                    let _ = reply.send(Reply::fail(Status::Failed, format!("Panelize: {address}: give paths on the camp host, not addresses")));
+                    return;
+                }
+                let root = match request.args.iter().all(|path| path.starts_with('/')) && !request.args.is_empty() {
+                    true => mc_vfs::VfsPath::Local("/".into()),
+                    false => self.list(self.active).cwd.clone(),
+                };
+                self.panelize_replying(self.active, root, request.args.into_iter().map(std::ffi::OsString::from).collect(), Some(reply), cx);
             }
             // Без аргументів — те саме, що клавіша (CM-1.4); лише для команд, що
             // мають форму клавіші: `Panelize` з порожнім списком — порожня
@@ -548,25 +579,21 @@ impl McShell {
                     }
                 }
             }
+            // Порожнє ім'я каталогу — помилка виклику (статус 2), а не 0 без
+            // каталогу: діалог порожнє ім'я мовчки відкидає (TI-2.5, R-290).
+            "MakeDir" if request.args.first().is_none_or(|name| name.trim().is_empty()) => {
+                let _ = reply.send(Reply::fail(Status::BadRequest, "MakeDir: the directory name is empty".to_string()));
+            }
             _ => {
-                let before: Vec<u64> = self.session.ops.iter().map(|op| op.key).collect();
-                let outcome = self.external_with_args(name, &request.args, request.data, window, cx);
-                // Чекач належить тому, що запустила команда (EN-10.6):
-                // операції — її кінець відповідає йому; інакше — вікну, доки
-                // воно не звільниться (діалог, F7).
-                let started = self.session.ops.iter_mut().find(|op| !before.contains(&op.key));
+                // Дія з аргументами — так само, як без них (AO-3.2): те, що
+                // вона почне й що має свій кінець (операція Copy і Move після
+                // перевірки цілі, задача F7), бере частину відповіді й кінчає
+                // її сама (EN-10.6); частина самого виклику кінчається, щойно
+                // дія відпрацювала.
+                let (outcome, reply) = self.with_command_reply(CommandReply::new(reply), |this| this.external_with_args(name, &request.args, request.data, window, cx));
                 match outcome {
-                    Ok(true) if started.is_some() => started.expect("операцію знайдено").waiters.push(reply),
-                    // Ціль Copy і Move ще вирішується: чекач — операції, що
-                    // стартує (PT-7.6).
-                    Ok(true) if matches!(name, "Copy" | "Move") => self.session.op_claim.push(reply),
-                    Ok(true) => self.session.op_waiters.push(CommandReply::new(reply)),
-                    Ok(false) => {
-                        let _ = reply.send(Reply::ok(Vec::new()));
-                    }
-                    Err(message) => {
-                        let _ = reply.send(Reply::fail(Status::Failed, message));
-                    }
+                    Ok(()) => reply.done(),
+                    Err(message) => reply.fail(message),
                 }
                 cx.notify();
             }
@@ -606,8 +633,8 @@ impl McShell {
         Ok(())
     }
 
-    /// Команди з аргументами (CI-2.8). `Ok(true)` — відповідь після кінця
-    /// файлової операції.
+    /// Команди з аргументами (CI-2.8). Дія, що має свій кінець, бере частину
+    /// відповіді сама (`command_part`).
     fn external_with_args(
         &mut self,
         name: &str,
@@ -615,7 +642,7 @@ impl McShell {
         data: Option<Vec<u8>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         match name {
             "ViewData" => {
                 // Дані — уже в пам'яті: переглядач тримає їх цілком.
@@ -651,16 +678,14 @@ impl McShell {
                     return Err("nothing is selected".into());
                 }
                 self.submit_dialog(&args[0], window, cx)?;
-                return Ok(self.input_layer().top() == crate::input::InputLayer::Modal);
             }
             "MakeDir" => {
                 self.make_dir(&MakeDir, window, cx);
                 self.submit_dialog(&args[0], window, cx)?;
-                return Ok(self.session.pending_fs > 0);
             }
             _ => return Err(format!("{name} takes no arguments")),
         }
-        Ok(false)
+        Ok(())
     }
 
     /// `Edit файл[:рядок[:колонка]]`: редактор на позиції; без позиції — як
@@ -668,7 +693,7 @@ impl McShell {
     fn edit_at(&mut self, path: &mc_vfs::VfsPath, position: Option<&mc_textfile::position::Position>, reply: crate::open::OpenReply, window: &mut Window, cx: &mut Context<Self>) {
         let request = crate::open::OpenRequest::edit(path.clone()).reply(reply);
         let request = match position {
-            Some(position) => request.at(crate::open::At::Caret(position.text_pos())),
+            Some(position) => request.at(crate::open::At::Caret(position.place())),
             None => request,
         };
         self.open_file(request, window, cx);
@@ -702,7 +727,7 @@ impl McShell {
                 };
                 // Копії — для будь-якої нелокальної панелі: архів, сервер,
                 // `ops://`, розділ Markdown (CI-4.3, codeReview261011 R-06).
-                // Копіює Opsbox і віддає Run, що кличе (TS-3.5); вікно лише
+                // Копіює Opsbox і віддає Run, що кличе (TS-3.3); вікно лише
                 // називає місця.
                 if local && !self.list(side).cwd.is_local() {
                     let (file, dir, tagged) = self.panel_places(side);
@@ -721,14 +746,27 @@ impl McShell {
             "edit-file" | "edit-line" | "edit-col" | "edit-selection" if side == self.active => {
                 match (self.active_editor(), self.file().map(|f| std::path::PathBuf::from(f.path().display()))) {
                     (Some(editor), Some(path)) => {
-                        // Колонка — у знаках, як її приймає `Edit файл:рядок:колонка`.
-                        let pos = editor.caret_pos(cx);
-                        Ok(vec![match key {
-                            "edit-file" => text(&path),
-                            "edit-line" => pos.line().to_string(),
-                            "edit-col" => (pos.column.get() + 1).to_string(),
-                            _ => editor.block_text(cx).unwrap_or_default(),
-                        }])
+                        // Без виділення — нуль елементів: контекст є, але
+                        // порожній (CI-4.2, R-143).
+                        let block = if key == "edit-selection" { editor.block_text(cx) } else { None };
+                        // Рядок і колонка — місцем у файлі, а не в буфері вікна
+                        // першого етапу (FS-1.4, R-137); колонка — у знаках, як її
+                        // приймає `Edit файл:рядок:колонка`.
+                        let place = self.caret_place(self.active_screen(), mc_textfile::place::ColumnUnit::Char, cx);
+                        match (key, place) {
+                            ("edit-file", _) => Ok(vec![text(&path)]),
+                            ("edit-selection", _) => Ok(block.into_iter().collect()),
+                            (_, Some(crate::open::Placed::At(place))) => Ok(vec![match (key, place.column) {
+                                ("edit-line", _) => place.line_number().to_string(),
+                                (_, mc_textfile::place::FileColumn::Char(column)) => (column + 1).to_string(),
+                                _ => String::new(),
+                            }]),
+                            // Номер, що не прийшов, питає цей запит (FQ-4.2).
+                            _ => {
+                                self.window_base(self.active_screen(), cx);
+                                Err("line number is not known yet".into())
+                            }
+                        }
                     }
                     _ => Err("no editor is active".into()),
                 }

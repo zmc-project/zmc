@@ -17,8 +17,12 @@ use crate::shelllayer::{Back, End, Fit};
 /// чи відповідь, що несе стан запрошення (`notRun`, `hide`, NF-3.4).
 pub(crate) enum ShellStep {
     Event(ShellEvent),
-    Commanded(Option<String>, CommandOutcome),
-    Hidden(PathBuf, HideOutcome),
+    /// Відповідь `command`; рядок з Prompt — відданий (PC-1.3): кінець йому
+    /// дає відповідь.
+    Commanded(Option<crate::prompt::Given>, CommandOutcome),
+    /// Відповідь прихованого `cd`; `None` — виклик кинуто переходом, і чи
+    /// пішов `cd` у bash, невідомо (R-41).
+    Hidden(PathBuf, Option<HideOutcome>),
 }
 
 impl ShellStep {
@@ -26,7 +30,7 @@ impl ShellStep {
     fn seq(&self) -> u64 {
         match self {
             ShellStep::Event(event) => event.seq(),
-            ShellStep::Commanded(_, CommandOutcome::NotRun { prompt, .. }) | ShellStep::Hidden(_, HideOutcome::Done { prompt, .. }) => prompt.seq,
+            ShellStep::Commanded(_, CommandOutcome::NotRun { prompt, .. }) | ShellStep::Hidden(_, Some(HideOutcome::Done { prompt, .. })) => prompt.seq,
             _ => 0,
         }
     }
@@ -58,6 +62,15 @@ pub(crate) struct ShellView {
     /// Клавіші, віддані цьому Shell, і їхні байти (SL-5.8a): за ними вікно
     /// впізнає набране після кінця команди й віддає його Prompt клавішами.
     sent_keys: Vec<(gpui::Keystroke, Vec<u8>)>,
+    /// Дзвінок і вивід, яких людина ще не бачила (SH-11.2, SL-6.5): `•` у
+    /// списку екранів; знімаються, коли screen показано.
+    bell: bool,
+    unseen: bool,
+    /// Підхоплений Shell: перший кадр — знімок, а не новий вивід (S-2.4).
+    primed: bool,
+    /// Вікно саме змінило розмір: перемальовування до цієї миті — не вивід
+    /// без людини (R-85).
+    hushed: Option<std::time::Instant>,
     /// Набране після кінця команди — клавішами, що чекають Prompt над цим
     /// Shell (SL-5.8a).
     replay: Vec<gpui::Keystroke>,
@@ -80,18 +93,47 @@ pub(crate) struct ShellView {
     /// Номер останньої закритої команди: `finished` із ним чи меншим —
     /// повтор зі знімка, нічого не робить (PT-2.16).
     closed: u64,
-    /// Приховані `cd` цього Shell (PT-3.20).
-    hides: HideTrack,
+    /// Хто веде каталог: панель прихованими `cd` чи bash (PC-6, PT-3.20).
+    hides: DirLead,
     /// Події, що чекають кадру з їхнім станом (NF-3).
     gate: crate::gate::Gate<ShellStep>,
     /// Кінець команди (мітка `D`), що чекає нового запрошення: показ кінця —
     /// на ньому (NF-5.1).
     ended: Option<End>,
+    /// Службова команда з-під Panels, віддана Shell'у, що ще стартує (SL-8.1,
+    /// R-30): іде на його першому запрошенні, після звірки каталогу.
+    deferred: Option<Deferred>,
     _events: Option<gpui::Task<()>>,
     _frames: Option<gpui::Task<()>>,
 }
 
+/// Службова команда, що чекає першого запрошення Shell (`ShellView::defer`).
+struct Deferred {
+    cmd: String,
+    script: Option<mc_session::CopyGuard>,
+    back: Back,
+}
+
 impl ShellView {
+    /// Shell стартує і службової команди ще не чекає: ця стане в чергу до
+    /// першого запрошення (SL-8.1). `false` — віддати нема кому.
+    pub(crate) fn defer(&mut self, cmd: String, script: Option<mc_session::CopyGuard>, back: Back) -> bool {
+        if !self.starting() || self.deferred.is_some() {
+            return false;
+        }
+        self.deferred = Some(Deferred { cmd, script, back });
+        true
+    }
+
+    /// Наступний повний кадр — не вивід без людини (R-112).
+    pub(crate) fn prime(&mut self) {
+        self.primed = true;
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     fn new(id: u64, handle: ShellMirror) -> Self {
         Self {
             id,
@@ -109,6 +151,10 @@ impl ShellView {
             selection: None,
             typeahead: Vec::new(),
             sent_keys: Vec::new(),
+            bell: false,
+            unseen: false,
+            primed: false,
+            hushed: None,
             replay: Vec::new(),
             script: None,
             focus_sent: None,
@@ -117,9 +163,10 @@ impl ShellView {
             running: None,
             launched: false,
             closed: 0,
-            hides: HideTrack::default(),
+            hides: DirLead::default(),
             gate: crate::gate::Gate::default(),
             ended: None,
+            deferred: None,
             _events: None,
             _frames: None,
         }
@@ -232,11 +279,26 @@ impl ShellView {
         }
     }
 
+    /// Позначка `•`: дзвінок чи непобачений вивід (SH-11.2).
+    pub(crate) fn marked(&self) -> bool {
+        self.bell || self.unseen
+    }
+
+    pub(crate) fn rang(&self) -> bool {
+        self.bell
+    }
+
+    /// Screen показано: позначки — геть (ST-6.4).
+    pub(crate) fn seen(&mut self) {
+        self.bell = false;
+        self.unseen = false;
+    }
+
     /// Назва Shell для списку екранів і заголовка (SL-6.5): `Shell N`,
     /// заголовок програми чи каталог; зайнятий — ще й команда.
     pub(crate) fn label(&self, facts: &mc_panel::Host) -> String {
         let title = self.title.trim();
-        let where_ = if title.is_empty() { facts.tilde(&self.cwd.to_string_lossy()) } else { title.to_string() };
+        let where_ = if title.is_empty() { facts.tilde(&self.cwd.as_path().into()).display() } else { title.to_string() };
         let mut label = format!("Shell {} {}", self.id, where_);
         if self.busy() && !self.cmd.is_empty() {
             label.push_str(&format!(": {}", self.cmd.replace('\n', " ↵ ")));
@@ -261,10 +323,14 @@ impl ShellView {
 
     /// Рядок пішов із цього вікна: від рядка запрошення, на якому стоїть
     /// Prompt (ST-3.4).
+    /// Рядок пішов із цього вікна — як клавіша Shell, повертає до живого
+    /// екрана (SH-10.6, shown SH-4.3, R-139).
     fn launch_line(&mut self) {
         self.command_line = Some(self.place.line);
         self.started_line = None;
         self.launched = true;
+        self.scroll = None;
+        self.selection = None;
     }
 }
 
@@ -291,22 +357,35 @@ pub(crate) fn command_rows(canvas: &Canvas, top: Option<u64>, end: usize) -> Com
     }
 }
 
-/// Приховані `cd` одного Shell (PT-3.20): скільки їх у дорозі, куди пішов
-/// останній, куди `cd` не вдався.
+/// Хто веде каталог пари «панель — цей Shell» (SPEC prompt-commitment PC-6,
+/// PT-3.20): панель — поки її прихований `cd` у дорозі; bash — коли перейшов
+/// повз функцію (SL-9.5), а панель ще в каталозі, з якого він пішов.
 #[derive(Debug, Default)]
-pub(crate) struct HideTrack {
-    /// Поки є хоч один, подія `prompt` панелі не веде — відповідь `hide`
-    /// прийде сама.
+pub(crate) struct DirLead {
+    /// Панель веде: прихованих `cd` у дорозі; поки є хоч один, подія `prompt`
+    /// панелі не веде — відповідь `hide` прийде сама.
     hiding: usize,
     wanted: Option<PathBuf>,
     /// Не повторюється, доки панель не перейде деінде.
     failed: Option<PathBuf>,
+    /// Bash веде: його каталог і каталог панелі в мить, коли він перейшов.
+    /// Поки обидва ті самі, звірка bash назад не шле — панель іде за ним чи
+    /// не змогла піти (R-267, R-268).
+    bash: Option<(PathBuf, PathBuf)>,
 }
 
-impl HideTrack {
-    /// Чи слати прихований `cd` у `dir`, коли bash у `cwd`; так — він
-    /// уже в дорозі.
+impl DirLead {
+    /// Чи слати прихований `cd` у каталог панелі `dir`, коли bash у `cwd`;
+    /// так — він уже в дорозі.
     pub(crate) fn want(&mut self, dir: &std::path::Path, cwd: &std::path::Path) -> bool {
+        if self.hiding == 0
+            && let Some((bash, panel)) = &self.bash
+        {
+            if bash == cwd && panel == dir {
+                return false;
+            }
+            self.bash = None;
+        }
         let target = if self.hiding > 0 { self.wanted.as_deref() } else { Some(cwd) };
         if target == Some(dir) || self.failed.as_deref() == Some(dir) {
             return false;
@@ -330,10 +409,15 @@ impl HideTrack {
         self.hiding == 0
     }
 
-    /// Запрошення з каталогом `cwd`, коли вигляд знав `known`: чи це каталог,
-    /// змінений повз функцію (SL-9.5), за яким іде панель.
-    pub(crate) fn moved(&self, known: &std::path::Path, cwd: &std::path::Path) -> bool {
-        self.hiding == 0 && known != cwd
+    /// Нове запрошення з каталогом `cwd`, коли вигляд знав `known`, а панель
+    /// стоїть у `panel`: чи bash перейшов сам (SL-9.5). Так — тепер веде він,
+    /// панель іде за ним.
+    pub(crate) fn moved(&mut self, known: &std::path::Path, cwd: &std::path::Path, panel: &std::path::Path) -> bool {
+        let moved = self.hiding == 0 && known != cwd;
+        if moved {
+            self.bash = Some((cwd.to_path_buf(), panel.to_path_buf()));
+        }
+        moved
     }
 }
 
@@ -365,8 +449,12 @@ impl Shells {
     }
 
     /// Зайняті Shell'и (SL-13.2): у «Still running».
-    pub(crate) fn busy_labels(&self, facts: &mc_panel::Host, width: usize) -> Vec<String> {
-        self.list.iter().filter(|shell| shell.busy()).map(|shell| mc_text::truncate_right(&shell.label(facts), width)).collect()
+    pub(crate) fn busy_labels(&self, width: usize) -> Vec<String> {
+        let label = |shell: &ShellView| match shell.cmd.is_empty() {
+            true => format!("Shell {}", shell.id),
+            false => format!("Shell {}: {}", shell.id, shell.cmd.replace('\n', " ↵ ")),
+        };
+        self.list.iter().filter(|shell| shell.busy()).map(|shell| mc_text::truncate_right(&label(shell), width)).collect()
     }
 }
 
@@ -390,7 +478,9 @@ impl McShell {
             self.no_session(cx);
             return;
         };
-        let dir = self.here_dir().unwrap_or_else(|| self.host_facts().home().unwrap_or_default());
+        // F12 і старт вікна на панелі у VFS — не команда: Shell стартує в
+        // домівці без повідомлення «Cannot execute commands…» (R-54).
+        let dir = self.panel_local_dir().unwrap_or_else(|| self.host_facts().home().unwrap_or_default());
         let (cols, rows) = self.session.shell.shells.size;
         let spec = mc_session::shell::ShellSpec { dir, cols: cols.max(2), rows: rows.max(1), palette: Some(self.run_palette()) };
         let started = session.open_shell(&spec);
@@ -407,9 +497,11 @@ impl McShell {
                         this.startup_shell = None;
                         this.add_shell(mirror, id, events, cx);
                         this.attach_shell_canvas(id, cx);
-                        // F12 захоплює Prompt одразу (SL-6.3, правило 3) і веде на screen.
+                        // F12 захоплює Prompt одразу (SL-6.3, правило 3), робить
+                        // Shell current screen (SL-12.2) і веде на screen.
                         if fresh {
                             this.session.shell.fresh(crate::shelllayer::Backend::Shell(id));
+                            this.session.shell.make_current(ShellScreen::Shell(id));
                         }
                         if show {
                             this.show_shell_screen(ShellScreen::Shell(id));
@@ -445,12 +537,17 @@ impl McShell {
         let facts = self.host_facts();
         if let Some(shell) = self.session.shell.shells.get_mut(info.id) {
             shell.describe(&info, &facts);
+            shell.primed = true;
         }
-        self.resize_shell(info.id, cx);
+        self.resize_shell(info.id);
         self.attach_shell_canvas(info.id, cx);
         self.session.shell.shells.list.sort_by_key(|shell| shell.id);
         // Prompt захоплює перший показаний вільний бекенд (SL-14.1).
         self.settle_prompt(cx);
+        if self.session.return_shell == Some(info.id) {
+            self.session.return_shell = None;
+            self.show_shell_screen(crate::runs::ShellScreen::Shell(info.id));
+        }
         cx.notify();
     }
 
@@ -522,7 +619,14 @@ impl McShell {
                 // Shell був зайнятий (SL-9.2 п. 4). Поки прихований `cd` у
                 // дорозі, запрошення панелі не веде (PT-3.20): відповідь
                 // `hide` прийде сама.
-                let moved = self.session.shell.shells.get(id).is_some_and(|shell| shell.hides.moved(&shell.cwd, &cwd));
+                // Перше запрошення панелі не веде, лише звіряє (SL-9.2 п. 2,
+                // R-136): до нього каталогу bash Pult не знав, і він — каталог
+                // старту, а не зміна командою.
+                // Хто веде — вирішується першим (PC-6.2, R-268): bash, що
+                // перейшов сам, веде, і захоплення Prompt нижче не шле йому
+                // прихованого `cd` у каталог панелі.
+                let panel = self.panel_local_dir().unwrap_or_default();
+                let moved = !was_starting && self.session.shell.shells.get_mut(id).is_some_and(|shell| shell.hides.moved(&shell.cwd, &cwd, &panel));
                 if let Some(shell) = self.session.shell.shells.get_mut(id) {
                     shell.state = ShellState::Free;
                     // Службова команда скінчилась: її скрипт більше не потрібен.
@@ -532,9 +636,6 @@ impl McShell {
                     shell.cmd.clear();
                     shell.waiting = None;
                 }
-                // Перше запрошення — Shell готовий; показаний вільний бекенд
-                // захоплює Prompt (SL-6.2, правило 2).
-                let _ = was_starting;
                 // Кінець команди — на новому запрошенні (NF-5.1): полотно вже
                 // має вивід і запрошення, Shell вільний, тож пауза стає одразу
                 // з Prompt, а рядки рахує полотно.
@@ -553,17 +654,28 @@ impl McShell {
                 } else {
                     self.sync_shell_dir(cx);
                 }
+                // Службова команда, що чекала старту (R-30): за звіркою, тож
+                // іде вже в каталозі панелі.
+                if let Some(deferred) = self.session.shell.shells.get_mut(id).and_then(|shell| shell.deferred.take()) {
+                    self.shell_service(id, deferred.cmd, deferred.script, deferred.back, cx);
+                }
             }
             ShellEvent::Place { place, .. } => {
                 if let Some(shell) = self.session.shell.shells.get_mut(id) {
                     shell.place = place;
                 }
             }
-            ShellEvent::Started { number, line, .. } => {
+            ShellEvent::Started { number, line, text, .. } => {
                 if let Some(shell) = self.session.shell.shells.get_mut(id) {
                     // Повтор зі знімка команди, яку вже закрито (PT-2.16).
                     if number <= shell.closed {
                         return;
+                    }
+                    // Команда, набрана на screen Shell чи в підхопленому
+                    // Shell, — у назві, заголовку й «Still running» (SL-6.5,
+                    // SL-13.2, R-59).
+                    if shell.cmd.is_empty() {
+                        shell.cmd = text;
                     }
                     shell.state = ShellState::Busy;
                     shell.waiting = None;
@@ -648,6 +760,13 @@ impl McShell {
                     ShellFailure::ExitedEarly(code) => format!("The shell did not start: bash exited with code {code} before its prompt"),
                 };
                 self.modals.error(text);
+                // Набране для Prompt цього Shell пропадає разом із
+                // повідомленням, а не йде тому, хто тепер згори (SL-5.8b, R-160);
+                // чергу, що чекала іншого Shell, невдача цього не чіпає
+                // (PC-3.3, R-407).
+                if self.prompt_waits_for(id) {
+                    self.session.prompt_ahead.clear();
+                }
                 self.drop_shell_view(id, cx);
                 return;
             }
@@ -655,7 +774,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// Shell зник (bash вийшов, Ctrl+D): його screen і бекенд — геть; вихід,
+    /// Shell зник (bash вийшов, Ctl-d): його screen і бекенд — геть; вихід,
     /// коли не лишилось Shell'ів і Runs (SL-13).
     pub(crate) fn close_shell_view(&mut self, id: u64, cx: &mut Context<Self>) {
         self.drop_shell_view(id, cx);
@@ -664,10 +783,12 @@ impl McShell {
 
     /// Вигляд Shell — геть без виходу з вікна: Shell не стартував (PT-3.21).
     fn drop_shell_view(&mut self, id: u64, cx: &mut Context<Self>) {
+        // Показано — питання до прибирання (SH-1.1, R-63).
+        let shown = self.session.shell.shows(ShellScreen::Shell(id));
         self.session.shell.shells.list.retain(|shell| shell.id != id);
         self.session.shell.shell_closed(id);
-        if matches!(self.session.shell.shown(), Some(ShellScreen::Shell(sid)) if sid == id) {
-            self.leave_shell_screen(cx);
+        if shown {
+            self.leave_shell_screen();
         }
         self.settle_prompt(cx);
         cx.notify();
@@ -714,8 +835,26 @@ impl McShell {
         shell._frames = Some(cx.spawn(async move |this, cx| {
             while let Some((frame, applied)) = frames.next().await {
                 let alive = this.update(cx, |this, cx| {
+                    let shown = this.session.shell.input_terminal() == Some(ShellScreen::Shell(id));
                     if let Some(shell) = this.session.shell.shells.get_mut(id) {
-                        let (_bell, clipboard) = shell.canvas.apply(&frame);
+                        let (bell, clipboard) = shell.canvas.apply(&frame);
+                        // Вивід і дзвінок невидимого Shell — `•` у списку
+                        // (SH-11.2), як у Run. Вивід — лише команди:
+                        // перемальоване запрошення вільного Shell і знімок
+                        // підхопленого — не новий вивід.
+                        let primed = std::mem::take(&mut shell.primed) || shell.hushed.is_some_and(|until| std::time::Instant::now() < until);
+                        if !shown && (bell || (shell.busy() && !primed && !frame.lines.is_empty())) {
+                            shell.unseen = true;
+                            shell.bell |= bell;
+                        }
+                        if bell && let Some(window) = this.window_handle {
+                            gpui::AppContext::update_window(cx, window, |_, window, _| {
+                                if !shown || !window.is_window_active() {
+                                    window.request_attention();
+                                }
+                            })
+                            .ok();
+                        }
                         if let Some(text) = clipboard {
                             mc_clipboard::write_text(text, cx);
                         }
@@ -735,21 +874,21 @@ impl McShell {
     }
 
     /// Розмір screen Shell іде за вікном (SL-10.5 — як Run).
-    pub(crate) fn resize_shells(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+    pub(crate) fn resize_shells(&mut self, cols: u16, rows: u16) {
         if self.session.shell.shells.size == (cols, rows) {
             return;
         }
         self.session.shell.shells.size = (cols, rows);
         for id in self.session.shell.shells.ids() {
-            self.resize_shell(id, cx);
+            self.resize_shell(id);
         }
     }
 
-    pub(crate) fn resize_shell(&self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn resize_shell(&mut self, id: u64) {
         let (cols, rows) = self.session.shell.shells.size;
-        let Some(shell) = self.session.shell.shells.get(id) else { return };
-        let resize = shell.handle.resize(cols.max(2), rows.max(1));
-        cx.spawn(async move |_, _| resize.await).detach();
+        let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
+        shell.hushed = Some(std::time::Instant::now() + crate::runs::REDRAW_HUSH);
+        shell.handle.resize(cols.max(2), rows.max(1));
     }
 
     /// Команда Shell скінчилась (ST-5.1): спершу рядки, з якими вона
@@ -778,7 +917,7 @@ impl McShell {
     }
 
     /// Клавіша на screen Shell (SL-5.10): програмі; `true` — взято.
-    pub(crate) fn shell_screen_key(&mut self, id: u64, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn shell_screen_key(&mut self, id: u64, keystroke: &gpui::Keystroke) -> bool {
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return false };
         // Клавіша повертає з прокрутки до живого екрана.
         *shell.scroll_mut() = None;
@@ -786,22 +925,29 @@ impl McShell {
         let Some(key) = shell.canvas.key(keystroke) else { return false };
         shell.selection = None;
         // Сигнальна клавіша — сигналом поза потоком вводу (PT-2.39).
-        let sent: futures::future::LocalBoxFuture<'static, ()> = match key {
+        match key {
             mc_termview::canvas::KeyInput::Bytes(bytes) => {
                 shell.sent_key(keystroke, &bytes);
-                Box::pin(handle.input(&bytes))
+                handle.input(&bytes);
             }
-            mc_termview::canvas::KeyInput::Control(control) => Box::pin(handle.signal(crate::runs::control_signal(control))),
-        };
-        cx.spawn(async move |_, _| sent.await).detach();
+            mc_termview::canvas::KeyInput::Control(control) => handle.signal(crate::runs::control_signal(control)),
+        }
+        true
+    }
+
+    /// Сигнал програмі screen Shell (DR-525); `false` — Shell нема.
+    pub(crate) fn shell_signal(&mut self, id: u64, signal: mc_session::run::Signal) -> bool {
+        let Some(shell) = self.session.shell.shells.get_mut(id) else { return false };
+        *shell.scroll_mut() = None;
+        shell.selection = None;
+        shell.handle.signal(signal);
         true
     }
 
     pub(crate) fn shell_screen_paste(&mut self, id: u64, text: &str, cx: &mut Context<Self>) {
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
         let bytes = shell.canvas.paste(text);
-        let handle = shell.handle.clone();
-        cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
+        shell.handle.input(&bytes);
         cx.notify();
     }
 }
@@ -846,7 +992,7 @@ impl McShell {
         let list = self.list(self.active);
         let Some(dir) = self.content(self.active).watch.as_ref().filter(|held| held.path == list.cwd).map(|held| held.dir.clone()) else { return };
         let path = list.cwd.clone();
-        self.hide_shell_into(&dir, &path, cx);
+        self.hide_shell_into(&dir, &path, None, cx);
     }
 
     /// Прихований `cd` у каталог `dir` панелі, що йде чи стоїть у `path`
@@ -855,9 +1001,12 @@ impl McShell {
     /// місце Prompt вигляду Shell, а панелі не веде: це результат власного
     /// запиту. Невдалий `cd` пам'ятається за каталогом; каталог, що не
     /// відкрився (`noDir`), — ні: панель туди однаково не перейшла.
-    pub(crate) fn hide_shell_into(&mut self, dir: &mc_session::Dir, path: &mc_vfs::VfsPath, cx: &mut Context<Self>) {
+    /// `cancel` — сигнал того, хто веде перехід: Esc чи новий перехід
+    /// кидає виклик `hide` (R-31), а відповідь «відмова» закриває його облік
+    /// у дорозі.
+    pub(crate) fn hide_shell_into(&mut self, dir: &mc_session::Dir, path: &mc_vfs::VfsPath, cancel: Option<futures::channel::oneshot::Receiver<()>>, cx: &mut Context<Self>) {
         let Some(crate::shelllayer::Backend::Shell(id)) = self.session.shell.holder() else { return };
-        let Some(local) = path.as_local().map(std::path::Path::to_path_buf).filter(|_| path.is_local()) else { return };
+        let Some(local) = path.command_dir().map(std::path::Path::to_path_buf) else { return };
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
         if !shell.free() {
             return;
@@ -869,7 +1018,21 @@ impl McShell {
         }
         let hide = shell.handle().hide(dir);
         cx.spawn(async move |this, cx| {
-            let outcome = hide.await;
+            // Кинутий до свого ходу виклик у bash не пишеться (PT-2.7), а
+            // кинутий у ході — доходить: відповіді тоді нема, і каталог bash
+            // невідомий.
+            let outcome = match cancel {
+                None => Some(hide.await),
+                Some(cancel) => {
+                    let hide = futures::FutureExt::fuse(hide);
+                    futures::pin_mut!(hide);
+                    let mut cancel = futures::FutureExt::fuse(cancel);
+                    futures::select! {
+                        outcome = hide => Some(outcome),
+                        _ = cancel => None,
+                    }
+                }
+            };
             this.update(cx, |this, cx| this.shell_gated(id, ShellStep::Hidden(local, outcome), cx)).ok();
         })
         .detach();
@@ -877,21 +1040,41 @@ impl McShell {
 
     /// Прихований `cd` скінчився (PT-3.20): каталог і місце Prompt — з
     /// відповіді; невдалий — пам'ятати каталог.
-    fn shell_hidden(&mut self, id: u64, dir: PathBuf, outcome: HideOutcome, cx: &mut Context<Self>) {
+    fn shell_hidden(&mut self, id: u64, dir: PathBuf, outcome: Option<HideOutcome>, cx: &mut Context<Self>) {
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
         let entered = match outcome {
-            HideOutcome::Done { entered, prompt } => {
+            Some(HideOutcome::Done { entered, prompt }) => {
                 shell.place = prompt.place;
                 shell.cwd = prompt.cwd;
                 Some(entered)
             }
-            HideOutcome::Refused(refused) => {
+            Some(HideOutcome::Refused(refused)) => {
                 log::info!("shell {id}: hidden cd refused: {refused:?}");
                 None
             }
+            // Перехід кинуто, а `cd` міг уже піти: каталог bash невідомий,
+            // тож звірка нижче напевно пошле `cd` у каталог панелі (PT-3.25,
+            // R-41). Відмови тут нема — і крутитися нема з чого. Поки в дорозі
+            // новіший `hide`, каталог визначить він, а звірку кличе його
+            // відповідь (PC-6.3, R-132). Панель не локальна — звірка однаково
+            // нічого не пошле, і каталог лишається останнім відомим (R-526).
+            None => {
+                let idle = shell.hides.done(dir, None);
+                if idle && self.panel_local_dir().is_some() {
+                    if let Some(shell) = self.session.shell.shells.get_mut(id) {
+                        shell.cwd = PathBuf::new();
+                    }
+                    self.sync_shell_dir(cx);
+                }
+                cx.notify();
+                return;
+            }
         };
-        // Панель могла піти далі, поки `cd` ішов.
-        if shell.hides.done(dir, entered) {
+        // Панель могла піти далі, поки `cd` ішов. Після відмови (обрив, нема
+        // Shell, кинутий перехід) — не одразу: без з'єднання відмова миттєва,
+        // і звірка крутилася б без паузи (R-264); далі звіряє наступне
+        // запрошення чи повернення зв'язку.
+        if shell.hides.done(dir, entered) && entered.is_some() {
             self.sync_shell_dir(cx);
         }
         cx.notify();
@@ -904,8 +1087,8 @@ impl McShell {
             return;
         }
         let list = self.list(self.active);
-        let same = list.cwd.as_local() == Some(cwd) && list.cwd.is_local();
-        if same || !list.cwd.is_local() {
+        let same = list.cwd.command_dir() == Some(cwd);
+        if same || list.cwd.command_dir().is_none() {
             return;
         }
         let failure = format!("Cannot change directory to
@@ -947,18 +1130,28 @@ impl McShell {
         }
     }
 
+    /// Prompt чекає саме Shell `id`: дістанеться йому — тому, хто вже тримає
+    /// Prompt, а без нього — current screen (SL-6.2, правило 1).
+    fn prompt_waits_for(&self, id: u64) -> bool {
+        use crate::shelllayer::Backend;
+        let waited = self.session.shell.holder().or_else(|| self.session.shell.last().and_then(Backend::of));
+        waited.is_none_or(|backend| backend == Backend::Shell(id))
+    }
+
     /// Клавіша, поки Prompt чекає свого Shell (SL-5.8b): як набір наперед
     /// відкриття (FO-2) — клавіші належать тому, для кого їх натиснуто.
     /// Чергу починає знак тексту під Panels; далі в неї йде все, по порядку,
     /// доки Prompt не видно; Esc чергу скасовує. `true` — клавішу взято.
     pub(crate) fn prompt_pending_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
-        if !self.prompt_ahead.is_empty() {
+        if !self.session.prompt_ahead.is_empty() {
             // Prompt уже видно, а черга ще не віддана: ця клавіша — за нею.
+            // Esc скасовує лише чергу, яку ще не почали віддавати: віддана
+            // вже належить Prompt, і Esc стає за нею (PC-3.3, R-521).
             self.release_prompt_ahead(cx);
-            if keystroke.key == "escape" && keystroke.modifiers == gpui::Modifiers::none() {
-                self.prompt_ahead.clear();
+            if keystroke.key == "escape" && keystroke.modifiers == gpui::Modifiers::none() && !self.session.prompt_ahead_release {
+                self.session.prompt_ahead.clear();
             } else {
-                self.prompt_ahead.push(keystroke.clone());
+                self.session.prompt_ahead.push(keystroke.clone());
             }
             return true;
         }
@@ -971,25 +1164,31 @@ impl McShell {
         if !text || self.input_layer().top() != crate::input::InputLayer::Panels || !self.prompt_pending() {
             return false;
         }
-        self.prompt_ahead.push(keystroke.clone());
+        self.session.prompt_ahead.push(keystroke.clone());
         true
     }
 
     /// Prompt став видно (чи його Shell не стартував): черга SL-5.8b —
     /// клавішами, як натиснуті щойно.
     pub(crate) fn release_prompt_ahead(&mut self, cx: &mut Context<Self>) {
-        if self.prompt_ahead.is_empty() || self.prompt_ahead_release || self.prompt_pending() {
+        if self.session.prompt_ahead.is_empty() || self.session.prompt_ahead_release || self.prompt_pending() {
+            return;
+        }
+        // Prompt так і не з'явився (Shell не відкрився, сплив час старту):
+        // черга — геть, клавіші не йдуть у панелі (R-160).
+        if self.session.shell.holder().is_none() {
+            self.session.prompt_ahead.clear();
             return;
         }
         let Some(window) = self.window_handle else { return };
-        self.prompt_ahead_release = true;
+        self.session.prompt_ahead_release = true;
         // Черга забирається вже в задачі: клавіша, що прийде раніше за неї,
         // стане в ту саму чергу, і порядок набору не зміниться.
         cx.spawn(async move |this, cx| {
             let keys = this
                 .update(cx, |this, _| {
-                    this.prompt_ahead_release = false;
-                    std::mem::take(&mut this.prompt_ahead)
+                    this.session.prompt_ahead_release = false;
+                    std::mem::take(&mut this.session.prompt_ahead)
                 })
                 .unwrap_or_default();
             cx.update_window(window, |_, window, cx| {
@@ -1005,7 +1204,7 @@ impl McShell {
     /// Правила захоплення Prompt (SL-6.2) після події — рішення моделі стану
     /// Shell layer; тут лише наслідки: новий holder-Shell отримує current
     /// dir (SL-9.3) і своє набране наперед (SL-5.8). Кличеться з подій
-    /// бекендів і з кожного `render`, тож показ екрана будь-яким шляхом
+    /// бекендів і з кожного `settle`, тож показ екрана будь-яким шляхом
     /// доходить до моделі.
     pub(crate) fn settle_prompt(&mut self, cx: &mut Context<Self>) {
         if !self.session.shell.settle(self.under_panels()) {
@@ -1017,18 +1216,13 @@ impl McShell {
         }
     }
 
-    pub(crate) fn leave_shell_screen_pub(&mut self, cx: &mut Context<Self>) {
-        self.leave_shell_screen(cx);
-    }
-
     /// Показаний Shell вийшов: на останній екран, що лишився, чи на панелі.
-    fn leave_shell_screen(&mut self, cx: &mut Context<Self>) {
+    fn leave_shell_screen(&mut self) {
         match self.session.shell.last() {
             Some(screen) => self.show_shell_screen(screen),
             None => {
                 self.session.shell.hide();
                 self.activate_panels();
-                self.refocus(cx);
             }
         }
     }
@@ -1060,9 +1254,17 @@ impl McShell {
         self.apply_go(go, cx);
     }
 
-    /// Відповідь `command` (PT-3.19, PT-3.26). `line` — рядок з Prompt: на
-    /// відмові він вертається в Prompt.
-    fn shell_commanded(&mut self, id: u64, line: Option<String>, outcome: CommandOutcome, cx: &mut Context<Self>) {
+    /// Відповідь `command` (PT-3.19, PT-3.26). `given` — рядок з Prompt:
+    /// пішов чи bash його прийняв — виконано, відмова — назад у Prompt
+    /// (SPEC prompt-commitment PC-1.3).
+    fn shell_commanded(&mut self, id: u64, given: Option<crate::prompt::Given>, outcome: CommandOutcome, cx: &mut Context<Self>) {
+        if let Some(given) = given {
+            if matches!(outcome, CommandOutcome::Refused(_)) {
+                self.prompt.refused(given);
+            } else {
+                self.prompt.done(given);
+            }
+        }
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
         match outcome {
             CommandOutcome::Started(_) => return,
@@ -1086,6 +1288,9 @@ impl McShell {
                 self.shell_finished(id, end, fit, cx);
                 self.settle_prompt(cx);
                 self.drain_shell_typeahead(id, cx);
+                // Звільнення — звірка каталогу, як на запрошенні (PT-3.25,
+                // R-137): поки рядок ішов, панель могла перейти.
+                self.sync_shell_dir(cx);
             }
             // Відмова: Shell такий, яким був, рядок — назад у Prompt.
             CommandOutcome::Refused(refused) => {
@@ -1095,16 +1300,21 @@ impl McShell {
                 shell.cmd.clear();
                 shell.script = None;
                 shell.launched = false;
-                // Рядок не пішов: показ, поставлений на Enter, знімається.
-                let go = self.session.shell.command_finished(ShellScreen::Shell(id), End::default(), Fit::default());
-                self.apply_go(go, cx);
-                if let Some(line) = line
-                    && self.prompt.line().value().is_empty()
-                {
-                    self.prompt.line_mut().set_value(line);
+                // Рядок не пішов: показ, поставлений на Enter, знімається. Крім
+                // відмови «зайнятий»: показ тоді належить команді людини, що
+                // йде далі (PC-1.4, R-286).
+                if refused != Refused::Busy {
+                    let go = self.session.shell.command_finished(ShellScreen::Shell(id), End::default(), Fit::default());
+                    self.apply_go(go, cx);
                 }
                 self.modals.error(refusal_text(&refused, true));
                 self.settle_prompt(cx);
+                // Shell знову вільний — звірка каталогу (PT-3.25, R-137).
+                // Без з'єднання відмова звірки миттєва, але не повторюється
+                // (`shell_hidden`), тож кола нема.
+                if refused != Refused::Busy {
+                    self.sync_shell_dir(cx);
+                }
             }
         }
         cx.notify();
@@ -1126,10 +1336,17 @@ impl McShell {
         let link = self.link_target();
         // Звідки людина запускала — у мить Enter (ST-6.6).
         let back = self.here();
-        cx.spawn(async move |this, cx| {
+        // Як над Parent shell (PT-4.8): новий Enter кидає попередню
+        // перевірку, а відповідь діє, лише коли рядок у Prompt той самий і
+        // Shell досі вільний — інакше Enter був для іншого тексту чи стану.
+        self.prompt.set_completion_task(None);
+        self.prompt.enter_task = Some(cx.spawn(async move |this, cx| {
             let parsed = parse.await;
             this.update(cx, |this, cx| {
-                if !this.still(&link) {
+                if !this.still(&link) || this.prompt.line().value() != line {
+                    return;
+                }
+                if !this.session.shell.shells.get(id).is_some_and(|shell| shell.free()) {
                     return;
                 }
                 // Міст відмовив: рядок не виконується й лишається в Prompt з
@@ -1144,30 +1361,33 @@ impl McShell {
                 };
                 if !complete {
                     // Неповний рядок лишається в Prompt з переводом рядка (SL-5.4).
-                    let at = this.prompt.line().cursor();
-                    this.prompt.line_mut().set_value_at(format!("{line}\n"), at + 1);
+                    // Курсор — у кінець, після переводу: рядок продовжується
+                    // з нового рядка, як у bash, хоч би Enter був посередині.
+                    let at = line.chars().count() + 1;
+                    this.prompt.line_mut().set_value_at(format!("{line}\n"), at);
                     cx.notify();
                     return;
                 }
-                let Some(shell) = this.session.shell.shells.get_mut(id) else { return };
+                // Рядок віддано (PC-1.1): Prompt порожній, позиція історії — в
+                // кінець, а кінець рядку дасть відповідь моста.
+                let Some(given) = this.prompt.give() else { return };
+                let Some(shell) = this.session.shell.shells.get_mut(id) else {
+                    this.prompt.refused(given);
+                    return;
+                };
                 shell.set_running(line.clone());
                 shell.launch_line();
-                let send = shell.handle().command(&line, false);
-                // Як Enter над Parent shell: позиція історії — в кінець,
-                // інакше нова історія з Opsbox застане її посередині, і Alt+P
-                // дасть не останню команду.
-                this.prompt.take_command();
+                let send = shell.handle().command(given.line(), false);
                 cx.spawn(async move |this, cx| {
                     let outcome = send.await;
-                    this.update(cx, |this, cx| this.shell_gated(id, ShellStep::Commanded(Some(line), outcome), cx)).ok();
+                    this.update(cx, |this, cx| this.shell_gated(id, ShellStep::Commanded(Some(given), outcome), cx)).ok();
                 })
                 .detach();
                 this.shell_launched(id, back, cx);
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     /// Tab у Prompt над Shell (SL-5.5): доповнення мостом; кинута задача
@@ -1180,17 +1400,17 @@ impl McShell {
         let cursor = self.prompt.line().cursor();
         let asked = line.clone();
         let task = self.call_owned_in(self.link_target(), crate::call::Call::action(), move |_session| async move { handle.complete(&asked, cursor, &dir).await }, move |this, found, window, cx| {
-            let completion = match found {
-                Ok(completion) => completion,
-                // Shell зайнятий — доповнення нема; міст не відповідає —
-                // причина, а не порожній список (PT-3.19).
-                Err(Refused::Busy) => return,
-                Err(refused) => {
+            // Shell зайнятий — доповнення нема; міст не відповідає — причина,
+            // а не порожній список (PT-3.19).
+            let found = found.or(|refused| match refused {
+                Refused::Busy => crate::call::Handled::Quiet("Shell зайнятий: доповнення нема"),
+                refused => {
                     this.modals.error(refusal_text(&refused, false));
                     cx.notify();
-                    return;
+                    crate::call::Handled::Shown
                 }
-            };
+            });
+            let Some(completion) = found else { return };
             if this.prompt.line().value() == line && this.prompt.line().cursor() == cursor {
                 this.complete_with(line, cursor, completion, window, cx);
             }
@@ -1198,14 +1418,13 @@ impl McShell {
         self.prompt.set_completion_task(task);
     }
 
-    /// Ctrl+D на порожньому Prompt (SL-5.9): закрити бекенд, що тримає
+    /// Ctl-d на порожньому Prompt (SL-5.9): закрити бекенд, що тримає
     /// Prompt. Shell виходить сам (`\x04` у pty), Parent закриває Runs.
     pub(crate) fn prompt_eof(&mut self, cx: &mut Context<Self>) {
         match self.session.shell.holder() {
             Some(crate::shelllayer::Backend::Shell(id)) => {
                 if let Some(shell) = self.session.shell.shells.get(id) {
-                    let eof = shell.handle().eof();
-                    cx.spawn(async move |_, _| eof.await).detach();
+                    shell.handle().eof();
                 }
             }
             Some(crate::shelllayer::Backend::Parent) => self.close_runs_screen(cx),
@@ -1225,7 +1444,7 @@ impl McShell {
         self.open_shell(cx);
     }
 
-    /// Shift+F12 (`SuperFreshPrompt`, SL-12.1): відкрити Runs і дати Prompt
+    /// Sht-F12 (`SuperFreshPrompt`, SL-12.1): відкрити Runs і дати Prompt
     /// Parent shell.
     pub(crate) fn super_fresh_prompt(&mut self, _: &SuperFreshPrompt, _w: &mut Window, cx: &mut Context<Self>) {
         self.session.shell.open_runs();
@@ -1235,14 +1454,14 @@ impl McShell {
         cx.notify();
     }
 
-    /// Закрити Shell (SH-11.1, SL-12.5) — Ctrl+Shift+W і Delete у списку
+    /// Закрити Shell (SH-11.1, SL-12.5) — Ctl-W і Delete у списку
     /// екранів: вільний — одразу; зайнятий — питання про програму, що
     /// працює, з Close / Cancel, як `close_runs_screen`.
     pub(crate) fn close_shell(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(shell) = self.session.shell.shells.get(id) else { return };
         if !shell.busy() {
             let close = shell.handle().close(false);
-            cx.spawn(async move |_, _| close.await).detach();
+            self.close_shell_sent(close, cx);
             return;
         }
         let text = format!("The shell is running a command:\n  {}", mc_text::truncate_right(&shell.label(&self.host_facts()), 70));
@@ -1251,10 +1470,25 @@ impl McShell {
                 && let Some(shell) = this.session.shell.shells.get(id)
             {
                 let close = shell.handle().close(true);
-                cx.spawn(async move |_, _| close.await).detach();
+                this.close_shell_sent(close, cx);
             }
         }).boxed());
         cx.notify();
+    }
+
+    /// Закриття Shell у дорозі: відмова (без з'єднання, відмова Opsbox) —
+    /// людині, а не вигляд, що закрито (CE-1.4, R-296).
+    fn close_shell_sent(&mut self, close: mc_session::Reply<Result<bool, Refused>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Err(refused) = close.await {
+                this.update(cx, |this, cx| {
+                    this.modals.error(refusal_text(&refused, false));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// Закрити Runs (SL-10.2): якщо є Run'и, що працюють, — питання з
@@ -1266,7 +1500,8 @@ impl McShell {
             .runs
             .list
             .iter()
-            .filter(|r| r.running())
+            // Закриття Runs зупиняє лише Run'и з Prompt (SL-10.3, R-313).
+            .filter(|r| r.running() && !r.detached)
             .map(|r| mc_text::truncate_right(&r.label(&self.host_facts()), 70))
             .collect();
         if running.is_empty() {
@@ -1286,23 +1521,42 @@ impl McShell {
         cx.notify();
     }
 
-    /// Закрити Runs насправді: Run'ам, що працюють, — SIGHUP; журнал зникає.
+    /// Закрити Runs насправді: Run'ам з Prompt, що працюють, — SIGHUP, і їхні
+    /// записи — геть; журнал решти спорожнюється (SL-10.2). Run'и не з
+    /// Prompt, що працюють (chat, тихе user menu, клон), живуть далі
+    /// (SL-10.3, R-313); скінчені, яких тримає ще повідомлення, Viewer чи
+    /// пауза, лишаються, решту відпускає `settle_runs` (RH-1.4, R-270).
     fn do_close_runs(&mut self, cx: &mut Context<Self>) {
+        let hup: Vec<u64> = self.session.shell.runs.list.iter().filter(|r| r.running() && !r.detached).map(|r| r.id()).collect();
+        let keep: Vec<u64> = self.session.shell.runs.list.iter().map(|r| r.id()).filter(|id| !hup.contains(id)).collect();
         if let Some(session) = self.quiet()
             && let Some(runner) = session.runner()
         {
-            let close = runner.close_runs();
+            let close = runner.close_runs(&keep);
             cx.spawn(async move |_, _| close.await).detach();
         }
-        self.forget_runs(&self.session.shell.runs.list.iter().map(|r| r.id()).collect::<Vec<_>>(), cx);
+        // Людина лишається, де була, якщо Runs чи прибраний Run screen не на
+        // екрані: з Panels — на Panels (ST-3.2, SH-1.1, R-26).
+        let shown = self.session.shell.shows(ShellScreen::Runs) || hup.iter().any(|id| self.session.shell.shows(ShellScreen::Run(*id)));
+        self.session.shell.runs.list.retain(|run| !hup.contains(&run.id()));
+        for run in self.session.shell.runs.list.iter_mut() {
+            run.leave_journal();
+        }
+        for id in hup {
+            self.session.shell.screen_closed(ShellScreen::Run(id));
+        }
         self.session.shell.close_runs();
-        self.leave_shell_screen_pub(cx);
+        if shown {
+            self.leave_shell_screen();
+        }
         self.settle_prompt(cx);
         self.exit_if_empty(cx);
         cx.notify();
     }
 
-    /// Вихід, коли не лишилось ні Shell'ів, ні Runs (SL-13.1): як F10.
+    /// Вихід, коли не лишилось ні Shell'ів, ні Runs (SL-13.1): тихо, як
+    /// Sht-F10 — як MC, коли вмирає subshell (`quiet_quit_cmd`,
+    /// `execute.c:527`, SH-11.4, R-147).
     fn exit_if_empty(&mut self, cx: &mut Context<Self>) {
         if self.session.shell.shells.any() || self.session.shell.runs_open() {
             return;
@@ -1310,7 +1564,7 @@ impl McShell {
         let Some(window) = self.window_handle else { return };
         cx.spawn(async move |this, cx| {
             cx.update_window(window, |_, window, cx| {
-                this.update(cx, |this, cx| this.quit_cmd(false, window, cx)).ok();
+                this.update(cx, |this, cx| this.quit_cmd(true, window, cx)).ok();
             })
             .ok();
         })
@@ -1321,6 +1575,24 @@ impl McShell {
 impl McShell {
     /// Колесо на screen Shell: звіт програмі (альтернативний екран), інакше
     /// прокрутка буфера, як на Run screen.
+    /// Звіт про фокус Shell screens — правилом Run (`report_run_focus`,
+    /// CS-9.1, R-108).
+    pub(crate) fn report_shell_focus(&mut self, shown: Option<runs::ShellScreen>, active: bool) {
+        for shell in self.session.shell.shells.list.iter_mut() {
+            if !shell.canvas.modes.contains(mc_termview::canvas::Modes::FOCUS_IN_OUT) {
+                shell.focus_sent = None;
+                continue;
+            }
+            let focused = active && shown == Some(runs::ShellScreen::Shell(shell.id));
+            if shell.focus_sent == Some(focused) {
+                continue;
+            }
+            shell.focus_sent = Some(focused);
+            let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            shell.handle.input(report);
+        }
+    }
+
     pub(crate) fn shell_wheel(&mut self, id: u64, at: (usize, usize), delta: gpui::ScrollDelta, up: bool, cx: &mut Context<Self>) {
         let Some(shell) = self.session.shell.shells.get(id) else { return };
         let modes = shell.canvas().modes;
@@ -1336,68 +1608,50 @@ impl McShell {
             };
             arrow.repeat(3)
         } else if !modes.contains(mc_termview::canvas::Modes::ALT_SCREEN) {
-            self.shell_scroll_wheel(id, delta, cx);
+            self.scroll_wheel(crate::runscroll::Scroller::Shell(id), delta, cx);
             return;
         } else {
             return;
         };
-        let handle = shell.handle().clone();
-        cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
-    }
-
-    /// Точка документа під мишею з урахуванням прокрутки.
-    fn shell_doc_point(&self, id: u64, at: (usize, usize)) -> Option<mc_termview::canvas::DocPoint> {
-        let shell = self.session.shell.shells.get(id)?;
-        match shell.scroll().filter(|scroll| scroll.ready) {
-            Some(scroll) => self.scroll_point(scroll, self.session.shell.shells.size.0 as usize, at),
-            None => shell.canvas().point_at(at),
-        }
-    }
-
-    /// Клітинка екрана під мишею.
-    fn shell_cell(&self, position: gpui::Point<gpui::Pixels>) -> (usize, usize) {
-        let (lh, cw) = (f32::from(self.metrics.line_height), f32::from(self.metrics.cell_width));
-        ((f32::from(position.y).max(0.) / lh) as usize, (f32::from(position.x).max(0.) / cw) as usize)
+        shell.handle().input(&bytes);
     }
 
     /// Миша на screen Shell (SL-5): звіт програмі, якщо вона просила (без
-    /// Shift), інакше виділення, як на Run screen.
+    /// Sht), інакше виділення, як на Run screen.
     pub(crate) fn shell_mouse(&mut self, id: u64, position: gpui::Point<gpui::Pixels>, pressed: bool, shift: bool, cx: &mut Context<Self>) {
-        let at = self.shell_cell(position);
-        let point = self.shell_doc_point(id, at);
+        let at = self.screen_cell(position);
+        let point = self.terminal_point(crate::runscroll::Scroller::Shell(id), position);
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
         if !shift
             && shell.scroll().is_none()
             && let Some(bytes) = shell.canvas().mouse_report(at, 0, pressed, false)
         {
-            let handle = shell.handle().clone();
-            cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
+            shell.handle().input(&bytes);
             return;
         }
+        // Протягнуте лишається виділеним для явної команди копіювання: у
+        // PRIMARY — лише Sht-протягування, виділенням вікна (B-189).
         if pressed {
             shell.set_selection(point.map(|p| (p, p)));
-        } else if shell.selection().is_some_and(|(a, b)| a != b) {
-            self.shell_copy(id, true, cx);
-        } else {
+        } else if !shell.selection().is_some_and(|(a, b)| a != b) {
             shell.set_selection(None);
         }
         cx.notify();
     }
 
     /// Протягування: виділення до точки під мишею.
-    pub(crate) fn shell_drag(&mut self, id: u64, position: gpui::Point<gpui::Pixels>, _height: gpui::Pixels, shift: bool, cx: &mut Context<Self>) {
-        let at = self.shell_cell(position);
+    pub(crate) fn shell_drag(&mut self, id: u64, position: gpui::Point<gpui::Pixels>, shift: bool, cx: &mut Context<Self>) {
+        let at = self.screen_cell(position);
         let live = self.session.shell.shells.get(id).is_some_and(|s| s.scroll().is_none());
         if !shift
             && live
             && let Some(shell) = self.session.shell.shells.get(id)
             && let Some(bytes) = shell.canvas().mouse_report(at, 0, true, true)
         {
-            let handle = shell.handle().clone();
-            cx.spawn(async move |_, _| handle.input(&bytes).await).detach();
+            shell.handle().input(&bytes);
             return;
         }
-        let point = self.shell_doc_point(id, at);
+        let point = self.terminal_point(crate::runscroll::Scroller::Shell(id), position);
         if let Some(shell) = self.session.shell.shells.get_mut(id)
             && let (Some((start, _)), Some(point)) = (shell.selection(), point)
         {
@@ -1405,55 +1659,19 @@ impl McShell {
             cx.notify();
         }
     }
-
-    /// Виділене на screen Shell — у буфер обміну; рядки з полотна, решта — з
-    /// `Shell.lines`.
-    pub(crate) fn shell_copy(&mut self, id: u64, primary: bool, cx: &mut Context<Self>) {
-        let Some(shell) = self.session.shell.shells.get(id) else { return };
-        let Some((a, b)) = shell.selection() else { return };
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let mut known = shell.canvas().line_texts();
-        let missing = (start.line..=end.line).any(|line| !known.contains_key(&line));
-        let handle = shell.handle().clone();
-        cx.spawn(async move |_, cx| {
-            if missing
-                && let Ok((lines, _)) = handle.lines(start.line as u32, (end.line - start.line + 1) as u32).await
-            {
-                for (index, line) in lines.iter().enumerate() {
-                    known.entry(start.line + index).or_insert_with(|| mc_text::sgr::strip(line));
-                }
-            }
-            let mut out = Vec::new();
-            for line in start.line..=end.line {
-                let text = known.get(&line).cloned().unwrap_or_default();
-                let chars: Vec<char> = text.chars().collect();
-                let from = if line == start.line { start.ch.min(chars.len()) } else { 0 };
-                let to = if line == end.line { (end.ch + 1).min(chars.len()) } else { chars.len() };
-                let piece: String = chars[from..to.max(from)].iter().collect();
-                out.push(piece.trim_end().to_string());
-            }
-            let text = out.join("\n");
-            if !text.is_empty() {
-                cx.update(|cx| {
-                    if primary {
-                        cx.write_to_primary(gpui::ClipboardItem::new_string(text));
-                    } else {
-                        mc_clipboard::write_text(text, cx);
-                    }
-                });
-            }
-        })
-        .detach();
-    }
 }
 
 /// Причина відмови мосту людині (PT-3.19). `command` — відмова самої
 /// команди (рядок повернуто в Prompt).
 fn refusal_text(refused: &Refused, command: bool) -> String {
     match refused {
-        Refused::Busy => "The shell is already running a command".to_string(),
         Refused::Lost(_) if command => "The command did not reach the shell".to_string(),
-        Refused::Gone | Refused::NoAnswer | Refused::Unknown | Refused::NoDir | Refused::Lost(_) => "The shell does not answer; F12 opens a fresh one".to_string(),
+        // Порада — з клавішею FreshPrompt робочого keymap (SPEC key-place KP-2.7).
+        refused if refused.shell_silent() => match crate::keyplace::section_key("filemanager", "FreshPrompt") {
+            Some(key) => format!("{refused}; {key} opens a fresh one"),
+            None => format!("{refused}; FreshPrompt opens a fresh one"),
+        },
+        refused => refused.to_string(),
     }
 }
 
@@ -1496,7 +1714,7 @@ pub(crate) mod tests {
         let lines = rows
             .iter()
             .enumerate()
-            .map(|(row, (line, offset, text))| FrameLine { row: row as u16, wrap: false, text: text.to_string(), runs: vec![text.chars().count() as u32], line: *line, offset: *offset })
+            .map(|(row, (line, offset, text))| FrameLine { row: row as u16, wrap: false, text: text.to_string(), runs: vec![text.chars().count() as u32], line: *line as u64, offset: *offset })
             .collect();
         let modes = if alt { mc_termview::canvas::Modes::ALT_SCREEN.0 } else { 0 };
         let frame = Frame { cols: 20, rows: rows.len() as u16, full: true, lines, cursor: FrameCursor { row: cursor, col: 0, shape: 0, visible: true, blink: false }, modes, ..Frame::default() };
@@ -1546,28 +1764,34 @@ pub(crate) mod tests {
         assert_eq!(command_rows(&screen, Some(7), 3).rows, 1..4);
     }
 
-    /// PT-3.20, PT-10.2: поки прихований `cd` у дорозі, запрошення панелі не
-    /// веде; другий перехід поспіль іде слідом, повтор того самого — ні;
+    /// PT-3.20, PT-10.2, PC-6: поки прихований `cd` у дорозі, запрошення
+    /// панелі не веде; другий перехід поспіль іде слідом, повтор того самого —
+    /// ні; bash, що перейшов сам, веде, доки панель не перейде деінде;
     /// невдалий `cd` не повторюється, доки панель не перейде деінде.
     #[test]
     fn приховані_cd() {
         let (home, a, b) = (PathBuf::from("/h"), PathBuf::from("/a"), PathBuf::from("/b"));
-        let mut hides = HideTrack::default();
+        let mut hides = DirLead::default();
         assert!(hides.want(&a, &home));
         assert!(!hides.want(&a, &home), "той самий каталог уже в дорозі");
         assert!(hides.want(&b, &home), "другий перехід поспіль");
-        assert!(!hides.moved(&home, &a), "запрошення під час прихованого cd панелі не веде");
+        assert!(!hides.moved(&home, &a, &b), "запрошення під час прихованого cd панелі не веде");
         assert!(!hides.done(a.clone(), Some(true)));
         assert!(hides.done(b.clone(), Some(true)));
-        assert!(hides.moved(&b, &a), "каталог, змінений повз функцію, веде панель");
-        assert!(!hides.moved(&b, &b));
-        // Невдалий: не по колу, але після переходу деінде — знову.
-        assert!(hides.want(&a, &b));
-        assert!(hides.done(a.clone(), Some(false)));
-        assert!(!hides.want(&a, &b), "невдалий cd повторюється");
-        assert!(hides.want(&home, &b));
+        assert!(hides.moved(&b, &a, &b), "каталог, змінений повз функцію, веде панель");
+        // Bash веде: панель ще в каталозі, з якого він пішов, — назад не
+        // шлеться (R-267, R-268); панель перейшла деінде — веде вона.
+        assert!(!hides.want(&b, &a), "bash повернуто в каталог панелі");
+        assert!(hides.want(&home, &a), "панель перейшла сама");
         assert!(hides.done(home.clone(), Some(true)));
-        assert!(hides.want(&a, &home), "після переходу деінде — знову");
+        assert!(!hides.moved(&home, &home, &home));
+        // Невдалий: не по колу, але після переходу деінде — знову.
+        assert!(hides.want(&a, &home));
+        assert!(hides.done(a.clone(), Some(false)));
+        assert!(!hides.want(&a, &home), "невдалий cd повторюється");
+        assert!(hides.want(&b, &home));
+        assert!(hides.done(b.clone(), Some(true)));
+        assert!(hides.want(&a, &b), "після переходу деінде — знову");
     }
 }
 

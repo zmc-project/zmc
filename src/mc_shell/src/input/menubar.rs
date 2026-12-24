@@ -9,18 +9,15 @@ struct MenuState {
     dropped: bool,
 }
 
-/// Смуга меню вікна (bigjob state-owners SO-2.1): відкрите меню, останнє
-/// відкрите (Shift+F9) і клавіші правої колонки. Поля бачить лише цей
-/// модуль; решта вікна питає `is_open` чи шар вводу (`input_layer`).
+/// Смуга меню вікна (bigjob state-owners SO-2.1): відкрите меню й останнє
+/// відкрите (Sht-F9). Поля бачить лише цей модуль; решта вікна питає
+/// `is_open` чи шар вводу (`input_layer`). Клавіші правої колонки — з
+/// keymap у мить показу (SPEC key-place KP-2.2).
 #[derive(Default)]
 pub(crate) struct MenuBar {
     state: Option<MenuState>,
-    /// Меню, відкрите востаннє (`menubar->selected`) — для Shift+F9.
+    /// Меню, відкрите востаннє (`menubar->selected`) — для Sht-F9.
     last: usize,
-    /// Клавіші команд для правої колонки меню (із keymap).
-    files: std::collections::HashMap<String, String>,
-    /// Те саме для меню редактора — за іменем дії.
-    editor: std::collections::HashMap<String, String>,
 }
 
 impl MenuBar {
@@ -34,94 +31,29 @@ impl MenuBar {
         self.state.take().is_some()
     }
 
-    /// Shift+F9: меню, відкрите востаннє, з `count` наявних.
+    /// Sht-F9: меню, відкрите востаннє, з `count` наявних.
     fn open_last(&mut self, count: usize, dropped: bool) {
         let menu = self.last.min(count.saturating_sub(1));
         self.state = Some(MenuState { menu, item: 0, dropped });
     }
 
-    /// Вибір пункту: меню закривається й запам'ятовується для Shift+F9;
-    /// віддає номери меню й пункту.
-    fn take_for_run(&mut self) -> Option<(usize, usize)> {
+    /// Вибір пункту: меню закривається й запам'ятовується для Sht-F9;
+    /// віддає номери меню й пункту. Пам'ять — лише меню панелей (`panels`),
+    /// як окремий `WMenuBar` файлового менеджера MC: склад меню редактора
+    /// інший, і його номер вів би Sht-F9 на панелях не туди (R-149).
+    fn take_for_run(&mut self, panels: bool) -> Option<(usize, usize)> {
         let state = self.state.take()?;
-        self.last = state.menu;
+        if panels {
+            self.last = state.menu;
+        }
         Some((state.menu, state.item))
     }
 }
 
-/// Клавіша в записі MC (`C-x q`, `M-c`, `F3`) із запису нашого keymap.
-fn mc_key_name(keystroke: &str) -> String {
-    keystroke
-        .split_whitespace()
-        .map(|chord| {
-            let mut parts: Vec<&str> = chord.split('-').collect();
-            let key = if chord.ends_with("--") {
-                parts.truncate(parts.len().saturating_sub(2));
-                "-".to_string()
-            } else {
-                parts.pop().unwrap_or_default().to_string()
-            };
-            let mut out = String::new();
-            let mut shift = false;
-            for modifier in parts {
-                match modifier {
-                    "ctrl" => out.push_str("C-"),
-                    "alt" => out.push_str("M-"),
-                    "shift" => shift = true,
-                    _ => {}
-                }
-            }
-            // `tty_keyname_to_keycode`: короткі імена `key_name_conv_tab`;
-            // Shift зі знаком — велика літера, з функціональною — F11–F20,
-            // з рештою — `S-` перед іменем.
-            let function = key
-                .strip_prefix('f')
-                .and_then(|n| n.parse::<u32>().ok())
-                .filter(|_| key.len() > 1);
-            let name = match key.as_str() {
-                _ if function.is_some() => {
-                    let n = function.unwrap_or_default();
-                    let n = if shift && n <= 10 { n + 10 } else { n };
-                    return format!("{out}F{n}");
-                }
-                // Цифровий блок MC показує самим знаком.
-                "add" => "+".into(),
-                "subtract" => "-".into(),
-                "multiply" => "*".into(),
-                "divide" => "/".into(),
-                "enter" => "Enter".into(),
-                "insert" => "Ins".into(),
-                "delete" => "Del".into(),
-                "home" => "Home".into(),
-                "end" => "End".into(),
-                // Назви клавіш GPUI — `pageup`, `pagedown`.
-                "pgup" | "pageup" => "PgUp".into(),
-                "pgdn" | "pagedown" => "PgDn".into(),
-                "up" => "Up".into(),
-                "down" => "Down".into(),
-                "left" => "Left".into(),
-                "right" => "Right".into(),
-                "escape" => "Esc".into(),
-                "backspace" => "Backspace".into(),
-                "space" => "Space".into(),
-                "tab" => "Tab".into(),
-                k if shift && k.chars().count() == 1 => return format!("{out}{}", k.to_uppercase()),
-                k => k.to_string(),
-            };
-            if shift {
-                out.push_str("S-");
-            }
-            out.push_str(&name);
-            out
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 impl McShell {
-    /// Меню мишею (`menubar_mouse_callback`): заголовок — розгорнути, пункт
-    /// під натиснутою кнопкою — підсвітити, відпущена над пунктом — виконати;
-    /// клік поза меню — закрити.
+    /// Меню мишею (`menubar_mouse_callback`): клік по заголовку — розгорнути,
+    /// клік по пункту — виконати, клік поза меню — закрити. Протягування
+    /// по меню — виділення, як усюди (I-4.17e, DR-455).
     pub(crate) fn menu_title_down(&mut self, index: usize, cx: &mut Context<Self>) {
         self.menubar.state = Some(MenuState {
             menu: index,
@@ -129,12 +61,6 @@ impl McShell {
             dropped: true,
         });
         cx.notify();
-    }
-
-    pub(crate) fn menu_title_drag(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.menubar.state.as_ref().is_some_and(|m| m.dropped && m.menu != index) {
-            self.menu_title_down(index, cx);
-        }
     }
 
     pub(crate) fn menu_item_hover(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -157,36 +83,44 @@ impl McShell {
         self.menubar.state = None;
         cx.notify();
     }
-    /// Shift+F9 (`menu_last_selected_cmd`): меню, яке відкривали востаннє.
+    /// Sht-F9 (`menu_last_selected_cmd`): меню, яке відкривали востаннє.
     pub(crate) fn menu_last_selected(&mut self, _: &MenuLastSelected, _w: &mut Window, cx: &mut Context<Self>) {
         let count = self.menus().len();
         self.menubar.open_last(count, self.conf.config().options.drop_menus);
         cx.notify();
     }
 
-    /// Клавіші для правої колонки меню — з keymap, який розібрав `main`.
-    pub fn set_menu_shortcuts(&mut self, map: std::collections::HashMap<String, String>) {
-        self.menubar.files = map;
+    /// Клавіша команди за іменем там, куди піде команда пункту меню (I-6.7a,
+    /// SPEC key-place KP-2.3), записана за PRD §7.4.
+    pub(crate) fn command_key(&self, command: &str) -> Option<String> {
+        let action = crate::keyplace::action("filemanager", command)?;
+        crate::keyplace::key(action.as_ref(), &self.screen_place())
     }
 
-    pub fn set_editor_menu_shortcuts(&mut self, map: std::collections::HashMap<String, String>) {
-        self.menubar.editor = map;
+    /// Назва з клавішею команди в дужках — для повідомлень (I-6.7a):
+    /// `Projects (Alt-F8)`; команда без прив'язки — сама назва.
+    pub(crate) fn with_key(&self, title: &str, command: &str) -> String {
+        match self.command_key(command) {
+            Some(key) => format!("{title} ({key})"),
+            None => title.to_string(),
+        }
     }
 
-    /// Клавіша пункту, як `menu_arrange` бере її з keymap.
+    /// Клавіша пункту — клавіша самої дії там, куди піде команда (KP-2.2).
+    /// «Save» редактора, коли `Save` тут не прив'язаний, — клавіша
+    /// `SaveModified`: F2 зберігає змінений файл (§35.2).
     fn shortcut(&self, action: &dyn gpui::Action) -> Option<String> {
-        let name = action.name().rsplit("::").next()?;
-        let map = if self.active_editor().is_some() {
-            &self.menubar.editor
-        } else {
-            &self.menubar.files
-        };
-        map.get(name).map(|k| mc_key_name(k))
+        let place = self.screen_place();
+        crate::keyplace::key(action, &place).or_else(|| {
+            gpui::Action::partial_eq(&Save, action).then(|| crate::keyplace::key(&crate::SaveModified, &place)).flatten()
+        })
     }
 
     /// Меню редактора (`edit_init_menu`, `editmenu.c`): лише пункти, що
-    /// мають дію; меню «Format» без жодного — пропущено.
-    fn editor_menus(&self) -> Vec<Menu> {
+    /// мають дію; меню «Format» без жодного — пропущено. Дії пунктів — ті
+    /// самі, що в keymap: клас першого етапу й клавіша беруться з одного
+    /// місця (AS-2.3).
+    pub(crate) fn editor_menus() -> Vec<Menu> {
         use mc_editor::zed;
         vec![
             Menu {
@@ -218,7 +152,10 @@ impl McShell {
                     Item::entry("&Undo", EditUndo),
                     Item::entry("&Redo", EditRedo),
                     Item::Separator,
+                    Item::entry("&Toggle ins/overw", EditorInsertOverwrite),
+                    Item::Separator,
                     Item::entry("To&ggle mark", BlockMark),
+                    Item::entry("&Mark columns", BlockMarkColumn),
                     Item::entry("Mark &all", BlockMarkAll),
                     Item::entry("Unmar&k", BlockUnmark),
                     Item::Separator,
@@ -226,13 +163,15 @@ impl McShell {
                     Item::entry("Mo&ve", BlockMove),
                     Item::entry("&Delete", BlockRemove),
                     Item::Separator,
-                    Item::entry("Co&py to clipfile", BlockStore),
-                    Item::entry("&Cut to clipfile", BlockCut),
-                    // Те саме, що Shift+Insert (codeReview260927 WGF #93).
-                    Item::entry("Pa&ste from clipfile", BlockPaste),
+                    Item::entry("Co&py to clipfile", ClipboardCopy),
+                    Item::entry("&Cut to clipfile", ClipboardCut),
+                    // Те саме, що Sht-Ins (codeReview260927 WGF #93).
+                    Item::entry("Pa&ste from clipfile", ClipboardPaste),
                     Item::Separator,
-                    Item::entry("&Beginning", zed::MoveToBeginning),
-                    Item::entry("&End", zed::MoveToEnd),
+                    // `CK_Top`, `CK_Bottom` (`editmenu.c:119-120`) — Ctl-Home і
+                    // Ctl-End, з краями файла на першому етапі (FS-4.2, R-96).
+                    Item::entry("&Beginning", EditorMove { motion: mc_editor::Motion::Top }),
+                    Item::entry("&End", EditorMove { motion: mc_editor::Motion::Bottom }),
                 ],
             },
             Menu {
@@ -256,9 +195,20 @@ impl McShell {
                     Item::entry("Go to matching &bracket", zed::MoveToEnclosingBracket),
                     Item::entry("Toggle s&yntax highlighting", EditorSyntaxOnOff),
                     Item::Separator,
+                    // Оголошення — мовним сервером lscode (`editmenu.c:159`).
+                    Item::entry("&Find declaration", LspDefinition),
+                    Item::entry("Back to &previous place", JumpBack),
+                    Item::entry("For&ward to next place", JumpForward),
+                    Item::Separator,
                     Item::entry("Encod&ing...", SelectCodepage),
                     Item::Separator,
+                    // Згадка файла в chat: у редакторі Ctl-x — WordRight,
+                    // тож лише пунктом меню (CS-11.2, R-182).
+                    Item::entry("Mention in &Claude chat", ClaudeMention),
+                    Item::Separator,
                     Item::entry("&Refresh screen", Refresh),
+                    Item::Separator,
+                    Item::entry("&All commands", CommandPalette),
                 ],
             },
             Menu {
@@ -284,10 +234,11 @@ impl McShell {
                 title: "&Options",
                 items: vec![
                     Item::entry("&Editor...", OptionsEditor),
-                    // `editmenu.c:240`: діалогу нема — секція [Save mode] editor.conf (DR-055).
-                    Item::entry("Save &mode...", OptionsEditor),
+                    Item::entry("Save &mode...", OptionsSaveMode),
                     Item::entry("Language e&xtensions...", LanguageExtensions),
                     Item::entry("Code &index...", CodeIndex),
+                    // LC-4.1: Reindex з меню (R-246).
+                    Item::entry("&Reindex", Reindex),
                     Item::entry("Syntax &highlighting...", EditorSyntaxChoose),
                 ],
             },
@@ -300,7 +251,7 @@ impl McShell {
     /// пропущені (SPEC §26.1).
     pub(crate) fn menus(&self) -> Vec<Menu> {
         if self.active_editor().is_some() {
-            return self.editor_menus();
+            return Self::editor_menus();
         }
         // Пункти меню Left / Right діють на панель свого меню
         // (`MENU_PANEL_IDX`): бік — у самій дії (EN-13.4).
@@ -339,6 +290,8 @@ impl McShell {
                     Item::entry("Vie&w file...", ViewFile),
                     Item::entry("&Filtered view", ViewFiltered),
                     Item::entry("&Edit", Edit),
+                    // Нової в MC нема: Edit symlink і дія Edit з mc.ext.ini (DR-520).
+                    Item::entry("Al&ternative edit", EditAlternative),
                     Item::entry("&Copy", Copy),
                     // Нової в MC нема (SPEC §45.5).
                     Item::entry("&Backup file", BackupFile),
@@ -346,13 +299,13 @@ impl McShell {
                     Item::entry("&Link", Link),
                     Item::entry("&Symlink", LinkSymbolic),
                     Item::entry("Relative symlin&k", LinkSymbolicRelative),
-                    Item::entry("Edit s&ymlink", EditSymlink),
                     Item::entry("Ch&own", ChangeOwn),
                     Item::entry("&Advanced chown", ChangeOwnAdvanced),
                     Item::entry("&Rename/Move", Move),
                     Item::entry("&Mkdir", MakeDir),
                     Item::entry("&Delete", Delete),
-                    Item::entry("&Quick cd", CdQuick),
+                    // Нової в MC нема: F8 — у кошик, це — повз нього (DR-521).
+                    Item::entry("Delete &permanently", DeletePermanent),
                     Item::Separator,
                     Item::entry("Select &group", Select),
                     Item::entry("U&nselect group", Unselect),
@@ -377,20 +330,22 @@ impl McShell {
                     Item::entry("Viewed/edited files hi&story", EditorViewerHistory),
                     Item::entry("Di&rectory hotlist", HotList),
                     Item::entry("Active VFS &list", VfsList),
-                    Item::entry("&Valises...", ValiseList),
+                    Item::entry("&Valises and projects...", ValiseList),
                     // Без гарячої літери: `u` — у User menu, а вільні в меню
                     // лише k, q, y, z (DR-221).
                     Item::entry("Upload valise", ValiseSave),
                     Item::entry("Move c&amp...", MoveCamp),
                     Item::entry("Sessio&ns...", SessionList),
                     Item::entry("Claude co&de chat", AgentNew),
-                    Item::entry("Pro&jects...", ProjectList),
                     Item::entry("&Background jobs", Jobs),
                     Item::entry("Screen lis&t", ScreenList),
                     Item::Separator,
                     Item::entry("Edit &extension file", EditExtensionsFile),
                     Item::entry("Edit &menu file", EditUserMenu),
                     Item::entry("Edit hi&ghlighting group file", EditFileHighlightFile),
+                    Item::Separator,
+                    // Палітра команд (B-215): вільних літер у меню нема (DR-221).
+                    Item::entry("All commands", CommandPalette),
                 ],
             },
             Menu {
@@ -404,6 +359,8 @@ impl McShell {
                     Item::entry("&Editor...", OptionsEditor),
                     Item::entry("Language e&xtensions...", LanguageExtensions),
                     Item::entry("Code &index...", CodeIndex),
+                    // LC-4.1: Reindex з меню (R-246).
+                    Item::entry("&Reindex", Reindex),
                     Item::Separator,
                     Item::entry("A&bout...", About),
                 ],
@@ -478,7 +435,7 @@ impl McShell {
         state.dropped = true;
         let items = &menus[state.menu].items;
         let mut entries = items.iter().enumerate().filter(|(_, item)| matches!(item, Item::Entry { .. })).map(|(index, _)| index);
-        if let Some(index) = if last { entries.last() } else { entries.next() } {
+        if let Some(index) = if last { entries.next_back() } else { entries.next() } {
             state.item = index;
         }
         cx.notify();
@@ -566,12 +523,15 @@ impl McShell {
             cx.notify();
             return;
         }
-        let Some((menu, item)) = self.menubar.take_for_run() else { return };
+        let panels = self.active_editor().is_none();
+        let Some((menu, item)) = self.menubar.take_for_run(panels) else { return };
         let menus = self.menus();
         if let Some(Item::Entry { action, .. }) = menus[menu].items.get(item) {
             let action = action.boxed_clone();
-            // V-2.1: меню зникає після вибору, дія йде звичайним шляхом.
-            window.dispatch_action(action, cx);
+            crate::moves::command("menu", action.name());
+            // V-2.1: меню зникає після вибору, дія йде звичайним шляхом — через
+            // перший етап F4, як команда протоколу (AS-2.2).
+            self.dispatch_screen_action(action, window, cx);
         }
         cx.notify();
     }
@@ -643,11 +603,6 @@ impl McShell {
                         gpui::MouseButton::Left,
                         self.on(move |this, _: &gpui::MouseDownEvent, _, cx| this.menu_title_down(index, cx)),
                     )
-                    .on_mouse_move(self.on(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                        if event.pressed_button == Some(gpui::MouseButton::Left) {
-                            this.menu_title_drag(index, cx);
-                        }
-                    }))
                     .child(mc_widget::hotkey_text(" ", title, " ", style, hot, m)),
             );
         }
@@ -726,11 +681,6 @@ impl McShell {
                         gpui::MouseButton::Left,
                         self.on(move |this, _: &gpui::MouseDownEvent, _, cx| this.menu_item_hover(index, cx)),
                     )
-                    .on_mouse_move(self.on(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                        if event.pressed_button == Some(gpui::MouseButton::Left) {
-                            this.menu_item_hover(index, cx);
-                        }
-                    }))
                     .on_mouse_up(
                         gpui::MouseButton::Left,
                         self.on(move |this, _: &gpui::MouseUpEvent, window, cx| this.menu_item_up(index, window, cx)),
@@ -780,20 +730,17 @@ pub(crate) fn menubar_positions(titles: &[usize], columns: usize) -> Vec<usize> 
 mod tests {
     use super::*;
 
+    /// Права колонка меню пише клавішу за PRD §7.4, а не записом MC (K-13).
     #[test]
-    fn клавіші_в_записі_mc() {
-        assert_eq!(mc_key_name("ctrl-x q"), "C-x q");
-        assert_eq!(mc_key_name("alt-c"), "M-c");
-        assert_eq!(mc_key_name("f3"), "F3");
-        assert_eq!(mc_key_name("add"), "+");
-        assert_eq!(mc_key_name("ctrl-\\"), "C-\\");
-        assert_eq!(
-            mc_key_name(&mc_keymap::translate("ctrl-backslash").unwrap()),
-            "C-\\"
-        );
+    fn клавіші_в_меню() {
+        assert_eq!(mc_keymap::display("ctrl-x q"), "Ctl-x q");
+        assert_eq!(mc_keymap::display("alt-c"), "Alt-c");
+        assert_eq!(mc_keymap::display("shift-f3"), "Sht-F3");
+        assert_eq!(mc_keymap::display("alt-shift-v"), "Alt-V");
+        assert_eq!(mc_keymap::display("ctrl-\\"), "Ctl-\\");
     }
 
-    /// SO-2.5: Shift+F9 відкриває меню, з якого востаннє вибирали; Esc
+    /// SO-2.5: Sht-F9 відкриває меню, з якого востаннє вибирали; Esc
     /// закриває.
     #[test]
     fn останнє_меню_для_shift_f9() {
@@ -801,10 +748,15 @@ mod tests {
         bar.open_last(5, false);
         assert!(bar.is_open());
         bar.state.as_mut().unwrap().menu = 3;
-        assert_eq!(bar.take_for_run(), Some((3, 0)));
+        assert_eq!(bar.take_for_run(true), Some((3, 0)));
         assert!(!bar.is_open());
         bar.open_last(5, true);
         assert_eq!(bar.state.as_ref().map(|state| (state.menu, state.dropped)), Some((3, true)));
+        // Вибір у меню редактора пам'яті панелей не міняє (R-149).
+        bar.state.as_mut().unwrap().menu = 6;
+        assert_eq!(bar.take_for_run(false), Some((6, 0)));
+        bar.open_last(5, false);
+        assert_eq!(bar.state.as_ref().map(|state| state.menu), Some(3));
         // Меню стало менше (редактор закрито) — останнє з наявних.
         assert!(bar.close());
         bar.open_last(2, false);

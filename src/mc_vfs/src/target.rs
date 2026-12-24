@@ -62,7 +62,7 @@ impl TargetFile {
         // Продовжуємо з того місця, на якому обірвалося минулого разу.
         let offset = match how {
             WriteMode::Resume => std::fs::metadata(path).map_or(0, |meta| meta.len()),
-            WriteMode::Replace | WriteMode::Append => 0,
+            WriteMode::Replace | WriteMode::Append | WriteMode::Create => 0,
         };
         Self { path: path.to_path_buf(), how, opts, report, file: None, offset, written: 0, holes: false, zeros: 0 }
     }
@@ -142,7 +142,7 @@ impl TargetFile {
         let zeros = self.zeros;
         let file = self.file.as_mut().expect("ціль відкрито");
         match self.how {
-            WriteMode::Replace => {
+            WriteMode::Replace | WriteMode::Create => {
                 let end = file.seek(std::io::SeekFrom::Current(zeros as i64))?;
                 if at_end {
                     file.set_len(end)?;
@@ -175,7 +175,7 @@ impl TargetFile {
         let mut buf = vec![0u8; block];
         report.step(Step::ReadSource);
         let mut read = reader.read(&mut buf).map_err(fail)?;
-        if self.how == WriteMode::Replace && self.copy_whole(&mut reader, &meta, block, t)? {
+        if matches!(self.how, WriteMode::Replace | WriteMode::Create) && self.copy_whole(&mut reader, &meta, block, t)? {
             return Ok(self.done());
         }
         while read > 0 {
@@ -246,6 +246,7 @@ impl TargetFile {
             }
             let file = match self.how {
                 WriteMode::Replace => options.write(true).create(true).truncate(true).open(&self.path),
+                WriteMode::Create => options.write(true).create_new(true).open(&self.path),
                 // Дописування у файл, якого нема, — створює його.
                 WriteMode::Append | WriteMode::Resume => options.append(true).create(true).open(&self.path),
             }
@@ -293,11 +294,11 @@ enum TargetKind {
     /// Хост `ops://`: ціль пише його Opsbox (`Files.write`), відкриваючи її
     /// першим шматком; право перевіряє і він.
     Ops { server: crate::Server, path: crate::VfsPath, writer: Option<Box<dyn crate::ops::RemoteTarget>> },
-    /// Розділ документа Markdown: байти збираються, `finish` пише їх у
-    /// документ з перевіркою знімка (MD-9.2).
-    /// Розділ документа: знімок документа береться на відкритті (TS-7.2),
-    /// а `finish` звіряє його з файлом і пише документ ціллю файла.
-    Markdown { file: crate::VfsPath, inner: String, doc: Arc<crate::open::OpenMarkdown>, data: Vec<u8> },
+    /// Розділ документа Markdown: байти збираються, а `finish` у мить
+    /// запису звіряє квиток писця `seen` з поточним документом (правило цілі,
+    /// SPEC section-write SW-1.2), пише документ ціллю файла і дає квиток
+    /// наступного запису (SW-1.4).
+    Markdown { file: crate::VfsPath, inner: String, seen: Option<crate::Stamp>, data: Vec<u8> },
     /// Шматки — у канал (вихід `Files.read`: Opsbox шле їх у `ByteSink`).
     Channel(futures::channel::mpsc::Sender<Vec<u8>>),
 }
@@ -332,9 +333,8 @@ impl Target {
                 };
                 (TargetKind::Ops { server: server.clone(), path: crate::ops::host_local(path), writer: None }, offset)
             }
-            VfsPath::Markdown { file, inner } if !inner.is_empty() && how == WriteMode::Replace => {
-                let doc = Box::pin(crate::open::markdown_snapshot(file)).await?;
-                (TargetKind::Markdown { file: (**file).clone(), inner: inner.clone(), doc, data: Vec::new() }, 0)
+            VfsPath::Markdown { file, inner } if !inner.is_empty() && matches!(how, WriteMode::Replace | WriteMode::Create) => {
+                (TargetKind::Markdown { file: (**file).clone(), inner: inner.clone(), seen: opts.seen, data: Vec::new() }, 0)
             }
             VfsPath::Markdown { .. } | VfsPath::Archive { .. } => return Err(crate::VfsError::Unsupported),
         };
@@ -438,7 +438,7 @@ impl Target {
     /// attributes`) — після закриття, в порядку I-12.23; їхні збої мовчки,
     /// як у рушія (VO-5.8).
     pub async fn finish(self) -> crate::VfsResult<()> {
-        let (report, sync, attributes) = (self.report.clone(), self.sync, self.attributes);
+        let (report, sync, attributes, sent) = (self.report.clone(), self.sync, self.attributes, self.written);
         match self.kind {
             TargetKind::Local(file) => {
                 let path = crate::VfsPath::Local(file.path.clone());
@@ -474,13 +474,11 @@ impl Target {
                 };
                 report.step(Step::WriteTarget);
                 let written = writer.finish(attributes).await;
-                if let Ok(w) = &written {
-                    if let Some(anchor) = w.appended {
-                        report.appended(anchor);
-                    }
-                    if w.touched {
-                        report.created();
-                    }
+                if let Some(anchor) = written.as_ref().ok().and_then(|w| w.appended) {
+                    report.appended(anchor);
+                }
+                if host_touched(&written, sent) {
+                    report.created();
                 }
                 let written = written?;
                 if let Some(err) = written.error {
@@ -495,21 +493,21 @@ impl Target {
                     log::debug!("attributes of {}: {:?}: {}", path.display(), failure.step, failure.error);
                 }
             }
-            TargetKind::Markdown { file, inner, doc, data } => {
+            TargetKind::Markdown { file, inner, seen, data } => {
                 report.step(Step::WriteTarget);
-                // Документ той самий, що бачила людина (MD-9.2): звірка — в
-                // мить запису, інакше чужа правка під час Move затерлася б.
-                doc.unchanged(&file).await?;
-                let entry = crate::markdown::find(&doc.index, &inner).ok_or(crate::VfsError::NotFound)?;
-                if entry.is_dir {
-                    return Err(crate::VfsError::Unsupported);
-                }
+                // Квиток — в мить запису (SW-1.2): документ той, з якого
+                // писець узяв ім'я, і розділ під ним той самий.
+                let (doc, entry) = crate::vfs::section_fits(&file, &inner, seen).await?;
                 let updated = crate::markdown::replace(&doc.doc, entry.range.clone(), &data);
-                // Сам документ пише ціль файла; індекс — заново за першим
-                // читанням (MD-9.3).
-                let written = Box::pin(crate::write_all(&file, updated)).await;
-                crate::open::markdown_forget(&file);
-                written?;
+                let section = entry.range.start..entry.range.start + (updated.len() + entry.range.len() - doc.doc.len());
+                // Сам документ пише ціль файла; індекс — заново (MD-9.3), і з
+                // нього — квиток наступного запису (SW-1.4).
+                let written = Box::pin(crate::write_all(&file, updated.clone(), None)).await;
+                if let Err(err) = written {
+                    crate::open::markdown_forget(&file);
+                    return Err(err);
+                }
+                report.stamped(crate::vfs::section_written(&file, &inner, &updated, section).await);
             }
             TargetKind::Channel(mut tx) => {
                 use futures::SinkExt as _;
@@ -529,9 +527,7 @@ impl Target {
                 if let Some(anchor) = written.as_ref().ok().and_then(|w| w.appended) {
                     self.report.appended(anchor);
                 }
-                // Звіт хоста не дійшов — ціль вважається відкритою, щойно
-                // пішов перший шматок.
-                if written.as_ref().map_or(self.written > 0, |w| w.touched) {
+                if host_touched(&written, self.written) {
                     self.report.created();
                 } else if written.as_ref().is_ok_and(|w| w.error.is_some()) {
                     // Хост відмовив до запису (право писати, PT-6.16): це
@@ -558,7 +554,7 @@ pub(crate) async fn after_close(path: &crate::VfsPath, attributes: crate::Attrib
     if attributes.is_empty() {
         return;
     }
-    match Box::pin(crate::set_attributes(path, attributes)).await {
+    match Box::pin(set_written_attributes(path, attributes)).await {
         Ok(failures) => {
             for failure in failures {
                 log::debug!("attributes of {}: {:?}: {}", path.display(), failure.step, failure.error);
@@ -566,6 +562,20 @@ pub(crate) async fn after_close(path: &crate::VfsPath, attributes: crate::Attrib
         }
         Err(err) => log::debug!("attributes of {}: {err}", path.display()),
     }
+}
+
+/// Атрибути записаного файла (bigjob item-target IT-2.1): одне правило для
+/// кінця запису локальної цілі й приймача запису хоста `ops://`. Записано
+/// через симлінк — у файл, на який він веде (FL-2.6): атрибути належать
+/// цьому файлу, а не посиланню, яке `set_attributes` інакше зачепив би своїм
+/// `NOFOLLOW` (R-232, R-01).
+pub async fn set_written_attributes(path: &crate::VfsPath, attributes: crate::Attributes) -> crate::VfsResult<Vec<crate::AttributeFailure>> {
+    let resolved = match path {
+        crate::VfsPath::Local(local) => std::fs::canonicalize(local).ok().map(crate::VfsPath::Local),
+        _ => None,
+    };
+    let path = resolved.as_ref().unwrap_or(path);
+    Box::pin(crate::set_attributes(path, attributes)).await
 }
 
 fn finish_file(file: std::fs::File, sync: bool) -> std::io::Result<()> {
@@ -675,6 +685,13 @@ pub(crate) fn undo_append(path: &Path, anchor: crate::Anchor) -> crate::VfsResul
         return Err(crate::VfsError::Io(CHANGED.into()));
     }
     Ok(file.set_len(anchor.size)?)
+}
+
+/// Чи запис на хост `ops://` відкрив ціль (FL-2.3, FL-2.4b): за звітом хоста,
+/// а звіт не дійшов (обрив, загибла задача з'єднання) — щойно пішов перший
+/// шматок. Одне правило для кінця й кидка запису (R-119).
+fn host_touched(written: &crate::VfsResult<crate::Written>, sent: u64) -> bool {
+    written.as_ref().map_or(sent > 0, |w| w.touched)
 }
 
 /// Ціль між дописуванням і повтором стала іншим файлом.

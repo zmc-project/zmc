@@ -332,6 +332,43 @@ mod old_copy {
         assert_eq!(std::fs::read_to_string(dst.join("з/ф")).unwrap(), "старе");
     }
 
+    /// R-11: два каталоги з тим самим іменем зливаються в щойно створений;
+    /// ціль другого файла вже зайнята першим — питання, а не мовчазний
+    /// перезапис, і відмова лишає друге джерело на місці.
+    #[test]
+    fn зайняте_імʼя_у_свіжому_каталозі_питає() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("1/д"), dir.path().join("2/д"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(one.join("ф"), "перший").unwrap();
+        std::fs::write(two.join("ф"), "другий").unwrap();
+        let dst = dir.path().join("у");
+        std::fs::create_dir(&dst).unwrap();
+
+        run(vec![one.clone(), two.clone()], dst.clone(), Mode::Move, Overwrite::No);
+        assert_eq!(std::fs::read_to_string(dst.join("д/ф")).unwrap(), "перший");
+        assert!(!one.join("ф").exists(), "перенесене джерело прибрано");
+        assert_eq!(std::fs::read_to_string(two.join("ф")).unwrap(), "другий", "відмовлене джерело лишилось");
+    }
+
+    /// R-37: Move симлінка поверх наявного файла з відповіддю Append — для
+    /// симлінка це відмова: ціль ціла, посилання лишається в джерелі.
+    #[test]
+    fn append_на_симлінку_при_move_не_затирає_ціль() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("з");
+        std::fs::create_dir(&src).unwrap();
+        std::os::unix::fs::symlink("кудись", src.join("л")).unwrap();
+        let dst = dir.path().join("у");
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(dst.join("л"), "вміст").unwrap();
+
+        run(vec![src.join("л")], dst.clone(), Mode::Move, Overwrite::Append);
+        assert_eq!(std::fs::read_to_string(dst.join("л")).unwrap(), "вміст");
+        assert!(src.join("л").symlink_metadata().is_ok(), "джерело лишилось");
+    }
+
     #[test]
     fn жорсткі_посилання_лишаються_посиланнями() {
         let dir = tempfile::tempdir().unwrap();
@@ -640,7 +677,7 @@ mod old_delete {
         std::fs::write(root.join("файл"), b"x").unwrap();
         let events = delete_answering(vec![root.clone()], Cancel::new(), Recursive::Abort);
         assert!(root.exists());
-        assert!(matches!(events.last(), Some(Progress::Finished { errors: 0, aborted: true })), "{events:?}");
+        assert!(matches!(events.last(), Some(Progress::Finished { errors: 0, aborted: true, .. })), "{events:?}");
     }
 
     /// Abort у питанні про помилку видалення — підсумок «перервано», хоч
@@ -658,7 +695,8 @@ mod old_delete {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         let events = delete_answering(vec![locked.join("файл")], Cancel::new(), Recursive::Yes);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(events.last(), Some(Progress::Finished { errors: 1, aborted: true })), "{events:?}");
+        // Abort — «перервано», а не помилка кроку (R-103).
+        assert!(matches!(events.last(), Some(Progress::Finished { errors: 0, aborted: true, .. })), "{events:?}");
     }
 
     #[test]
@@ -700,9 +738,11 @@ mod old_delete {
         std::fs::write(full.join("ф"), b"x").unwrap();
         let empty = dir.path().join("порожній");
         std::fs::create_dir(&empty).unwrap();
-        delete_answering(vec![full.clone(), empty.clone()], Cancel::new(), Recursive::No);
+        let events = delete_answering(vec![full.clone(), empty.clone()], Cancel::new(), Recursive::No);
         assert!(full.join("ф").exists(), "No лишає непорожній каталог");
         assert!(!empty.exists(), "порожній видаляється без питання");
+        // TA-5.3 (R-84): лишений каталог — пропуск, позначки лишаються.
+        assert!(matches!(events.last(), Some(Progress::Finished { errors: 0, aborted: false, skipped: true })), "{events:?}");
     }
 }
 
@@ -1095,6 +1135,48 @@ mod scenarios {
         assert!(last_bytes < item, "хід файла — до Item: {:?}", ran.events);
     }
 
+    /// item-target IT-3.1 (R-21): Delete недописаної цілі-симлінка видаляє
+    /// файл, у який писали, а посилання лишається.
+    #[test]
+    fn недописаний_за_симлінком_видаляється_файл_а_не_посилання() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big");
+        big(&src);
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink(&real, dst.join("big")).unwrap();
+        let ran = run_vfs(vec![local(&src)], local(&dst), Mode::Copy, Options::default(), Overwrite::Yes, OnError::Skip, Some(|cancel| cancel.cancel()));
+        assert!(ran.queries.iter().any(|q| q.starts_with("Incomplete file was retrieved")), "{ran:?}");
+        assert!(std::fs::symlink_metadata(dst.join("big")).unwrap().file_type().is_symlink(), "посилання лишилось");
+        assert!(!real.exists(), "недописаний файл видалено");
+    }
+
+    /// item-target IT-1.4 (R-02): Move між ФС з Replace видаляє ціль на
+    /// записі свого пункту — Abort на першому лишає ціль другого.
+    #[test]
+    fn заміна_між_фс_лише_на_записі_свого_пункту() {
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(shm) = tempfile::tempdir_in("/dev/shm") else { return };
+        if std::fs::metadata(shm.path()).unwrap().dev() == std::fs::metadata(dir.path()).unwrap().dev() {
+            return;
+        }
+        let (a, b) = (shm.path().join("a"), shm.path().join("b"));
+        big(&a);
+        big(&b);
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("a"), b"old-a").unwrap();
+        std::fs::write(dst.join("b"), b"old-b").unwrap();
+        INCOMPLETE.set(1);
+        let ran = run_vfs(vec![local(&a), local(&b)], local(&dst), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, Some(|cancel| cancel.cancel()));
+        INCOMPLETE.set(0);
+        assert!(ran.aborted, "{ran:?}");
+        assert_eq!(std::fs::read(dst.join("b")).unwrap(), b"old-b", "ціль другого запису ціла");
+        assert!(a.exists() && b.exists(), "джерела на місці");
+    }
+
     /// Move між ФС, обірваний посередині: джерело на місці за будь-якої
     /// відповіді (SPEC §45.2). Між ФС — на прикладі маршруту через архів не
     /// вийде, тож — Copy-частина переміщення, що не перейменувалось:
@@ -1361,7 +1443,112 @@ mod scenarios {
         assert_eq!(std::fs::read(dst.join("real")).unwrap(), b"headtail");
         let ran = run_vfs(vec![local(&src.join("d"))], local(&dst), Mode::Copy, Options::default(), Overwrite::Yes, OnError::Skip, None);
         assert!(ran.failed.iter().chain(&ran.queries).chain(&ran.errors).all(|e| !e.starts_with("Cannot create")), "{ran:?}");
-        assert_eq!(ran.conflicts, 0, "каталог на місці файла — без питання: {ran:?}");
+        assert_eq!(ran.conflicts, 0, "каталог на місці файла — не питання про перезапис: {ran:?}");
+        assert!(ran.errors.iter().any(|e| e.starts_with("Cannot overwrite directory\n")), "{ran:?}");
+    }
+
+    /// TA-4.2 (R-78): файл на місце каталогу — Copy питає з Retry, як
+    /// `copy_file_file`; Move — повідомлення без вибору, як `move_file_file`.
+    #[test]
+    fn файл_на_місце_каталогу_copy_питає_move_повідомляє() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(dst.join("report")).unwrap();
+        std::fs::write(src.join("report"), b"r").unwrap();
+        let ran = run_vfs(vec![local(&src.join("report"))], local(&dst), Mode::Copy, Options::default(), Overwrite::Yes, OnError::Skip, None);
+        assert_eq!(ran.errors, [format!("Cannot overwrite directory\n{}", dst.join("report").display())], "{ran:?}");
+        let ran = run_vfs(vec![local(&src.join("report"))], local(&dst), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, None);
+        assert!(ran.errors.is_empty(), "{ran:?}");
+        assert!(ran.failed.iter().any(|e| e.starts_with("Cannot overwrite directory \"")), "{ran:?}");
+        assert!(src.join("report").exists() && dst.join("report").is_dir());
+    }
+
+    /// TA-2.2 (R-25): два джерела з однаковим іменем цілі — другий запис
+    /// верхнього рівня не переписує цілі, яку щойно створив перший, як `cp`.
+    #[test]
+    fn ціль_створену_операцією_інший_запис_не_переписує() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, dst) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("dst"));
+        for path in [&a, &b, &dst] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(a.join("x"), b"from a").unwrap();
+        std::fs::write(b.join("x"), b"from b").unwrap();
+        let ran = run_vfs(vec![local(&a.join("x")), local(&b.join("x"))], local(&dst), Mode::Copy, Options::default(), Overwrite::Yes, OnError::Skip, None);
+        assert_eq!(std::fs::read(dst.join("x")).unwrap(), b"from a", "перша копія ціла");
+        assert_eq!(ran.conflicts, 0, "не питання про перезапис: {ran:?}");
+        assert!(ran.failed.iter().any(|e| e.starts_with("Will not overwrite just-created")), "{ran:?}");
+        // Move у межах ФС (перейменування): друге джерело лишається.
+        std::fs::create_dir_all(dir.path().join("moved")).unwrap();
+        let ran = run_vfs(vec![local(&a.join("x")), local(&b.join("x"))], local(&dir.path().join("moved")), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, None);
+        assert_eq!(std::fs::read(dir.path().join("moved/x")).unwrap(), b"from a");
+        assert!(!a.join("x").exists(), "перше перенесено");
+        assert_eq!(std::fs::read(b.join("x")).unwrap(), b"from b", "друге джерело ціле");
+        assert!(ran.failed.iter().any(|e| e.starts_with("Will not overwrite just-created")), "{ran:?}");
+    }
+
+    /// TA-5.3 (R-84): No на перезапис — свідомий пропуск: помилок нема, але
+    /// кінець каже «пропущено», і позначки лишаються.
+    #[test]
+    fn відмова_від_перезапису_пропуск_у_підсумку() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("f"), b"new").unwrap();
+        std::fs::write(src.join("g"), b"g").unwrap();
+        std::fs::write(dst.join("f"), b"old").unwrap();
+        let ran = run_vfs(vec![local(&src.join("f")), local(&src.join("g"))], local(&dst), Mode::Copy, Options::default(), Overwrite::No, OnError::Skip, None);
+        assert!(matches!(ran.events.last(), Some(Progress::Finished { errors: 0, aborted: false, skipped: true })), "{ran:?}");
+        let ran = run_vfs(vec![local(&src.join("g"))], local(&dst), Mode::Copy, Options::default(), Overwrite::Yes, OnError::Skip, None);
+        assert!(matches!(ran.events.last(), Some(Progress::Finished { errors: 0, skipped: false, .. })), "{ran:?}");
+    }
+
+    /// TA-5.1 (R-76): джерело скінченого запису Move між ФС прибирається
+    /// одразу після його останнього пункту — Abort, що прийшов слідом, уже не
+    /// лишає перенесеного і в джерелі.
+    #[test]
+    fn abort_після_запису_переміщення_не_лишає_дубля() {
+        use futures::StreamExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(shm) = tempfile::tempdir_in("/dev/shm") else { return };
+        if std::fs::metadata(shm.path()).unwrap().dev() == std::fs::metadata(dir.path()).unwrap().dev() {
+            return;
+        }
+        let (a, b) = (shm.path().join("a"), shm.path().join("b"));
+        std::fs::write(&a, b"small").unwrap();
+        big(&b);
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let (ptx, mut prx) = futures::channel::mpsc::unbounded();
+        let (rtx, mut rrx) = futures::channel::mpsc::unbounded::<Request>();
+        let cancel = Cancel::new();
+        let engine = {
+            let (cancel, sources, target) = (cancel.clone(), vec![local(&a), local(&b)], local(&dst));
+            std::thread::spawn(move || futures::executor::block_on(crate::copy(sources, target, Mode::Move, Masks::default(), Options::default(), cancel, ptx, rtx)))
+        };
+        futures::executor::block_on(async {
+            let answering = async {
+                while let Some(request) = rrx.next().await {
+                    if let Request::Query { reply, .. } = request {
+                        let _ = reply.send(1);
+                    }
+                }
+            };
+            let watching = async {
+                while let Some(event) = prx.next().await {
+                    if matches!(&event, Progress::Item { path, .. } if path.ends_with("a")) {
+                        cancel.cancel();
+                    }
+                }
+            };
+            futures::join!(answering, watching);
+        });
+        engine.join().unwrap();
+        assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"small");
+        assert!(!a.exists(), "перенесений запис лише в цілі");
+        assert!(b.exists(), "неперенесене джерело на місці");
     }
 }
 
@@ -1411,7 +1598,7 @@ mod providers {
         let mc_vfs::VfsPath::Sftp { server, .. } = path else {
             panic!("ZMC_TEST_SFTP — не SFTP");
         };
-        futures::executor::block_on(mc_vfs::sftp::connect(&server, None, true)).expect("під'єднання до тестового SFTP");
+        futures::executor::block_on(mc_vfs::sftp::connect(&server, &mc_vfs::ssh::nobody())).expect("під'єднання до тестового SFTP");
         Some(server)
     }
 
@@ -1522,6 +1709,11 @@ mod markdown {
         VfsPath::Markdown { file: Box::new(file), inner: inner.into() }
     }
 
+    /// Квиток писця (SPEC section-write SW-1.1): метадані розділу.
+    fn seen(section: &VfsPath) -> Option<mc_vfs::Stamp> {
+        Some(mc_vfs::Stamp::of(&mc_vfs::block_on(mc_vfs::metadata(section, true)).unwrap()))
+    }
+
     fn names(dir: &VfsPath) -> Vec<String> {
         let entries = mc_vfs::block_on(mc_vfs::read_dir(dir)).unwrap();
         entries.iter().map(|entry| entry.name.to_string_lossy().into_owned()).collect()
@@ -1603,6 +1795,8 @@ mod markdown {
     #[test]
     fn f8_розділу_решта_байт_у_байт() {
         let (_dir, doc, _) = setup();
+        // Документ тримає панель (EN-1.4): LRU паралельних тестів його не бере.
+        let _panel = mc_vfs::hold(&md(local(&doc), ""));
         names(&md(local(&doc), ""));
         let ran = delete(vec![md(local(&doc), "01 One/01 A.md"), md(local(&doc), "02 Two.md")]);
         assert!(ran.failed.is_empty(), "{ran:?}");
@@ -1614,6 +1808,8 @@ mod markdown {
     #[test]
     fn f6_копія_і_вирізання_одним_записом() {
         let (_dir, doc, out) = setup();
+        // Документ тримає панель (EN-1.4): LRU паралельних тестів його не бере.
+        let _panel = mc_vfs::hold(&md(local(&doc), ""));
         names(&md(local(&doc), ""));
         let ran = run_vfs(vec![md(local(&doc), "00.md"), md(local(&doc), "01 One")], local(&out), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, None);
         assert!(ran.failed.is_empty(), "{ran:?}");
@@ -1622,18 +1818,86 @@ mod markdown {
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), "# Two\n```\n# not a heading\n```\ntwo\n");
     }
 
+    /// TA-2.2 (R-25): два розділи з однаковою назвою дають одне ім'я цілі —
+    /// друге не переписує першої копії, і Move вирізає з документа лише
+    /// перенесений розділ.
+    #[test]
+    fn f6_розділів_з_однаковою_назвою_вирізає_лише_перенесене() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("notes.md");
+        std::fs::write(&doc, "# One\n## Example\na\n\n## Example\nb\n").unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        // Документ тримає панель (EN-1.4): LRU паралельних тестів його не бере.
+        let _panel = mc_vfs::hold(&md(local(&doc), ""));
+        assert_eq!(names(&md(local(&doc), "01 One")), ["00.md", "01 Example.md", "02 Example.md"]);
+        let ran = run_vfs(vec![md(local(&doc), "01 One/01 Example.md"), md(local(&doc), "01 One/02 Example.md")], local(&out), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, None);
+        assert!(ran.failed.iter().any(|e| e.starts_with("Will not overwrite just-created")), "{ran:?}");
+        assert_eq!(std::fs::read_to_string(out.join("Example.md")).unwrap(), "## Example\na\n\n");
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "# One\n## Example\nb\n", "лишився неперенесений розділ");
+    }
+
+    /// SPEC section-write SW-2.1 (R-23): перевірка непорожнього каталогу
+    /// перед F8 читає знімок, а не документ, яким він став: змінений ззовні
+    /// документ не вирізається.
+    #[test]
+    fn f8_каталогу_розділу_після_зміни_ззовні() {
+        let (_dir, doc, _) = setup();
+        let root = md(local(&doc), "");
+        let _panel = mc_vfs::hold(&root);
+        mc_vfs::block_on(mc_vfs::read_dir_shown(&root)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let changed = DOC.replace("## A\na\n", "## A\na\nдописано зовні\n");
+        std::fs::write(&doc, &changed).unwrap();
+        let ran = delete(vec![md(local(&doc), "01 One")]);
+        assert!(ran.errors.iter().any(|e| e.contains("Document has changed")), "{ran:?}");
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), changed);
+    }
+
+    /// I-12.6, TA-5.1 (R-402): Move, перерваний на наступному пункті, вирізає
+    /// з документа вже перенесений розділ — його нема і в документі, і в цілі
+    /// водночас.
+    #[test]
+    fn перерваний_move_вирізає_перенесений_розділ() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let (dir, doc, out) = setup();
+        // Документ тримає панель (EN-1.4): LRU паралельних тестів його не бере.
+        let _panel = mc_vfs::hold(&md(local(&doc), ""));
+        names(&md(local(&doc), ""));
+        // Другий пункт — файл з іншої ФС, який не читається: Move копіює його
+        // й падає на читанні, а людина відповідає Abort.
+        let Ok(shm) = tempfile::tempdir_in("/dev/shm") else { return };
+        if std::fs::metadata(shm.path()).unwrap().dev() == std::fs::metadata(dir.path()).unwrap().dev() {
+            return;
+        }
+        let locked = shm.path().join("locked");
+        std::fs::write(&locked, "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            return;
+        }
+        let ran = run_vfs(vec![md(local(&doc), "02 Two.md"), local(&locked)], local(&out), Mode::Move, Options::default(), Overwrite::Yes, OnError::Abort, None);
+        assert!(ran.aborted, "{ran:?}");
+        assert!(out.join("Two.md").exists());
+        assert!(!std::fs::read_to_string(&doc).unwrap().contains("# Two"), "перенесене вирізано");
+    }
+
     #[test]
     fn f4_збереження_міняє_лише_розділ() {
         let (_dir, doc, _) = setup();
         names(&md(local(&doc), ""));
-        mc_vfs::block_on(mc_vfs::write_all(&md(local(&doc), "01 One/02 B.md"), b"## B\nnew b".to_vec())).unwrap();
+        let section = md(local(&doc), "01 One/02 B.md");
+        mc_vfs::block_on(mc_vfs::write_all(&section, b"## B\nnew b".to_vec(), seen(&section))).unwrap();
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), DOC.replace("## B\nb\n\n", "## B\nnew b\n"));
     }
 
     #[test]
     fn змінений_іншою_програмою_документ_не_переписується() {
         let (_dir, doc, out) = setup();
+        // Документ тримає панель (EN-1.4): LRU паралельних тестів його не бере.
+        let _panel = mc_vfs::hold(&md(local(&doc), ""));
         names(&md(local(&doc), ""));
+        let ticket = seen(&md(local(&doc), "02 Two.md"));
         let changed = DOC.replace("intro", "INTRO!");
         std::fs::write(&doc, &changed).unwrap();
         let ran = delete(vec![md(local(&doc), "02 Two.md")]);
@@ -1643,7 +1907,7 @@ mod markdown {
         let ran = run_vfs(vec![md(local(&doc), "02 Two.md")], local(&out), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, None);
         assert!(ran.errors.iter().any(|e| e.contains("Document has changed")), "{ran:?}");
         assert!(!out.join("Two.md").exists());
-        let err = mc_vfs::block_on(mc_vfs::write_all(&md(local(&doc), "02 Two.md"), b"x".to_vec())).unwrap_err();
+        let err = mc_vfs::block_on(mc_vfs::write_all(&md(local(&doc), "02 Two.md"), b"x".to_vec(), ticket)).unwrap_err();
         assert_eq!(err.to_string(), "Document has changed");
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), changed);
     }
@@ -1673,7 +1937,8 @@ mod markdown {
         assert!(out.join("One.md").exists());
         let ran = delete(vec![md(file.clone(), "02 Two.md")]);
         assert!(!ran.failed.is_empty(), "{ran:?}");
-        assert!(mc_vfs::block_on(mc_vfs::write_all(&md(file, "02 Two.md"), b"x".to_vec())).is_err());
+        let section = md(file, "02 Two.md");
+        assert!(mc_vfs::block_on(mc_vfs::write_all(&section, b"x".to_vec(), seen(&section))).is_err());
         let _ = doc;
     }
 
@@ -1732,6 +1997,7 @@ mod one_loop {
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         let md = |inner: &str| VfsPath::Markdown { file: Box::new(local(&doc)), inner: inner.into() };
+        let _panel = mc_vfs::hold(&md(""));
         mc_vfs::block_on(mc_vfs::read_dir(&md(""))).unwrap();
         let ran = run_vfs(vec![md("01 One"), md("02 Two.md")], local(&out), Mode::Move, Options::default(), Overwrite::Yes, OnError::Skip, None);
         one_loop(&ran, 2);

@@ -6,7 +6,7 @@ module::
 
     import zmc
     z = zmc.connect()
-    z.CdQuick("/tmp")
+    z.Cd("/tmp")
     for path in z.Get("selected"):
         print(path)
     z.git_modified()          # user command "git-modified"
@@ -16,6 +16,7 @@ NoInstance.
 """
 
 import os
+import re as _re
 import socket as _socket
 
 __all__ = [
@@ -51,6 +52,15 @@ class NoInstance(ZMCError):
 
 
 _STATUS = {1: CommandError, 2: BadRequest, 3: Busy, 4: VersionMismatch}
+
+
+_ADDRESS = _re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _is_address(arg):
+    # Адреса місця — схема на самому початку (`sftp://…`, `ops://…`);
+    # `://` усередині, як URL у рядку виводу `grep -n`, — ні (R-142).
+    return _ADDRESS.match(arg) is not None
 
 
 def _socket_dir():
@@ -184,7 +194,7 @@ class Client:
                 arg = os.fspath(arg)
                 # Адреса (`sftp://…`, `ops://…`) — місце, а не ім'я в
                 # каталозі: як є, як у zmc-cmd (TK-1.2).
-                if not arg.startswith("/") and "://" not in arg:
+                if not arg.startswith("/") and not _is_address(arg):
                     arg = os.path.join(os.getcwd(), arg)
             if kind == "data" and data is None:
                 data = arg

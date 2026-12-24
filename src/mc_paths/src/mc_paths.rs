@@ -1,18 +1,22 @@
 //! Розташування й процеси ZMC: сокети екземплярів (CI-3.1), каталоги
 //! команд і меню (`user-menu-commands.md`), даних і кешу, сокети Opsbox і
-//! мультиплексора SSH; запуск від'єднаних процесів (`process`); запис
+//! `ssh`; запуск від'єднаних процесів (`process`); запис
 //! службових файлів (`atomic`, `append`, `lock`, `scratch` — bigjob place-io
 //! OP-1.4: поза ними й `mc_vfs::target` прямий запис заборонено). Спільне для
-//! Pult, Opsbox, `zmc-cmd` і `zmc-ssh-mux` — без командного інтерфейсу.
+//! Pult, Opsbox і `zmc-cmd` — без командного інтерфейсу.
 
 use std::path::{Path, PathBuf};
 
 pub mod append;
 pub mod atomic;
+pub mod install;
+pub mod instance;
 pub mod lock;
 pub mod process;
 pub mod scratch;
 pub mod searchpath;
+pub mod shell;
+pub mod stored;
 
 /// Каталог системних команд.
 pub const SYSTEM_COMMANDS: &str = "/usr/lib/zmc/commands";
@@ -155,13 +159,7 @@ pub const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Z
 /// `../share/zmc/<name>` (`/usr/bin` → `/usr/share/zmc`). Без пакета
 /// (запуск із `target/`) — `source`, каталог у сирцях, звідки зібрано.
 pub fn package_path(name: &str, source: &str) -> PathBuf {
-    let packaged = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/zmc").join(name)));
-    match packaged {
-        Some(path) if path.exists() => path,
-        _ => PathBuf::from(source),
-    }
+    install::data(name, source)
 }
 
 /// Шлях на машині Pult (bigjob entities EN-6.5): конфіг, валізи, команди,
@@ -217,7 +215,7 @@ pub fn user_commands_dir() -> PultPath {
 
 /// Корінь приватних сокетів ZMC на машині: `/tmp/zmc-<uid>`. Тести й
 /// живі прогони ставлять `ZMC_TMPDIR` на свій каталог, щоб не
-/// під'єднуватися до Opsbox і мультиплексорів людини.
+/// під'єднуватися до Opsbox і з'єднань `ssh` людини.
 fn private_base() -> PathBuf {
     match std::env::var_os("ZMC_TMPDIR").map(PathBuf::from).filter(|dir| dir.is_absolute()) {
         Some(dir) => dir,
@@ -245,15 +243,14 @@ pub fn temp_root_base() -> std::io::Result<PathBuf> {
     Ok(base)
 }
 
-/// Перший рядок `attach` у сокеті Opsbox: нова сесія — `ATTACH_NEW`,
-/// повторне підключення — `ATTACH_RESUME` і номер сесії: головний потік
+/// Перший рядок вікна в сокеті Opsbox: нова сесія — `SESSION_NEW`,
+/// повторне підключення — `SESSION_RESUME` і номер сесії: головний потік
 /// Opsbox віддає з'єднання потоку тієї сесії.
-pub const ATTACH_NEW: &str = "zmc-attach new";
-pub const ATTACH_RESUME: &str = "zmc-attach resume ";
+pub const SESSION_NEW: &str = "zmc-session new";
+pub const SESSION_RESUME: &str = "zmc-session resume ";
 
-/// Перший рядок Opsbox у з'єднанні, до рядка `attach`: `OPSBOX_GREETING` і
-/// збірка Opsbox. За ним `attach` бачить Opsbox іншої збірки й ставить на
-/// його місце свій (P-5.5).
+/// Перший рядок Opsbox у з'єднанні, до рядка вікна: `OPSBOX_GREETING` і
+/// збірка Opsbox (P-5.5).
 pub const OPSBOX_GREETING: &str = "zmc-opsbox ";
 
 /// Каталог стану ZMC на машині: `$XDG_STATE_HOME/zmc`, інакше
@@ -273,25 +270,23 @@ pub fn opsbox_socket() -> PathBuf {
     state_dir().join("opsbox.sock")
 }
 
-/// Чи працює на цій машині Opsbox: його сокет приймає з'єднання. Лише
-/// перевірка — розмовляти з ним Pult ходить через `attach` (P-4.5).
-pub fn opsbox_running() -> bool {
-    std::os::unix::net::UnixStream::connect(opsbox_socket()).is_ok()
-}
-
-/// Сокет і замок мультиплексора SSH машини `host` (bigjob pult-opsbox
-/// P-4.2): `/tmp/zmc-<uid>/ssh/<хеш імені>.sock` — фіксованої довжини,
-/// у приватному каталозі.
-pub fn ssh_mux(host: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+/// Каталог сокетів системного `ssh` (P-4.2): `/tmp/zmc-<uid>/ssh/`,
+/// приватний.
+pub fn ssh_dir() -> std::io::Result<PathBuf> {
     let base = private_base();
     ensure_private_dir(&base)?;
     let dir = base.join("ssh");
     ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Ім'я сокета за текстом адреси — фіксованої довжини: шлях сокета Unix
+/// обмежений.
+pub fn short_hash(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in host.as_bytes() {
+    for byte in text.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    Ok((dir.join(format!("{hash:016x}.sock")), dir.join(format!("{hash:016x}.lock"))))
+    format!("{hash:016x}")
 }
-

@@ -1,4 +1,4 @@
-//! Runner і Parent shell через справжній `zmc-opsbox attach` (bigjob
+//! Runner і Parent shell через справжній `zmc-opsbox` (bigjob
 //! opsbox-protocol PT-4.3, PT-4.4, PT-4.5): канал Parent — записи, скасоване
 //! доповнення не тримає черги Parent, невдалий старт Parent запам'ятовано. Кожен сценарій — свій Opsbox зі своєю
 //! домівкою: `.bashrc` — частина сценарію.
@@ -9,7 +9,8 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+
+use mc_session::run::Parsed;
 
 
 /// Сесія в своєму Opsbox з домівкою, де `.bashrc` — `bashrc`.
@@ -18,31 +19,24 @@ fn with_host(bashrc: &str, body: impl AsyncFnOnce(mc_session::Host, PathBuf)) {
     let home = root.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join(".bashrc"), bashrc).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
-        .arg("attach")
+    let mut child = common::enter(std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
+        .arg("ensure")
         .env("HOME", &home)
         .env("ZMC_TMPDIR", root.path().join("run"))
         .env("XDG_STATE_HOME", root.path().join("state"))
         .env_remove("PROMPT_COMMAND")
-        .env_remove("HISTFILE")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .env_remove("HISTFILE"), None);
     let executor = smol::LocalExecutor::new();
     smol::block_on(executor.run(async {
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+        let (connection, driver) = child.connection();
         executor.spawn(driver).detach();
         let camp = mc_session::CampLink::hello(connection, "").await.unwrap();
-        let taken = camp.take(mc_session::Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = camp.take(mc_session::Take::New, 1).await.unwrap();
         body(taken.host.clone(), home.clone()).await;
         taken.host.close().await.unwrap();
         drop(camp);
     }));
-    let _ = child.kill();
-    let _ = child.wait();
+    child.cut();
 }
 
 /// Процес `pid` живий: є в `/proc` і не зомбі.
@@ -114,8 +108,49 @@ fn скасоване_доповнення_parent_не_тримає_старту
         assert!(!keep && took < std::time::Duration::from_secs(2), "старт Run чекав доповнення: keep {keep}, {took:?}");
         wait_dead(&home.join("slow.pids")).await;
         // Канал Parent цілий: відповіді свої.
-        assert!(!runner.parse("echo 'a").await.unwrap());
-        assert!(runner.parse("echo ok").await.unwrap());
+        assert_eq!(runner.parse("echo 'a").await.unwrap(), Parsed::Incomplete("echo 'a".into()));
+        assert_eq!(runner.parse("echo ok").await.unwrap(), Parsed::Complete("echo ok".into()));
+    });
+}
+
+/// SPEC prompt-commitment PC-4 (R-277, R-278, R-482): рядок з Prompt
+/// розбирає bash Parent — розширення історії над історією валізи, повнота
+/// вже розширеного рядка, `:p`, помилка розширення з текстом bash; пробіл
+/// попереду лишається (R-56); з `set +H` розширення нема, як у bash людини.
+#[test]
+fn розширення_історії_робить_parent() {
+    with_host("PS1='$ '\nshopt -s extglob\n", async |host, home| {
+        let (runner, _) = host.runner(0);
+        assert!(try_run(&runner, &home, "echo one two").await.is_ok());
+        // Запис історії йде своєю чергою Parent.
+        smol::Timer::after(std::time::Duration::from_millis(300)).await;
+        let parse = async |line: &str| runner.parse(line).await.unwrap();
+        assert_eq!(parse("echo !$").await, Parsed::Complete("echo two".into()));
+        assert_eq!(parse("echo !!$").await, Parsed::Complete("echo two".into()), "слово без двокрапки (R-277)");
+        assert_eq!(parse(" ls !^").await, Parsed::Complete(" ls one".into()));
+        assert_eq!(parse("!!:p").await, Parsed::Print("echo one two".into()));
+        assert_eq!(parse("echo a:pb").await, Parsed::Complete("echo a:pb".into()), "буквальне :p");
+        assert_eq!(parse("echo '!!' 'a").await, Parsed::Incomplete("echo '!!' 'a".into()));
+        assert_eq!(parse("for x in !*; do").await, Parsed::Incomplete("for x in one two; do".into()));
+        for literal in ["echo ${!arr[@]}", "ls [!a]* !(x)", "echo $! x!=y", "[ ! -f x ]"] {
+            assert_eq!(parse(literal).await, Parsed::Complete(literal.into()), "винятки bash для свого вводу");
+        }
+        assert_eq!(parse("echo '!!' \"it's\" !$").await, Parsed::Complete("echo '!!' \"it's\" two".into()), "одинарні лапки шануються");
+        assert_eq!(parse("make # build\nmake install \\").await, Parsed::Incomplete("make # build\nmake install \\".into()), "коментар — до переводу рядка (R-481)");
+        match parse("echo !nope").await {
+            Parsed::Failed(text) => assert!(text.contains("history expansion failed"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        match parse("echo !!:s/zz").await {
+            Parsed::Failed(_) => {}
+            other => panic!("незакінчений :s (R-278): {other:?}"),
+        }
+    });
+    with_host("PS1='$ '\nset +H\n", async |host, home| {
+        let (runner, _) = host.runner(0);
+        assert!(try_run(&runner, &home, "echo one").await.is_ok());
+        smol::Timer::after(std::time::Duration::from_millis(300)).await;
+        assert_eq!(runner.parse("echo !!").await.unwrap(), Parsed::Complete("echo !!".into()));
     });
 }
 
@@ -170,7 +205,7 @@ fn невдалий_старт_parent_запамятовано() {
         unpacked.await.unwrap();
         let vars = runner.environment().await.expect("Parent стартував після зміни shellrc");
         assert!(vars.iter().any(|(name, value)| name == "zmc_fixed" && value == "yes"), "{vars:?}");
-        assert!(runner.parse("echo ok").await.unwrap());
+        assert_eq!(runner.parse("echo ok").await.unwrap(), Parsed::Complete("echo ok".into()));
         assert!(try_run(&runner, &home, "true").await.is_ok());
     });
 }
@@ -200,7 +235,7 @@ async fn run_finished(events: &mut RunEvents, ms: u64) -> Option<i32> {
         let timer = smol::Timer::after(left.max(std::time::Duration::from_millis(1)));
         futures::pin_mut!(event, timer);
         match futures::future::select(event, timer).await {
-            futures::future::Either::Left((Some(mc_session::run::RunEvent::Finished(done)), _)) => return Some(done.exit),
+            futures::future::Either::Left((Some(mc_session::run::RunEvent::Finished(done)), _)) => return done.exit.code(),
             futures::future::Either::Left((Some(_), _)) => continue,
             _ => return None,
         }
@@ -247,9 +282,9 @@ fn big_paste() -> Vec<u8> {
     out
 }
 
-/// PT-10.8 (PT-2.38, PT-2.39) для Run: Ctrl+C на `sleep 100` — `SIGINT`, код
+/// PT-10.8 (PT-2.38, PT-2.39) для Run: Ctl-c на `sleep 100` — `SIGINT`, код
 /// 130; сирий режим — байт 0x03; вставка, більша за буфер pty, програмі, що
-/// спершу спить, — ціла й по порядку; Ctrl+C не чекає за повним потоком.
+/// спершу спить, — ціла й по порядку; Ctl-c не чекає за повним потоком.
 #[test]
 fn ввід_потоком_і_ctrl_c_у_run() {
     with_host("PS1='$ '\n", async |host, home| {
@@ -278,11 +313,11 @@ fn ввід_потоком_і_ctrl_c_у_run() {
             run_finished(&mut events, 3_000).await
         };
         let (_, code) = futures::join!(writes, stuck);
-        assert_eq!(code, Some(130), "Ctrl+C чекав за потоком вводу");
+        assert_eq!(code, Some(130), "Ctl-c чекав за потоком вводу");
     });
 }
 
-/// Серія шматків вводу з номерами — рядки `0000`, `0001`, …, і Ctrl+D у
+/// Серія шматків вводу з номерами — рядки `0000`, `0001`, …, і Ctl-d у
 /// кінці (як `eof` Shell, байт 0x04 у pty).
 fn numbered(count: usize) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = (0..count).map(|n| format!("{n:04}\n").into_bytes()).collect();
@@ -305,7 +340,7 @@ fn assert_in_order(got: &[u8], want: &[u8], what: &str) {
 /// береться конвеєром (`Run.input`), і серія `write` без очікування йде, поки
 /// його ще нема, — одразу після `run` і одразу після нового `Runner.get` (так
 /// само бере ввід дзеркало на переприв'язці). `cat` отримує байти рівно в
-/// порядку посилання, Ctrl+D — після всіх.
+/// порядку посилання, Ctl-d — після всіх.
 #[test]
 fn ввід_у_першу_мить_по_порядку_у_run() {
     with_host("PS1='$ '\n", async |host, home| {
@@ -317,7 +352,7 @@ fn ввід_у_першу_мить_по_порядку_у_run() {
             let (run, _, _, mut events) = runner.run(&run_spec(&home, &format!("cat > ~/{out}"))).await.unwrap();
             let writes = futures::future::join_all(chunks.iter().map(|chunk| run.input(chunk)));
             let (_, code) = futures::join!(writes, run_finished(&mut events, 10_000));
-            assert_eq!(code, Some(0), "cat не скінчився на Ctrl+D, коло {round}");
+            assert_eq!(code, Some(0), "cat не скінчився на Ctl-d, коло {round}");
             assert_in_order(&std::fs::read(home.join(&out)).unwrap(), &want, &format!("cat одразу після run, коло {round}"));
             let out = format!("run-get-{round}.out");
             let (_first, id, _, mut events) = runner.run(&run_spec(&home, &format!("cat > ~/{out}"))).await.unwrap();
@@ -325,7 +360,7 @@ fn ввід_у_першу_мить_по_порядку_у_run() {
             let (run, mut events) = runner.get(id).await.unwrap();
             let writes = futures::future::join_all(chunks.iter().map(|chunk| run.input(chunk)));
             let (_, code) = futures::join!(writes, run_finished(&mut events, 10_000));
-            assert_eq!(code, Some(0), "cat не скінчився на Ctrl+D, коло {round}");
+            assert_eq!(code, Some(0), "cat не скінчився на Ctl-d, коло {round}");
             assert_in_order(&std::fs::read(home.join(&out)).unwrap(), &want, &format!("cat одразу після Runner.get, коло {round}"));
         }
     });
@@ -341,4 +376,109 @@ async fn run_started(events: &mut RunEvents) {
             None => panic!("Run не стартував"),
         }
     }
+}
+
+/// R-57 (doc-line DL-1.1): `clear` після довгого виводу — на екрані після
+/// виходу один рядок, тож запис Run лишається, хоч прокрутка над екраном
+/// повна.
+#[test]
+fn clear_після_виводу_не_губить_запису() {
+    with_host("PS1='$ '\n", async |host, home| {
+        let (runner, _) = host.runner(0);
+        let (run, mut events) = start(&runner, &home, "seq 100; clear; echo done").await;
+        assert_eq!(run_finished(&mut events, 10_000).await, Some(0));
+        let found = run.lines(0, 200).await.unwrap();
+        let (lines, total) = (found.lines, found.end);
+        let text: Vec<String> = lines.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect();
+        assert!(text.iter().any(|line| line.contains("done")), "запис Run: {total} {text:?}");
+    });
+}
+
+/// R-43 (DR-431): знімок скінченого Run — у номерах файла виводу. Порожні
+/// рядки у файлі злились в один, а кожен непорожній рядок знімка за своїм
+/// номером дає з `Run.lines` той самий текст.
+#[test]
+fn знімок_скінченого_run_у_номерах_файла() {
+    with_host("PS1='$ '\n", async |host, home| {
+        use futures::StreamExt as _;
+        let (runner, _) = host.runner(0);
+        let (run, mut events) = start(&runner, &home, "printf 'a\\n\\n\\n\\nb\\n\\n\\n\\nc\\n'").await;
+        assert_eq!(run_finished(&mut events, 10_000).await, Some(0));
+        let (mut frames, attached) = run.attach(None);
+        let (first, ()) = futures::join!(frames.next(), attached);
+        let (frame, ack) = first.expect("знімок");
+        let _ = ack.send(());
+        let rows: Vec<_> = frame.lines.iter().filter(|line| !line.text.trim().is_empty()).map(|line| (line.line, line.text.trim_end().to_string())).collect();
+        assert!(rows.iter().any(|(_, text)| text == "c"), "{rows:?}");
+        for (line, text) in &rows {
+            let found = run.lines(*line, 1).await.unwrap();
+            let got = found.lines.first().map(|l| String::from_utf8_lossy(l).into_owned()).unwrap_or_default();
+            assert_eq!(got.trim_end(), text, "рядок {line}: {rows:?}");
+        }
+    });
+}
+
+/// Дочекатися, поки `check` справдиться, за межу часу.
+async fn eventually(ms: u64, check: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while !check() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        smol::Timer::after(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// RH-1.5, R-116: закриття Runs відпускає Run, що працює: вікну його вже не
+/// видно (`list`), а на його кінці Opsbox забуває Run разом із файлом виводу.
+#[test]
+fn закриття_runs_забуває_run_на_кінці() {
+    with_host("PS1='$ '\n", async |host, home| {
+        use futures::StreamExt as _;
+        let (runner, _) = host.runner(0);
+        let (_run, _, _, mut events) = runner.run(&run_spec(&home, "trap '' HUP; sleep 1; echo done")).await.unwrap();
+        let log = loop {
+            match events.next().await {
+                Some(mc_session::run::RunEvent::Started { log, .. }) => break log,
+                Some(_) => continue,
+                None => panic!("Run не стартував"),
+            }
+        };
+        assert!(log.exists(), "файл виводу є від старту: {log:?}");
+        runner.close_runs(&[]).await;
+        assert!(runner.list().await.unwrap().is_empty(), "відпущений Run вікну не видно");
+        assert!(run_finished(&mut events, 10_000).await.is_some(), "кінець відпущеного Run");
+        assert!(eventually(2_000, || !log.exists()).await, "файл виводу відпущеного Run забуто на його кінці");
+    });
+}
+
+/// RH-1.5, R-396, SH-4.8: бюджет — і на кінці Run, а не лише на старті
+/// наступного: Run, що скінчився понад бюджет, забувається, щойно скінчився
+/// новіший.
+#[test]
+fn бюджет_runs_на_кінці_run() {
+    with_host("PS1='$ '\n", async |host, home| {
+        use futures::StreamExt as _;
+        let (runner, mut runner_events) = host.runner(1);
+        let (_a, mut a_events) = start(&runner, &home, "sleep 0.3; seq 2000").await;
+        let (_b, mut b_events) = start(&runner, &home, "sleep 0.6").await;
+        let a_id = runner.list().await.unwrap().iter().map(|info| info.id).min().unwrap();
+        assert_eq!(run_finished(&mut a_events, 10_000).await, Some(0));
+        assert_eq!(run_finished(&mut b_events, 10_000).await, Some(0));
+        let deadline = smol::Timer::after(std::time::Duration::from_secs(3));
+        let forgotten = async {
+            while let Some(event) = runner_events.next().await {
+                if let mc_session::run::RunnerEvent::Forgotten(ids) = event
+                    && ids.contains(&a_id)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        futures::pin_mut!(forgotten, deadline);
+        let got = matches!(futures::future::select(forgotten, deadline).await, futures::future::Either::Left((true, _)));
+        assert!(got, "Run понад бюджет забуто без нового запуску");
+    });
 }

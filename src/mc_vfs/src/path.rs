@@ -5,6 +5,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+pub use mc_paths::stored::Stored;
+
 /// Сервер SFTP: хто, куди, який порт. Ім'я машини — як його назвала людина:
 /// `~/.ssh/config` розгортає його при підключенні.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,6 +36,20 @@ impl Server {
         }
         label
     }
+
+    /// Той самий обліковий запис на тій самій машині (SPEC path-forms PF-6.1,
+    /// DR-509): ім'я машини — як є, порт — `None` означає 22, користувач —
+    /// лише коли його названо з обох боків (не названий бере `~/.ssh/config`).
+    /// Одна рівність для табору «H = M» і для чужого запису `sftp://` (R-122,
+    /// R-123).
+    pub fn same_account(&self, other: &Server) -> bool {
+        self.host == other.host
+            && self.port.unwrap_or(22) == other.port.unwrap_or(22)
+            && match (&self.user, &other.user) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
 }
 
 /// Місце документа (SPEC transitions TS-9.1): файл чи документ без імені,
@@ -61,6 +77,11 @@ impl DocPlace {
     /// Для показу: шлях; без імені — порожньо.
     pub fn display(&self) -> String {
         self.path().map(VfsPath::display).unwrap_or_default()
+    }
+
+    /// Оборотна форма для збереження (`VfsPath::stored`); без імені — порожньо.
+    pub fn stored(&self) -> Stored {
+        self.path().map(VfsPath::stored).unwrap_or_default()
     }
 
     /// Для заголовків і питань: шлях; без імені — `[NoName]`, як у MC
@@ -191,6 +212,73 @@ impl VfsPath {
         Some((VfsPath::Sftp { server, path: normalize_remote(path) }, password))
     }
 
+    /// Оборотна текстова форма для всього, що записують, щоб прочитати назад
+    /// (стан чернетки, список сесії, ключ позиції, точка повернення, історія
+    /// каталогів; bigjob stored-path SP-1.1, path-forms PF-1): локальне ім'я —
+    /// байтами через `name::encode`, тож ім'я не в UTF-8 вертається тим самим
+    /// файлом; перевід рядка й повернення каретки — тим самим кодуванням, щоб
+    /// не розірвати рядок файла (R-208). Для людини — `display`, і записувачі
+    /// його не приймають (DR-506). Шлях у UTF-8 без цих знаків в обох формах
+    /// однаковий.
+    pub fn stored(&self) -> Stored {
+        Stored::encoded(crate::name::encode_breaks(&self.stored_text()))
+    }
+
+    fn stored_text(&self) -> String {
+        use std::os::unix::ffi::OsStrExt as _;
+        match self {
+            VfsPath::Local(path) => crate::name::encode(path.as_os_str().as_bytes()),
+            VfsPath::Archive { file, inner } => format!("{}{TAR_PREFIX}{inner}", file.stored_text()),
+            VfsPath::Markdown { file, inner } => format!("{}{MD_PREFIX}{inner}", file.stored_text()),
+            VfsPath::Sftp { .. } | VfsPath::Ops { .. } => self.display(),
+        }
+    }
+
+    /// Розбір форми `stored` (SP-1.1): локальне ім'я — назад байтами, перевід
+    /// рядка — назад знаком.
+    pub fn parse_stored(text: &str) -> Option<Self> {
+        Self::parse(&crate::name::decode_breaks(text)).map(Self::decode_local)
+    }
+
+    fn decode_local(self) -> Self {
+        match self {
+            VfsPath::Local(path) => match path.to_str() {
+                Some(text) => VfsPath::Local(crate::name::to_path(text)),
+                None => VfsPath::Local(path),
+            },
+            VfsPath::Archive { file, inner } => VfsPath::Archive { file: Box::new(file.decode_local()), inner },
+            VfsPath::Markdown { file, inner } => VfsPath::Markdown { file: Box::new(file.decode_local()), inner },
+            other => other,
+        }
+    }
+
+    /// Шлях для рядка shell (SPEC path-forms PF-3.2): локальний — байтами,
+    /// решта — текстом MC.
+    pub fn to_os_string(&self) -> OsString {
+        match self {
+            VfsPath::Local(path) => path.clone().into_os_string(),
+            other => OsString::from(other.display()),
+        }
+    }
+
+    /// Шлях від `base` байтами (Panelize з Find, PF-4.2); `None` — шлях не
+    /// в `base` чи це сама `base`.
+    pub fn relative_to(&self, base: &VfsPath) -> Option<OsString> {
+        let rest = match (self, base) {
+            (VfsPath::Local(path), VfsPath::Local(base)) => path.strip_prefix(base).ok()?.as_os_str().to_os_string(),
+            (VfsPath::Ops { server, path }, VfsPath::Ops { server: other, path: base }) if server == other => {
+                use std::os::unix::ffi::OsStringExt as _;
+                OsString::from_vec(crate::name::decode(remote_rest(path, base)?))
+            }
+            _ if self.starts_with(base) => {
+                let (path, base) = (self.display(), base.display());
+                OsString::from(path.strip_prefix(base.trim_end_matches('/'))?.trim_start_matches('/'))
+            }
+            _ => return None,
+        };
+        (!rest.is_empty()).then_some(rest)
+    }
+
     /// Текстова форма MC (F-11.10).
     pub fn display(&self) -> String {
         match self {
@@ -213,6 +301,17 @@ impl VfsPath {
         matches!(self, VfsPath::Local(_))
     }
 
+    /// Каталог на машині табору, у якому можна виконати команду (shell, Run,
+    /// доповнення, `cd` з Prompt): лише справжній шлях на диску; архів,
+    /// документ і сервер його не мають (archReview261124 Н3). Одне правило
+    /// для всіх, хто запускає програму з каталогом панелі.
+    pub fn command_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            VfsPath::Local(path) => Some(path),
+            _ => None,
+        }
+    }
+
     pub fn join(&self, name: impl AsRef<OsStr>) -> Self {
         let name = name.as_ref();
         match self {
@@ -229,9 +328,11 @@ impl VfsPath {
                 server: server.clone(),
                 path: normalize_remote(&format!("{}/{}", path.trim_end_matches('/'), name.to_string_lossy())),
             },
+            // Хост — диск, де ім'я — байти: оборотно, а не через U+FFFD
+            // (Н5, R-997).
             VfsPath::Ops { server, path } => VfsPath::Ops {
                 server: server.clone(),
-                path: normalize_remote(&format!("{}/{}", path.trim_end_matches('/'), name.to_string_lossy())),
+                path: normalize_remote(&format!("{}/{}", path.trim_end_matches('/'), crate::name::encode(name.as_encoded_bytes()))),
             },
         }
     }
@@ -497,6 +598,13 @@ mod tests {
     }
 }
 
+/// Решта віддаленого шляху від `base`, без `/` на початку.
+fn remote_rest<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    let base = base.trim_end_matches('/');
+    let rest = path.strip_prefix(base)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+}
+
 /// Батько абсолютного шляху на сервері.
 fn remote_parent(path: &str) -> String {
     match path.trim_end_matches('/').rsplit_once('/') {
@@ -527,7 +635,7 @@ mod address_tests {
         assert_eq!((server.user.as_deref(), server.host.as_str(), server.port), (Some("a@b"), "host", None));
         let server = Server::parse("h:2222").unwrap();
         assert_eq!((server.user, server.host.as_str(), server.port), (None, "h", Some(2222)));
-        // Пароль в адресі мультиплексора не буває.
+        // Пароля в адресі сервера не буває.
         assert_eq!(Server::parse("u:secret@h"), None);
         for text in ["u@h", "[fe80::1]:22", "a+b@corp@h:1"] {
             assert_eq!(Server::parse(text).unwrap().label(), text);
@@ -538,6 +646,37 @@ mod address_tests {
 #[cfg(test)]
 mod space_tests {
     use super::*;
+
+    #[test]
+    fn збережена_форма_вертає_ті_самі_байти() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let local = VfsPath::Local(PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.txt")));
+        assert_eq!(VfsPath::parse_stored(local.stored().as_str()), Some(local.clone()));
+        let archive = VfsPath::Archive { file: Box::new(local), inner: "a/b".into() };
+        assert_eq!(VfsPath::parse_stored(archive.stored().as_str()), Some(archive));
+        let plain = VfsPath::Local(PathBuf::from("/tmp/ім'я"));
+        assert_eq!(plain.stored().as_str(), plain.display());
+        // R-208: перевід рядка не розриває рядок файла.
+        let broken = VfsPath::Local(PathBuf::from("/tmp/a\nb\rc"));
+        assert!(!broken.stored().as_str().contains(['\n', '\r']));
+        assert_eq!(VfsPath::parse_stored(broken.stored().as_str()), Some(broken));
+        let inner = VfsPath::Archive { file: Box::new(plain), inner: "x\ny".into() };
+        assert_eq!(VfsPath::parse_stored(inner.stored().as_str()), Some(inner));
+    }
+
+    #[test]
+    fn шлях_від_бази_байтами() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let base = VfsPath::Local(PathBuf::from("/s"));
+        let file = VfsPath::Local(PathBuf::from(std::ffi::OsStr::from_bytes(b"/s/d/caf\xe9")));
+        assert_eq!(file.relative_to(&base).unwrap().as_bytes(), b"d/caf\xe9");
+        assert_eq!(base.relative_to(&base), None);
+        let ops = VfsPath::parse("ops://h/s").unwrap();
+        assert_eq!(ops.join(std::ffi::OsStr::from_bytes(b"\xff")).relative_to(&ops).unwrap().as_bytes(), b"\xff");
+        let sftp = VfsPath::parse("sftp://h/s").unwrap();
+        assert_eq!(VfsPath::parse("sftp://h/s/a/b").unwrap().relative_to(&sftp).unwrap(), "a/b");
+        assert_eq!(VfsPath::parse("sftp://h/sx").unwrap().relative_to(&sftp), None);
+    }
 
     fn space(text: &str) -> Space {
         VfsPath::parse(text).unwrap().space()

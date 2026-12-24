@@ -79,9 +79,86 @@ pub fn char_width(ch: char) -> usize {
 
 /// Ширина рядка на екрані — сума ширин знаків (`char_width`): одна ширина
 /// на весь ZMC (SPEC §44).
+/// Рядок, розкладений по клітинках сітки (archReview261124 Н4, `CellRow`):
+/// клітинка — знак разом із наступними знаками нульової ширини
+/// (комбінувальні, з'єднувачі, селектори), ширина — одна чи дві. Знаки
+/// нульової ширини на початку рядка, яким нема до чого приєднатись,
+/// пропускаються. Одне правило для всіх, хто кладе текст у клітинки.
+pub fn cells(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        loop {
+            let mut chars = rest.char_indices();
+            let (_, first) = chars.next()?;
+            let width = char_width(first);
+            let end = chars.find(|(_, ch)| char_width(*ch) != 0).map_or(rest.len(), |(at, _)| at);
+            let (cell, tail) = rest.split_at(end);
+            rest = tail;
+            if width != 0 {
+                return Some((cell, width));
+            }
+        }
+    })
+}
+
 pub fn display_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
 }
+
+/// Обрізає посередині: початок на половину ширини, `~`, кінець рядка
+/// (`str_trunc`, `lib/strutil/strutilutf8.c:866`; так само ріжуть поля
+/// `J_*_FIT`). Широкий символ не розривається, тож результат буває на
+/// знакомісце вужчий за `columns`.
+pub fn truncate_middle(s: &str, columns: usize) -> String {
+    let total = display_width(s);
+    if total <= columns {
+        return s.to_string();
+    }
+    if columns == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    let mut used = 0usize;
+    while let Some(&ch) = chars.peek() {
+        let w = char_width(ch);
+        if used + w > columns / 2 {
+            break;
+        }
+        out.push(ch);
+        used += w;
+        chars.next();
+    }
+    out.push('~');
+    // `utf8_tool_skip_chars_to (total - width + 1)` — лік іде від місця,
+    // де зупинився початок.
+    let skip = total - columns + 1;
+    let mut skipped = 0usize;
+    while skipped < skip {
+        let Some(ch) = chars.next() else { break };
+        skipped += char_width(ch);
+    }
+    out.extend(chars);
+    out
+}
+
+/// Рядок команди на `columns` знакомісць: запрошення в мить Enter і команда
+/// (SH-9.2, ST-3.4) — заголовок запису Runs, рядок команди в strip і перший
+/// рядок terminal Run (B-167). Задовге запрошення (глибокий каталог)
+/// скорочується посередині, щоб команду було видно цілою; команду, що й сама
+/// не влазить, обрізає кінець рядка.
+pub fn command_line(prompt: &str, cmd: &str, columns: usize) -> String {
+    let (prompt_width, cmd_width) = (display_width(prompt), display_width(cmd));
+    if prompt_width + cmd_width <= columns {
+        return format!("{prompt}{cmd}");
+    }
+    // Запрошенню лишається хоч трохи: `user@host:…dir$ ` має бути впізнаваним.
+    let room = columns.saturating_sub(cmd_width).max(PROMPT_MIN.min(prompt_width));
+    format!("{}{cmd}", truncate_middle(prompt, room))
+}
+
+/// Найменше знакомісць запрошення в рядку команди.
+const PROMPT_MIN: usize = 16;
 
 /// Байт → знак; байт посеред знака — цей знак.
 pub fn char_col(line: &str, byte: ByteCol) -> CharCol {
@@ -130,6 +207,13 @@ pub fn byte_at_screen(line: &str, screen: ScreenCol, tab: usize) -> ByteCol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn клітинки_рядка() {
+        let laid: Vec<_> = cells("и\u{306}か\u{3099}a").collect();
+        assert_eq!(laid, vec![("и\u{306}", 1), ("か\u{3099}", 2), ("a", 1)]);
+        assert_eq!(cells("\u{306}x").collect::<Vec<_>>(), vec![("x", 1)]);
+    }
 
     #[test]
     fn одиниці_колонки() {

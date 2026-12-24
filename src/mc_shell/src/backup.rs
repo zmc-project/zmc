@@ -61,28 +61,51 @@ impl McShell {
         let work = move |host: mc_session::Session| async move {
             let (date, time) = now();
             if !numbered {
-                return Some(backup_name(&template, &name, 0, (&date, &time)));
+                return Ok(Some(backup_name(&template, &name, 0, (&date, &time))));
             }
-            // Наступний вільний номер: наявні копії не перезаписуються.
+            // Наступний вільний номер: наявні копії не перезаписуються. Збій
+            // перевірки — не «зайнято» (CE-3.1): копії тоді нема з причиною.
             for n in 1..=MAX_NUMBER {
                 let candidate = backup_name(&template, &name, n, (&date, &time));
-                if matches!(host.files().metadata(&dir.join(&candidate), false).await, Err(mc_vfs::VfsError::NotFound)) {
-                    return Some(candidate);
+                match host.files().metadata(&dir.join(&candidate), false).await {
+                    Err(mc_vfs::VfsError::NotFound) => return Ok(Some(candidate)),
+                    Err(err) => return Err(err),
+                    Ok(_) => {}
                 }
             }
-            None
+            Ok(None)
         };
         let source = path.clone();
+        // Виклик `zmc-cmd` чекає кінця копіювання, що стартує вже після
+        // відповіді Opsbox (R-141).
+        let part = self.command_part();
         self.call_result(self.link_target(), crate::call::Call::action(), work, move |this, chosen, cx| {
+            let mut part = part;
+            let mut fail = |this: &mut Self, why: String| {
+                let text = format!("Cannot make a backup copy\n{}\n{why}", source.display());
+                if let Some(part) = part.take() {
+                    part.fail(text.clone());
+                }
+                this.modals.error(text);
+            };
+            let chosen = chosen.or(|err| {
+                fail(this, err.to_string());
+                crate::call::Handled::Shown
+            });
+            let Some(chosen) = chosen else { return };
             let Some(copy) = chosen else {
-                this.modals.error(format!("Cannot make a backup copy\n{}\nNo free name", source.display()));
+                fail(this, "No free name".into());
                 return;
             };
             let Some(dir) = source.parent() else { return };
-            let masks = mc_fileops::Masks { source: "*".into(), target: copy };
+            // Готове ім'я копії — маскою, що дає саме його (R-184).
+            let masks = mc_fileops::Masks { source: "*".into(), target: mc_fileops::escape_mask(&copy) };
             let target = crate::operations::Target { path: source, is_dir: false };
             let origin = crate::fsop::Origin { dir: dir.clone(), marks: None };
-            this.start_copy(mc_fileops::Mode::Copy, vec![target], dir, masks, mc_fileops::Options::default(), false, origin, cx);
+            // Копія вмісту файла (FL-5.1): симлінк дає копію файла, на який
+            // веде, а не ще одне посилання (item-target IT-4.1, R-20).
+            let options = mc_fileops::Options { follow_links: true, ..mc_fileops::Options::default() };
+            this.within_command(part, |this| this.start_copy(mc_fileops::Mode::Copy, vec![target], dir, masks, options, false, origin, cx));
         }, cx);
     }
 }

@@ -27,15 +27,16 @@ pub(crate) enum LinkKind {
 pub(crate) struct WorldShell {
     pub(crate) this: gpui::WeakEntity<McShell>,
     pub(crate) world: u64,
-    /// Задачу скасовано Esc на її заглушці (bigjob dialog-base DB-3.4).
-    pub(crate) cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Кінець задачі: Esc на її заглушці (bigjob dialog-base DB-3.4) і
+    /// частина відповіді `zmc-cmd` (AO-3.4).
+    pub(crate) end: std::rc::Rc<crate::call::FsTaskEnd>,
 }
 
 impl WorldShell {
     /// Виклик вікна, якщо воно живе, сесія та сама й задачу не скасовано;
     /// `None` — ні: скасована задача нічого не питає й не показує.
     pub(crate) fn update<R>(&self, cx: &mut gpui::AsyncApp, f: impl FnOnce(&mut McShell, &mut Context<McShell>) -> R) -> Option<R> {
-        if self.cancelled.get() {
+        if self.end.cancelled() {
             return None;
         }
         self.this.update(cx, |this, cx| this.in_world(self.world).then(|| f(this, cx))).ok().flatten()
@@ -43,7 +44,12 @@ impl WorldShell {
 
     /// Задачу скасовано: тіло виходить перед наступним файлом.
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.end.cancelled()
+    }
+
+    /// Задача не вдалась: текст для `zmc-cmd`, що її запустив.
+    pub(crate) fn fail(&self, text: String) {
+        self.end.fail(text);
     }
 }
 
@@ -118,13 +124,17 @@ pub(crate) struct OpState {
     pub(crate) cancel: mc_fileops::Cancel,
     /// Операція над позначеними: панель і каталог, чиї позначки знімає її
     /// кінець; `None` — одиночна операція позначок не чіпає.
-    pub(crate) marks: Option<crate::targets::Target>,
+    pub(crate) marks: Option<crate::fsop::Marked>,
     /// Видалення: поточний файл показується й без цілі.
     pub(crate) delete: bool,
     /// Кілька елементів (`FILEGUI_DIALOG_MULTI_ITEM`, `file.c:3610`):
     /// позначені чи один каталог. Лише з нею вікно показує рядки Total,
     /// Files processed і Time (`filegui.c:922`).
     pub(crate) multi: bool,
+    /// Помилки й повідомлення рушія без питання (VO-5.10): шлях і текст, у
+    /// порядку надходження; кінець операції показує їх людині разом з
+    /// «Errors: N» (R-84).
+    pub(crate) failed: Vec<String>,
 }
 
 impl OpState {
@@ -146,6 +156,7 @@ impl OpState {
             marks: None,
             delete: kind == OpKind::Delete,
             multi: true,
+            failed: Vec::new(),
         }
     }
 }
@@ -177,8 +188,10 @@ pub(crate) struct Operation {
     /// Opsbox їх закриє. Нове питання після Kill (недописаний файл,
     /// `file.c:2927`) — показується.
     killed_at: Option<u64>,
-    /// Виклики `zmc-cmd`, що чекають кінця операції (CI-2.7, EN-10.6).
-    pub(crate) waiters: Vec<futures::channel::oneshot::Sender<crate::cmd_server::Reply>>,
+    /// Частина відповіді виклику, чия дія запустила операцію (Copy і Move з
+    /// аргументами, вставка з буфера, Delete без підтвердження, Backup
+    /// file): кінець операції — її результат (CI-2.7, R-141, AO-3.2).
+    reply_part: Option<crate::cmd_server::CommandReply>,
     _events: gpui::Task<()>,
 }
 
@@ -193,7 +206,7 @@ impl Operation {
 /// підхоплення й Compare. Живе мить — розмір варіантів байдужий.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum OpLaunch {
-    Start { start: mc_session::OpStart, kind: OpKind, label: String, background: bool, marks: Option<crate::targets::Target>, multi: bool },
+    Start { start: mc_session::OpStart, kind: OpKind, label: String, background: bool, marks: Option<crate::fsop::Marked>, multi: bool },
     Adopted { mirror: mc_session::OpMirror, info: mc_session::OperationInfo, progress: futures::channel::mpsc::UnboundedReceiver<mc_fileops::Progress>, requests: futures::channel::mpsc::UnboundedReceiver<mc_session::OpAsk> },
     Compare { cancel: mc_fileops::Cancel, progress: futures::channel::mpsc::UnboundedReceiver<mc_fileops::Progress> },
 }
@@ -227,6 +240,7 @@ impl McShell {
             return None;
         }
         let session = self.quiet()?;
+        let launched = matches!(launch, OpLaunch::Start { .. });
         static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let key = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let (mirror, state, label, background, progress, requests) = match launch {
@@ -268,9 +282,11 @@ impl McShell {
         // Вікно операції — діалог під відкритими (TS-14): питання, що вже
         // на екрані, лишаються над ним.
         let progress = (!background).then(|| self.modals.show_beneath(Box::new(crate::modal::ProgressDialog { key, suspended: Default::default() })));
-        // `zmc-cmd Copy` чекає кінця саме цієї операції (PT-7.6).
-        let waiters = if matches!(state.kind, OpKind::Compare) { Vec::new() } else { std::mem::take(&mut self.session.op_claim) };
-        self.session.ops.push(Operation { key, mirror, state, label, background, asks: Default::default(), shown: Vec::new(), progress, asked: 0, killed_at: None, waiters, _events: events });
+        // `zmc-cmd` чекає кінця саме цієї операції (PT-7.6): частину бере
+        // лише операція, яку запустила дія протоколу, — підхоплена й
+        // порівняння її не бачать (R-334).
+        let reply_part = if launched { self.command_part() } else { None };
+        self.session.ops.push(Operation { key, mirror, state, label, background, asks: Default::default(), shown: Vec::new(), progress, asked: 0, killed_at: None, reply_part, _events: events });
         cx.notify();
         Some(key)
     }
@@ -281,7 +297,7 @@ impl McShell {
         match event {
             OpEvent::Ask(mc_session::OpAsk::Ask { request: number, ask }) => {
                 // Kill уже зроблено: питання, бачене до нього, Opsbox закриє,
-                // і повтор лише блимнув би (TS-1.7). Новіше — вже після Kill:
+                // і повтор лише блимнув би (TS-1.5). Новіше — вже після Kill:
                 // рушій питає про недописаний файл.
                 if op.killed_at.is_some_and(|seen| number <= seen) {
                     return true;
@@ -297,6 +313,11 @@ impl McShell {
                     queued.1 = ask;
                     return true;
                 }
+                // Діалог, на який людина вже відповіла, закрито: його запис
+                // — не «показане питання», і повтор питання стає новим
+                // діалогом, а не заміною зниклого (R-127).
+                let modals = &self.modals;
+                op.shown.retain(|(_, ticket)| modals.is_open(*ticket));
                 let shown = op.shown.iter().find(|(asked, _)| *asked == number).map(|(_, ticket)| *ticket);
                 let background = op.background;
                 if let Some(ticket) = shown {
@@ -345,9 +366,14 @@ impl McShell {
                         }
                         state.done = done;
                     }
-                    mc_fileops::Progress::Failed { .. } => {}
-                    mc_fileops::Progress::Finished { errors, aborted } => {
-                        self.op_finished(key, errors, aborted, cx);
+                    mc_fileops::Progress::Failed { path, error } => {
+                        // Текст повідомлення MC уже містить шлях; голу
+                        // помилку кроку підписуємо шляхом.
+                        let path = path.display().to_string();
+                        state.failed.push(if error.contains(&path) { error } else { format!("{path}\n{error}") });
+                    }
+                    mc_fileops::Progress::Finished { errors, aborted, skipped } => {
+                        self.op_finished(key, errors, aborted, skipped, cx);
                         return false;
                     }
                 }
@@ -360,19 +386,43 @@ impl McShell {
     /// Кінець операції — одним шляхом: її питання геть, помилки людині,
     /// позначки, панелі, чекачі `zmc-cmd`, підсумок — забути в Opsbox.
     /// «Перервано» — з підсумку рушія: він бачить Abort у будь-якому своєму
-    /// питанні й Kill.
-    fn op_finished(&mut self, key: u64, errors: usize, aborted: bool, cx: &mut Context<Self>) {
+    /// питанні й Kill; свідомий пропуск лише лишає позначки (TA-5.3).
+    fn op_finished(&mut self, key: u64, errors: usize, aborted: bool, skipped: bool, cx: &mut Context<Self>) {
         let Some(at) = self.session.ops.iter().position(|op| op.key == key) else { return };
         let op = self.session.ops.remove(at);
         for ticket in op.shown.iter().map(|(_, ticket)| *ticket).chain(op.progress) {
             self.dismiss(ticket, cx);
         }
-        // Фонове завдання не перебиває відкритий діалог.
-        if errors > 0 && (!op.background || self.can_show_modal()) {
-            self.modals.message(op.state.kind.title(), format!("Errors: {errors}"));
+        // Підсумок — перелік (VO-5.10): петля, «той самий файл», пропущене
+        // після Ignore чи Ignore all, примітка про дописані байти;
+        // задовгий — перші й скільки ще. Переліку нема — нема й підсумку:
+        // помилку людина вже бачила питанням, і «Errors: 1» без рядків
+        // нічого не додало б (R-621).
+        if !op.state.failed.is_empty() {
+            const SHOWN: usize = 10;
+            let failed = &op.state.failed;
+            let mut lines: Vec<String> = Vec::new();
+            if errors > 0 {
+                lines.push(format!("Errors: {errors}"));
+            }
+            lines.extend(failed.iter().take(SHOWN).cloned());
+            if failed.len() > SHOWN {
+                lines.push(format!("…and {} more", failed.len() - SHOWN));
+            }
+            let report = (op.state.kind.title(), lines.join("\n\n"));
+            // Фонове завдання не перебиває відкритий діалог: підсумок чекає
+            // вільного екрана, а не губиться (R-386).
+            if !op.background || self.can_show_modal() {
+                self.modals.message(report.0, report.1);
+            } else {
+                self.session.op_reports.push_back(report);
+            }
         }
-        for waiter in op.waiters {
-            let _ = waiter.send(finished_reply(errors, aborted));
+        if let Some(part) = op.reply_part {
+            match finished_failure(errors, aborted) {
+                None => part.done(),
+                Some(text) => part.fail(text),
+            }
         }
         if let Some(mirror) = op.mirror {
             let forget = mirror.forget();
@@ -380,7 +430,8 @@ impl McShell {
         }
         // Одиночна операція позначок не чіпає: `marks` — лише над
         // позначеними (codeReview260927 #68).
-        self.fs_finish(op.state.marks.as_ref(), errors, aborted, cx);
+        let marks = op.state.marks.as_ref();
+        self.fs_finish(marks.map(|marks| &marks.panel), marks.map(|marks| &marks.paths), errors == 0 && !aborted && !skipped, cx);
     }
 
     /// Opsbox перезапускався (P-4.8): операцій вікна в ньому вже нема —
@@ -397,8 +448,8 @@ impl McShell {
             for ticket in op.shown.iter().map(|(_, ticket)| *ticket).chain(op.progress) {
                 self.dismiss(ticket, cx);
             }
-            for waiter in op.waiters {
-                let _ = waiter.send(crate::cmd_server::Reply::fail(mc_cmd::protocol::Status::Failed, "the operation is lost: Opsbox restarted"));
+            if let Some(part) = op.reply_part {
+                part.fail("the operation is lost: Opsbox restarted");
             }
         }
         self.modals.message("Operation", "Opsbox restarted: the operations that were running are lost.");
@@ -418,7 +469,7 @@ impl McShell {
         }
     }
 
-    /// Kill і Abort — прапорець дзеркала (TS-1.7): є з'єднання — `cancel`
+    /// Kill і Abort — прапорець дзеркала (TS-1.5): є з'єднання — `cancel`
     /// іде одразу, нема — на підключенні. Питання закриває Opsbox; вікно
     /// знімає свої вже зараз — відповідати на них нема чого — і не показує
     /// їхніх повторів. Нове питання рушія після Kill — показує.
@@ -439,6 +490,11 @@ impl McShell {
     /// Питання фонових операцій, що чекали вільного екрана.
     pub(crate) fn show_waiting_asks(&mut self, cx: &mut Context<Self>) {
         if !self.can_show_modal() {
+            return;
+        }
+        if let Some((title, text)) = self.session.op_reports.pop_front() {
+            self.modals.message(title, text);
+            cx.notify();
             return;
         }
         let Some(op) = self.session.ops.iter_mut().find(|op| !op.asks.is_empty()) else { return };
@@ -469,13 +525,22 @@ impl McShell {
         cx.notify();
     }
 
-    /// F8 (F-3.1): діє на позначені, інакше — на запис під курсором (I-12.4).
+    /// F8 (F-3.1): діє на позначені, інакше — на запис під курсором (I-12.4);
+    /// у кошик хоста, де він є (B-213, DR-521).
     pub(crate) fn delete(&mut self, _: &Delete, _w: &mut Window, cx: &mut Context<Self>) {
-        self.delete_entries(false, cx);
+        self.delete_entries(false, false, cx);
     }
 
-    /// `single` — лише запис під курсором (`DeleteSingle`, Shift+F8).
-    pub(crate) fn delete_entries(&mut self, single: bool, cx: &mut Context<Self>) {
+    /// Alt-F8: те саме назовсім, повз кошик.
+    pub(crate) fn delete_permanent(&mut self, _: &DeletePermanent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.delete_entries(false, true, cx);
+    }
+
+    /// `single` — лише запис під курсором (`DeleteSingle`, Sht-F8);
+    /// `permanent` — повз кошик. Кошик є лише на диску хоста — свого чи
+    /// `ops://`; в архіві, на сервері SFTP і в документі Markdown видалення
+    /// назовсім, і питання каже це словом «permanently».
+    pub(crate) fn delete_entries(&mut self, single: bool, permanent: bool, cx: &mut Context<Self>) {
         if !self.fs_allowed(crate::fsop::FsCommand::Write, None, cx) {
             return;
         }
@@ -484,32 +549,37 @@ impl McShell {
             self.refuse_parent(single, cx);
             return;
         }
-        let prompt = operate_prompt("Delete", &targets, true);
+        let trash = !permanent && targets.iter().all(|target| matches!(target.path, mc_vfs::VfsPath::Local(_) | mc_vfs::VfsPath::Ops { .. }));
+        let mut prompt = operate_prompt("Delete", &targets, true);
+        if !trash {
+            prompt.pop();
+            prompt.push_str(" permanently?");
+        }
         if self.conf.config().confirm.delete {
             // `safe_delete`: фокус на No (`query_set_sel (1)`).
             self.modals.show(crate::query::QueryDialog::new("Delete", prompt, &["&Yes", "&No"], usize::from(self.conf.config().options.safe_delete), true, move |this, answer, _, cx| {
-                if answer == Some(0) { this.start_delete(targets, single, cx); }
+                if answer == Some(0) { this.start_delete(targets, single, trash, cx); }
             }).boxed());
         } else {
-            self.start_delete(targets, single, cx);
+            self.start_delete(targets, single, trash, cx);
         }
         cx.notify();
     }
 
-    /// `single` — Shift+F8: позначок не чіпає (`fs_origin`).
-    pub(crate) fn start_delete(&mut self, targets: Vec<Target>, single: bool, cx: &mut Context<Self>) {
+    /// `single` — Sht-F8: позначок не чіпає (`fs_origin`).
+    pub(crate) fn start_delete(&mut self, targets: Vec<Target>, single: bool, trash: bool, cx: &mut Context<Self>) {
         // Запит «Delete» уже знято тим, хто відповів на нього (`answer_query`).
         // I-12.1, P-6.5: сама робота — в Opsbox; UI лише читає канал. Delete
         // у фон не йде, як у MC (`do_bg` лише з діалогу Copy/Move).
         let marks = self.marks_target(&targets).filter(|_| !single);
         let label = format!("Delete: {}", self.list(self.active).cwd.display());
-        let start = mc_session::OpStart::Delete { targets: targets.into_iter().map(|t| t.path).collect() };
+        let start = mc_session::OpStart::Delete { targets: targets.into_iter().map(|t| t.path).collect(), trash };
         self.launch_operation(OpLaunch::Start { start, kind: OpKind::Delete, label, background: false, marks, multi: true }, cx);
     }
 
     /// F7: каталог створює Opsbox, панель перечитується потім, курсор — на
     /// новий каталог. З батьками на всіх видах, наявний каталог — помилка,
-    /// як у MC (SPEC transitions TS-9.2).
+    /// як у MC (SPEC transitions TS-9.3).
     pub(crate) fn make_dir_vfs(&mut self, dir: mc_vfs::VfsPath, name: String, cx: &mut Context<Self>) {
         // Абсолютний шлях — ціль деінде: її теж перевіряє таблиця (SO-5.2).
         if let Some(parent) = dir.parent()
@@ -526,28 +596,31 @@ impl McShell {
             first = parent;
         }
         let first = if first.parent().as_ref() == Some(&cwd) { first } else { dir.clone() };
-        let panel = first.parent().map(|parent| crate::targets::Target::ContentDir(self.content(side).id, parent));
+        let panel = first.parent().map(|parent| crate::targets::Target::PanelIn(self.content(side).id, parent));
         let created = first.file_name().unwrap_or_else(|| std::ffi::OsString::from(&name));
         // Робота — задачею з заглушкою (SO-5.5); бік — з адресата після
         // відповіді (B-140), перечитуються обидві панелі.
         self.run_fs_task(cx, move |host, this, mut cx| async move {
             let result = host.files().create_dir(&dir, true).reply.await.map(drop);
+            // `zmc-cmd MakeDir` чекає кінця задачі: помилка — йому теж
+            // (CI-2.7, AO-3.4).
+            if let Err(err) = &result {
+                this.fail(format!("Cannot create directory: {err}"));
+            }
             this.update(&mut cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        if let Some(side) = panel.as_ref().and_then(|panel| this.target_side(panel)) {
-                            this.select_after_load(side, Some(created));
-                        }
-                    }
+                let select = match result {
+                    Ok(()) => panel.as_ref().and_then(|panel| this.target_side(panel)),
                     Err(err) => {
-                        // `zmc-cmd MakeDir` чекає кінця: помилка — йому теж (CI-2.7).
-                        for waiter in this.session.op_waiters.drain(..) {
-                            waiter.fail(format!("Cannot create directory: {err}"));
-                        }
                         this.modals.error(format!("Cannot create directory\n{}\n{err}", dir.display()));
+                        None
                     }
+                };
+                this.fs_finish(None, None, true, cx);
+                // Курсор на новий каталог — перечитуванням, що несе ім'я
+                // (AO-1.3): воно заміняє перечитування з `fs_finish`.
+                if let Some(side) = select {
+                    this.reload_selecting(side, Some(created), cx);
                 }
-                this.fs_finish(None, 0, false, cx);
             });
         });
     }
@@ -578,11 +651,11 @@ impl McShell {
         // F-3.1: призначення за замовчуванням — каталог іншої панелі, з `/` у
         // кінці, як у `do_confirm_copy_move` (`file.c:1960`): тоді зниклий
         // каталог призначення не перетворить копію на перейменування.
-        // Shift+F5 / Shift+F6 (`force_single`) — ім'я самого файла: копія чи
+        // Sht-F5 / Sht-F6 (`force_single`) — ім'я самого файла: копія чи
         // нове ім'я поруч (`do_confirm_copy_move`, `file.c:1951`); відносна
         // ціль рахується від каталогу панелі.
         // Ім'я — як у списку (`fe->fname`, `file.c:1812`): у панелізованому
-        // `sub/a.txt`, а не `a.txt`, інакше Shift+F6 переніс би файл у корінь
+        // `sub/a.txt`, а не `a.txt`, інакше Sht-F6 переніс би файл у корінь
         // списку. Інша панель у Info чи Quick view каталогу не показує — тоді
         // каталог активної (`file.c:1954`).
         let target = if single {
@@ -591,6 +664,8 @@ impl McShell {
                 .filter(|e| !e.is_parent)
                 .map(|e| e.name.to_string_lossy().into_owned())
                 .or_else(|| sources[0].path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                // Ім'я — маскою, що дає саме його (`filegui.c:1340`, R-131).
+                .map(|name| mc_fileops::escape_mask(&name))
                 .unwrap_or_default()
         } else {
             let side = if self.mode(self.active.other()) == crate::navigation::PanelMode::Listing {
@@ -636,7 +711,7 @@ impl McShell {
         background: bool,
         origin: crate::fsop::Origin,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         // I-12.6: перейменування в межах однієї ФС робить сама задача —
         // з питанням про перезапис, як `move_file_file` MC. Діалог Copy /
         // Move уже знято тим, хто його віддав сюди (`dialog_ok`).
@@ -650,7 +725,12 @@ impl McShell {
         // P-6.5: робота — в Opsbox; UI лише читає канали.
         let multi = sources.len() > 1 || sources.first().is_some_and(|source| source.is_dir);
         let start = mc_session::OpStart::Copy { sources: sources.into_iter().map(|t| t.path).collect(), target, mode, masks, options };
-        self.launch_operation(OpLaunch::Start { start, kind, label, background, marks, multi }, cx);
+        match self.launch_operation(OpLaunch::Start { start, kind, label, background, marks, multi }, cx) {
+            Some(_) => Ok(()),
+            // Не стартувала (сесії нема): людина бачить пояснення, `zmc-cmd` —
+            // той самий текст (PT-7.6, AO-3.3).
+            None => Err(self.shown_message().unwrap_or_else(|| "the operation did not start".to_string())),
+        }
     }
 
     /// Питання задачі операції — діалогом. Діалог лише відповідає: Abort
@@ -702,7 +782,12 @@ impl McShell {
     pub(crate) fn press_operation(&mut self, key: u64, id: usize, cx: &mut Context<Self>) {
         let Some(op) = self.session.op_mut(key) else { return };
         match id {
-            0 => op.state.cancel.skip(),
+            // Skip знімає й паузу (`Control::skip`): кнопка Continue — знову
+            // Suspend.
+            0 => {
+                op.state.suspended = false;
+                op.state.cancel.skip();
+            }
             1 => {
                 op.state.suspended = !op.state.suspended;
                 op.state.cancel.set_suspended(op.state.suspended);
@@ -836,24 +921,14 @@ impl McShell {
                 this.dismiss(ticket, cx);
                 cx.notify();
             });
-            match answer {
-                mc_fileops::OnError::Retry => {}
-                mc_fileops::OnError::Skip => {
-                    this.update(cx, |this, _| this.attrs_error());
-                    return Attempt::Ignored;
-                }
-                mc_fileops::OnError::IgnoreAll => {
-                    this.update(cx, |this, _| {
-                        this.attrs_set_ignore_all();
-                        this.attrs_error();
-                    });
-                    return Attempt::Ignored;
-                }
-                mc_fileops::OnError::Abort => {
-                    this.update(cx, |this, _| this.attrs_abort());
-                    return Attempt::Abort;
-                }
+            // Облік відповіді — одним правилом з рушієм (`Tally::answered`).
+            if this.update(cx, |this, _| this.attrs_answered(answer)).unwrap_or(false) {
+                continue;
             }
+            return match answer {
+                mc_fileops::OnError::Abort => Attempt::Abort,
+                _ => Attempt::Ignored,
+            };
         }
     }
 
@@ -924,10 +999,21 @@ impl McShell {
     }
 
     /// Власник і група запису: на сервері — імена з сервера.
-    fn owner_names(&self, meta: &mc_vfs::Meta) -> (String, String) {
+    /// Ім'я власника й групи запису `path` — одним правилом для панелі,
+    /// Info, Chmod і Chown (I-21.15a): ім'я від провайдера, інакше таблиці
+    /// машини Opsbox — лише там, де номери ті самі (`same_ids`, TR-4.1), а на
+    /// сервері й в архіві — число (R-97, R-230).
+    pub(crate) fn owner_names(&self, path: &mc_vfs::VfsPath, uid: u32, gid: u32, user: Option<&String>, group: Option<&String>) -> (String, String) {
+        // Власник розділу документа — документа (MD-5.1): номери — тієї
+        // машини, де лежить документ (R-98).
+        let owner_of = match path {
+            mc_vfs::VfsPath::Markdown { file, .. } => &**file,
+            other => other,
+        };
+        let same_ids = mc_vfs::caps(owner_of).same_ids;
         (
-            meta.user.clone().unwrap_or_else(|| self.host_facts().user_name(meta.uid)),
-            meta.group.clone().unwrap_or_else(|| self.host_facts().group_name(meta.gid)),
+            user.cloned().unwrap_or_else(|| if same_ids { self.host_facts().user_name(uid) } else { uid.to_string() }),
+            group.cloned().unwrap_or_else(|| if same_ids { self.host_facts().group_name(gid) } else { gid.to_string() }),
         )
     }
 
@@ -1037,8 +1123,20 @@ impl McShell {
             self.chmod_finish(cx);
             return;
         };
-        self.call_result(self.link_target(), crate::call::Call::action().wait(),
-            move |host| async move { host.files().metadata(&next, true).await.ok() },
+        // Сесії нема — решту черги не оброблено: команда перервана, і
+        // позначки лишаються для повтору (SO-5.3, R-272).
+        let Some(host) = self.quiet() else {
+            self.attrs_abort();
+            self.chmod_finish(cx);
+            return;
+        };
+        // Заглушка між файлами — з кінцем на Esc: команда завершується, а не
+        // висить без діалогу (R-254).
+        self.wait_for(Some(self.link_target()), "Waiting for the host", async move { host.files().metadata(&next, true).await.ok() },
+            |this, cx| {
+                this.attrs_abort();
+                this.file_attrs_finish(cx);
+            },
             move |this, meta, cx| this.chmod_show(queue, meta, cx),
             cx,
         );
@@ -1046,12 +1144,18 @@ impl McShell {
 
     fn chmod_show(&mut self, queue: Vec<mc_vfs::VfsPath>, meta: Option<mc_vfs::Meta>, cx: &mut Context<Self>) {
         let Some(meta) = meta else {
+            // Файл не оброблено — помилка команди: кінець лишить позначки
+            // для повтору (SO-5.3, R-197).
+            self.attrs_error();
             let mut queue = queue;
             queue.remove(0);
             self.chmod_next(queue, cx);
             return;
         };
-        let (owner, group) = self.owner_names(&meta);
+        let (owner, group) = match queue.first() {
+            Some(path) => self.owner_names(path, meta.uid, meta.gid, meta.user.as_ref(), meta.group.as_ref()),
+            None => (meta.uid.to_string(), meta.gid.to_string()),
+        };
         // MC тримає в `ch_mode` увесь `st_mode` — тому в полі видно `100644`.
         self.show_dialog(crate::attr_dialogs::ChmodDialog::new(queue, meta.mode, owner, group));
         cx.notify();
@@ -1079,12 +1183,24 @@ impl McShell {
             self.chown_finish(cx);
             return;
         };
-        self.call_result(self.link_target(), crate::call::Call::action().wait(),
-            // Списки — користувачі й групи тієї машини, де лежить файл.
-            move |host| async move { (host.files().metadata(&path, true).await.ok(), host.files().owner_tables(&path).await.unwrap_or_else(|err| {
+        // Сесії нема — решту черги не оброблено: команда перервана, і
+        // позначки лишаються для повтору (SO-5.3, R-272).
+        let Some(host) = self.quiet() else {
+            self.attrs_abort();
+            self.chown_finish(cx);
+            return;
+        };
+        // Заглушка з кінцем на Esc (R-254). Списки — користувачі й групи тієї
+        // машини, де лежить файл.
+        self.wait_for(Some(self.link_target()), "Waiting for the host",
+            async move { (host.files().metadata(&path, true).await.ok(), host.files().owner_tables(&path).await.unwrap_or_else(|err| {
                     log::warn!("owner tables: {err}");
                     Default::default()
                 })) },
+            |this, cx| {
+                this.attrs_abort();
+                this.file_attrs_finish(cx);
+            },
             move |this, (meta, tables), cx| this.chown_dialog(queue, meta, tables, cx),
             cx,
         );
@@ -1101,6 +1217,8 @@ impl McShell {
             return;
         };
         let Some(meta) = meta else {
+            // Файл не оброблено — помилка команди (SO-5.3, R-197).
+            self.attrs_error();
             let mut queue = queue;
             queue.remove(0);
             self.chown_show(queue, cx);
@@ -1113,7 +1231,7 @@ impl McShell {
         let mut groups = vec![(u32::MAX, "<Unknown group>".to_string())];
         groups.extend(all_groups);
         groups[1..].sort_by(|a, b| a.1.cmp(&b.1));
-        let (owner, group_name) = self.owner_names(&meta);
+        let (owner, group_name) = self.owner_names(path, meta.uid, meta.gid, meta.user.as_ref(), meta.group.as_ref());
         let user = users.iter().position(|(id, _)| *id == meta.uid).unwrap_or(0);
         let group = groups.iter().position(|(id, _)| *id == meta.gid).unwrap_or(0);
         let info = [
@@ -1172,42 +1290,52 @@ impl McShell {
         self.file_attrs_finish(cx);
     }
 
-    /// `do_link` (`cmd.c:303`): жорсткому — порожнє поле; символьним —
-    /// повний шлях файлу (для відносного — від каталогу іншої панелі,
-    /// `diff_two_paths`) і те саме ім'я в каталозі іншої панелі.
+    /// Діалог посилань (B-211, DR-519): один на три різновиди, як `symlink_box`
+    /// MC (`do_link`, `cmd.c:303`), з перемикачем absolute / relative / hard;
+    /// `kind` — з якого входу відкрито (Ctl-x s, v, l у `legacy`; Alt-F5 у
+    /// `zmcergo`). Джерело — як у Copy: позначені чи файл під курсором; ціль —
+    /// каталог іншої панелі. Один файл — два поля, як у MC: на що вказує
+    /// (повний шлях; відносний — від каталогу іншої панелі, `diff_two_paths`) і
+    /// ім'я посилання; кілька — каталог цілі, як у F5.
     pub(crate) fn open_link_dialog(&mut self, kind: LinkKind, cx: &mut Context<Self>) {
         // Лише джерело: ціль вирішує людина, її перевіряє `make_link`.
         if !self.fs_allowed(crate::fsop::FsCommand::Link, None, cx) {
             return;
         }
-        let Some(entry) = self.list(self.active).selected() else {
+        let sources: Vec<mc_vfs::VfsPath> = self.operation_targets(false).into_iter().map(|target| target.path).collect();
+        if sources.is_empty() {
+            self.refuse_parent(false, cx);
             return;
-        };
-        let name = entry.display_name();
-        let source = self.list(self.active).cwd.join(&name);
+        }
         let other = self.list(self.active.other()).cwd.clone();
-        // На сервері ціль посилання — шлях там, а не синтаксис VFS.
-        let inner = |path: &mc_vfs::VfsPath| match path {
-            mc_vfs::VfsPath::Sftp { path, .. } | mc_vfs::VfsPath::Ops { path, .. } => path.clone(),
-            other => other.display(),
-        };
-        let existing = match (kind, source.as_local(), other.as_local()) {
-            (LinkKind::SymbolicRelative, Some(source), Some(other)) => diff_two_paths(other, source),
-            _ => inner(&source),
-        };
         // Типова ціль — з іншої панелі, лише коли вона на тій самій файловій
         // системі: локальний шлях на панелі сервера нікуди б не вів.
         let cwd = self.list(self.active).cwd.clone();
-        let same = cwd.space() == other.space();
-        let target = match kind {
-            LinkKind::Hard => String::new(),
-            _ => inner(&if same { other.clone() } else { cwd }.join(&name)),
+        let dir = if cwd.space() == other.space() { other } else { cwd };
+        let single = sources.len() == 1;
+        let (name, absolute, relative, target) = if single {
+            let source = &sources[0];
+            let file_name = source.file_name().unwrap_or_default();
+            let name = self.list(self.active).selected().filter(|e| !e.is_parent).map(|e| e.display_name()).unwrap_or_else(|| file_name.to_string_lossy().into_owned());
+            (name, link_text(source), relative_link_text(&dir, source), link_text(&dir.join(&file_name)))
+        } else {
+            let mut target = dir.display();
+            if !target.ends_with('/') {
+                target.push('/');
+            }
+            (format!("{} files", sources.len()), String::new(), String::new(), target)
         };
+        let existing = if kind == LinkKind::SymbolicRelative { relative.clone() } else { absolute.clone() };
         self.show_dialog(crate::field_dialogs::MakeLinkDialog {
             kind,
             name,
+            sources,
+            absolute,
+            relative,
             existing: self.history_input(existing, 58, "input-2"),
-            target: self.history_input(target, 58, "input-1"),
+            // Поле цілі — історія `symlink_dialog` (R-217); каталог для кількох
+            // файлів — як у F5.
+            target: self.history_input(target, 58, if single { "input-1" } else { "input2" }),
         });
         cx.notify();
     }
@@ -1231,11 +1359,10 @@ impl McShell {
 
     /// Створює посилання з діалогу. Порожнє поле — нічого не робиться, як
     /// у `do_link`; відносні шляхи — від каталогу активної панелі.
-    pub(crate) fn make_link(&mut self, kind: LinkKind, name: &str, existing: &str, target: &str, cx: &mut Context<Self>) {
+    pub(crate) fn make_link(&mut self, kind: LinkKind, source: mc_vfs::VfsPath, existing: &str, target: &str, cx: &mut Context<Self>) {
         let cwd = self.list(self.active).cwd.clone();
         // Абсолютний шлях на панелі сервера — шлях на цьому сервері.
         let resolve = |path: &str| self.resolve_user_path(path, &cwd, crate::paths::Absolute::SameHost);
-        let source = cwd.join(name);
         let (link, format, shown) = match kind {
             LinkKind::Hard => {
                 if target.is_empty() {
@@ -1279,7 +1406,61 @@ impl McShell {
                 if let Err(err) = result {
                     this.modals.error(format!("{format}\n{shown}\n{err}"));
                 }
-                this.fs_finish(None, 0, false, cx);
+                this.fs_finish(None, None, true, cx);
+            });
+        });
+    }
+
+    /// Посилання на кожен із кількох позначених файлів у каталозі `target`,
+    /// з тими самими іменами (B-211): символьне — на повний шлях чи відносний
+    /// від каталогу цілі, жорстке — на сам файл. Перша помилка зупиняє решту,
+    /// як `file_error_message` без Skip.
+    pub(crate) fn make_links(&mut self, kind: LinkKind, sources: Vec<mc_vfs::VfsPath>, target: &str, cx: &mut Context<Self>) {
+        if target.is_empty() {
+            return;
+        }
+        let cwd = self.list(self.active).cwd.clone();
+        let dir = match self.resolve_user_path(target, &cwd, crate::paths::Absolute::SameHost) {
+            Ok(dir) => dir,
+            Err(bad) => {
+                self.modals.error(bad.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if !self.fs_allowed(crate::fsop::FsCommand::Link, Some(&dir), cx) {
+            return;
+        }
+        let links: Vec<(mc_vfs::VfsPath, std::path::PathBuf, mc_vfs::VfsPath)> = sources
+            .into_iter()
+            .filter_map(|source| {
+                let name = source.file_name()?;
+                let content = match kind {
+                    LinkKind::Hard => String::new(),
+                    LinkKind::Symbolic => link_text(&source),
+                    LinkKind::SymbolicRelative => relative_link_text(&dir, &source),
+                };
+                Some((source, std::path::PathBuf::from(content), dir.join(&name)))
+            })
+            .collect();
+        self.run_fs_task(cx, move |host, this, mut cx| async move {
+            let mut failed = None;
+            for (source, content, link) in links {
+                let result = match kind {
+                    LinkKind::Hard => host.files().hard_link(&source, &link).reply.await.map(drop),
+                    _ => host.files().symlink(&content, &link).reply.await.map(drop),
+                };
+                if let Err(err) = result {
+                    let format = if kind == LinkKind::Hard { "Cannot create link" } else { "Cannot create symbolic link" };
+                    failed = Some(format!("{format}\n{}\n{err}", link.display()));
+                    break;
+                }
+            }
+            this.update(&mut cx, |this, cx| {
+                if let Some(text) = failed {
+                    this.modals.error(text);
+                }
+                this.fs_finish(None, None, true, cx);
             });
         });
     }
@@ -1298,18 +1479,12 @@ impl McShell {
         };
         results.cancel.cancel();
         // `find_file`, `B_PANELIZE`: знахідки — шляхами від каталогу пошуку,
-        // кожна один раз.
+        // кожна один раз; байтами (PF-4.2, R-10).
         let start = results.start_dir.clone();
-        let base = start.display();
-        let base = base.trim_end_matches('/');
-        let mut names: Vec<String> = Vec::new();
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
         for hit in results.rows.iter().filter_map(|row| row.hit.as_ref()) {
-            let path = hit.path().display();
-            let name = path
-                .strip_prefix(base)
-                .map(|rest| rest.trim_start_matches('/').to_string())
-                .filter(|rest| !rest.is_empty())
-                .unwrap_or(path);
+            let path = hit.path();
+            let name = path.relative_to(&start).unwrap_or_else(|| path.to_os_string());
             if names.last() != Some(&name) {
                 names.push(name);
             }
@@ -1324,7 +1499,7 @@ impl McShell {
         &mut self,
         side: Side,
         root: mc_vfs::VfsPath,
-        names: Vec<String>,
+        names: Vec<std::ffi::OsString>,
         cx: &mut Context<Self>,
     ) {
         self.panelize_replying(side, root, names, None, cx);
@@ -1337,7 +1512,7 @@ impl McShell {
         &mut self,
         side: Side,
         root: mc_vfs::VfsPath,
-        names: Vec<String>,
+        names: Vec<std::ffi::OsString>,
         reply: Option<crate::cmd_server::ReplySender>,
         cx: &mut Context<Self>,
     ) {
@@ -1353,18 +1528,22 @@ impl McShell {
         let target = self.begin_nav(side);
         let asked = (root.clone(), names.clone());
         self.call_result(crate::targets::Target::Window, crate::call::Call::action(), move |host| host.panel().panelize(&asked.0, &asked.1), move |this, result, cx| {
-            let answer = match (this.target_side(&target), result) {
-                (None, _) => Reply::fail(Status::Failed, crate::cmd_server::PANEL_WENT_ELSEWHERE),
-                (Some(side), Ok((root, items))) => {
-                    this.list_mut(side).apply_panelize(mc_panel::Panelized::new(root, names, items));
-                    Reply::ok(Vec::new())
+            let side = this.target_side(&target);
+            let mut answer = Reply::fail(Status::Failed, crate::cmd_server::PANEL_WENT_ELSEWHERE);
+            let result = result.or(|err| {
+                // Панель пішла деінде — помилка лише відповіддю `zmc-cmd`.
+                if let Some(side) = side {
+                    answer = Reply::fail(Status::Failed, err.to_string());
+                    this.panelize_failed(side, root.clone(), err, crate::sftp::Connected::Panelize(names.clone()), cx);
+                    crate::call::Handled::Shown
+                } else {
+                    crate::call::Handled::Quiet("панель пішла деінде: zmc-cmd чує саме це")
                 }
-                (Some(side), Err(err)) => {
-                    let text = err.to_string();
-                    this.panelize_failed(side, root, err, crate::sftp::Connected::Panelize(names), cx);
-                    Reply::fail(Status::Failed, text)
-                }
-            };
+            });
+            if let (Some(side), Some((root, items))) = (side, result) {
+                this.list_mut(side).apply_panelize(mc_panel::Panelized::new(root, names, items));
+                answer = Reply::ok(Vec::new());
+            }
             if let Some(reply) = reply {
                 let _ = reply.send(answer);
             }
@@ -1374,15 +1553,14 @@ impl McShell {
 
 /// Відповідь `zmc-cmd` на кінець файлової операції (PT-7.6, CI-2.7): 0 —
 /// лише без помилок і не перервана; інакше статус 1 з тим, що бачить людина.
-fn finished_reply(errors: usize, aborted: bool) -> crate::cmd_server::Reply {
-    use crate::cmd_server::Reply;
-    use mc_cmd::protocol::Status;
+/// Чим кінець операції невдалий для `zmc-cmd`; `None` — успіх.
+fn finished_failure(errors: usize, aborted: bool) -> Option<String> {
     if aborted {
-        Reply::fail(Status::Failed, "aborted")
+        Some("aborted".into())
     } else if errors > 0 {
-        Reply::fail(Status::Failed, format!("Errors: {errors}"))
+        Some(format!("Errors: {errors}"))
     } else {
-        Reply::ok(Vec::new())
+        None
     }
 }
 
@@ -1459,6 +1637,26 @@ pub(crate) fn operate_prompt(op: &str, targets: &[Target], delete: bool) -> Stri
     }
 }
 
+/// Шлях для вмісту посилання: на сервері — шлях там, а не синтаксис VFS.
+fn link_text(path: &mc_vfs::VfsPath) -> String {
+    match path {
+        mc_vfs::VfsPath::Sftp { path, .. } | mc_vfs::VfsPath::Ops { path, .. } => path.clone(),
+        other => other.display(),
+    }
+}
+
+/// Відносний шлях від каталогу `dir` до `source`, коли обидва в одному
+/// просторі — і на сервері чи хості `ops://` теж (R-216); інакше повний.
+fn relative_link_text(dir: &mc_vfs::VfsPath, source: &mc_vfs::VfsPath) -> String {
+    match (dir.as_local(), source.as_local()) {
+        (Some(dir), Some(source)) => diff_two_paths(dir, source),
+        _ if dir.space() == source.space() && !matches!(source, mc_vfs::VfsPath::Local(_)) => {
+            diff_two_paths(std::path::Path::new(&link_text(dir)), std::path::Path::new(&link_text(source)))
+        }
+        _ => link_text(source),
+    }
+}
+
 /// `diff_two_paths` (`lib/util.c`): шлях до `file` від каталогу `dir`. MC
 /// розкриває в обох символьні посилання; каталоги панелей Opsbox уже віддає
 /// канонізованими, тож тут — лише текст шляхів. Як у MC, останній компонент
@@ -1488,14 +1686,10 @@ mod link_tests {
     /// — «aborted», без помилок — 0.
     #[test]
     fn відповідь_на_кінець_операції() {
-        let reply = |errors, aborted| {
-            let reply = finished_reply(errors, aborted);
-            (reply.status() as u8, reply.message().to_string())
-        };
-        assert_eq!(reply(0, false), (0, String::new()));
-        assert_eq!(reply(2, false), (1, "Errors: 2".to_string()));
-        assert_eq!(reply(0, true), (1, "aborted".to_string()));
-        assert_eq!(reply(3, true), (1, "aborted".to_string()));
+        assert_eq!(finished_failure(0, false), None);
+        assert_eq!(finished_failure(2, false).as_deref(), Some("Errors: 2"));
+        assert_eq!(finished_failure(0, true).as_deref(), Some("aborted"));
+        assert_eq!(finished_failure(3, true).as_deref(), Some("aborted"));
     }
 
     #[test]

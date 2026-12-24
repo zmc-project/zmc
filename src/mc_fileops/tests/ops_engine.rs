@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
 use mc_fileops::{Cancel, Masks, Mode, Options, Request};
-use mc_vfs::ops::{BoxFut, ConnectFut, FreeFut, OwnerTables, RemoteTarget};
+use mc_vfs::ops::{BoxFut, FreeFut, OwnerTables, RemoteTarget};
 use mc_vfs::{AttributeFailure, Attributes, DirEntry, FileType, Meta, Server, VfsError, VfsPath, WriteMode, Written};
 
 /// Виклик до хоста: що й над яким шляхом.
@@ -109,7 +109,7 @@ impl RemoteTarget for Target {
 }
 
 impl mc_vfs::ops::Backend for Mock {
-    fn connect(&self, _: &Server, _: Option<String>, _: bool) -> ConnectFut {
+    fn connect(&self, _: &Server, _: mc_vfs::ssh::Questions) -> BoxFut<()> {
         Box::pin(async { Ok(()) })
     }
 
@@ -136,7 +136,8 @@ impl mc_vfs::ops::Backend for Mock {
     }
 
     fn open_target(&self, _: &Server, path: &VfsPath, how: WriteMode, _: bool, _: bool, _: Option<u32>) -> BoxFut<Box<dyn RemoteTarget>> {
-        assert_eq!(how, WriteMode::Replace);
+        // У каталозі, створеному операцією, — нова ціль (R-11).
+        assert!(matches!(how, WriteMode::Replace | WriteMode::Create), "{how:?}");
         let path = local(path);
         self.log(Call::OpenTarget(path.clone()));
         let target: Box<dyn RemoteTarget> = Box::new(Target { mock: self.clone(), path, written: 0 });

@@ -8,7 +8,7 @@ use crate::{Attributes, Caps, DirEntry, FileType, Meta, VfsError, VfsPath, VfsRe
 
 /// Запис документа `inner` (корінь — каталог).
 async fn markdown_entry(file: &VfsPath, inner: &str) -> VfsResult<(Meta, crate::markdown::MdEntry)> {
-    let doc = crate::open::open_markdown(file, false).await?;
+    let doc = crate::open::markdown_snapshot(file).await?;
     let entry = crate::markdown::find(&doc.index, inner).cloned().ok_or(VfsError::NotFound)?;
     Ok((doc.meta.clone(), entry))
 }
@@ -140,7 +140,7 @@ pub async fn remove_joint(paths: &[VfsPath], joint: &Joint) -> VfsResult<()> {
             ranges.push(crate::markdown::find(&doc.index, inner).ok_or(VfsError::NotFound)?.range.clone());
         }
         let rest = crate::markdown::cut(&doc.doc, &ranges);
-        let written = Box::pin(write_all(&file, rest)).await;
+        let written = Box::pin(write_all(&file, rest, None)).await;
         crate::open::markdown_forget(&file);
         written?;
     }
@@ -152,13 +152,19 @@ fn archive_meta(entry: &crate::ArchiveEntry) -> Meta {
         FileType::Dir
     } else if entry.is_symlink {
         FileType::Symlink
+    } else if let Some((special, _)) = entry.special {
+        special
     } else {
         FileType::File
     };
     let type_bits = match file_type {
         FileType::Dir => 0o040000,
         FileType::Symlink => 0o120000,
-        _ => 0o100000,
+        FileType::Fifo => 0o010000,
+        FileType::CharDev => 0o020000,
+        FileType::BlockDev => 0o060000,
+        FileType::Socket => 0o140000,
+        FileType::File => 0o100000,
     };
     Meta {
         file_type,
@@ -174,7 +180,7 @@ fn archive_meta(entry: &crate::ArchiveEntry) -> Meta {
         ctime: entry.mtime,
         inode: 0,
         dev: 0,
-        rdev: 0,
+        rdev: entry.special.map_or(0, |(_, rdev)| rdev),
         atime_nsec: 0,
         mtime_nsec: 0,
     }
@@ -185,7 +191,48 @@ pub fn local_meta(meta: &std::fs::Metadata) -> Meta {
     crate::local::meta_of(meta)
 }
 
-/// Записи каталогу. Симлінк — з ціллю й тим, чи вона каталог.
+/// Каталог, який зараз покаже панель (MD-10.1, SPEC section-write SW-2.1):
+/// документ Markdown — яким він є зараз, і знімок реєстру стає ним; решта —
+/// як `read_dir`. Кличе лише каталог панелі: будь-яке інше читання каталогу
+/// документа, оновивши знімок, підмінило б те, що людина бачила, і F8 звіряв
+/// би файл уже з ним (R-23).
+pub async fn read_dir_shown(path: &VfsPath) -> VfsResult<Vec<DirEntry>> {
+    match path {
+        VfsPath::Markdown { file, inner } => {
+            let doc = crate::open::markdown_shown(file).await?;
+            markdown_dir(&doc, inner)
+        },
+        _ => read_dir(path).await,
+    }
+}
+
+/// Записи каталогу `inner` документа `doc`.
+fn markdown_dir(doc: &crate::open::OpenMarkdown, inner: &str) -> VfsResult<Vec<DirEntry>> {
+    let (meta, index) = (&doc.meta, &doc.index);
+    // Розділу нема — «нема такого», розділ-файл — «не каталог», як
+    // гілка архіву (I-21.3, R-169).
+    if !inner.is_empty() {
+        match crate::markdown::find(index, inner) {
+            None => return Err(VfsError::NotFound),
+            Some(entry) if !entry.is_dir => return Err(VfsError::NotADirectory),
+            Some(_) => {}
+        }
+    }
+    Ok(crate::markdown::entries_in(index, inner)
+        .into_iter()
+        .map(|entry| DirEntry {
+            name: entry.name().into(),
+            meta: markdown_meta(meta, entry),
+            link_target: None,
+            link_is_dir: false,
+            stale_link: false,
+            link_is_exe: false,
+        })
+        .collect())
+}
+
+/// Записи каталогу. Симлінк — з ціллю й тим, чи вона каталог. Документ
+/// Markdown — зі знімка, як `metadata` (MD-10.1).
 pub async fn read_dir(path: &VfsPath) -> VfsResult<Vec<DirEntry>> {
     // Архів на хості `ops://` читає Opsbox хоста, а не табір (TS-8.1).
     if let (VfsPath::Archive { .. }, Some((server, host))) = (path, crate::ops::on_host(path)) {
@@ -214,23 +261,9 @@ pub async fn read_dir(path: &VfsPath) -> VfsResult<Vec<DirEntry>> {
                 .collect())
         }
         VfsPath::Markdown { file, inner } => {
-            let doc = crate::open::open_markdown(file, true).await?;
-            let (meta, index) = (&doc.meta, &doc.index);
-            if !inner.is_empty() && !crate::markdown::find(index, inner).is_some_and(|e| e.is_dir) {
-                return Err(VfsError::NotADirectory);
-            }
-            Ok(crate::markdown::entries_in(index, inner)
-                .into_iter()
-                .map(|entry| DirEntry {
-                    name: entry.name().into(),
-                    meta: markdown_meta(meta, entry),
-                    link_target: None,
-                    link_is_dir: false,
-                    stale_link: false,
-                    link_is_exe: false,
-                })
-                .collect())
-        }
+            let doc = crate::open::markdown_snapshot(file).await?;
+            markdown_dir(&doc, inner)
+        },
         VfsPath::Sftp { server, path } => crate::sftp::read_dir(server, path).await,
         VfsPath::Ops { server, path } => crate::ops::backend()?.read_dir(server, &crate::ops::host_local(path)).await,
     }
@@ -302,8 +335,12 @@ pub async fn read_link(path: &VfsPath) -> VfsResult<PathBuf> {
 /// (SPEC §45.2): на місці (жорсткі лінки, власник і права лишаються;
 /// симлінк веде запис туди, куди вказує), закриття перевіряється, і «нова й
 /// повна» звучить лише після `fsync`. Розділ документа — заміною його
-/// байтів у документі (MD-8): документ, змінений після побудови індексу,
-/// не пишеться (MD-9.2).
+/// байтів у документі (MD-8) за квитком `seen` — відбитком, з яким писець
+/// узяв ім'я розділу (правило цілі, SPEC section-write SW-1.2); для решти
+/// місць `seen` нічого не значить.
+///
+/// Повертає квиток наступного запису, якщо його дає сама ціль (розділ,
+/// SW-1.4); `None` — відбиток записаного дає stat місця.
 ///
 /// Ним пишуть: Save і Save As документа в Opsbox (`mc_opsbox::docs`) і
 /// розділ Markdown, що приходить потоком (`Target` розділу). Сервер і хост
@@ -311,14 +348,77 @@ pub async fn read_link(path: &VfsPath) -> VfsResult<PathBuf> {
 /// резервною копією, відновлення з неї і зворотний запис копії, відкритої
 /// зовнішньою програмою, Pult шле через `Files.write` (`Host::write_stream`)
 /// — їх пише насос на хості (bigjob place-io OP-1.9).
-pub async fn write_all(path: &VfsPath, data: Vec<u8>) -> VfsResult<()> {
+pub async fn write_all(path: &VfsPath, data: Vec<u8>, seen: Option<crate::Stamp>) -> VfsResult<Option<crate::Stamp>> {
     // Один насос для всіх видів (TS-6): причина збою — у звіті цілі, як у
     // копіюванні (codeReview261012 R-14).
-    let target = crate::Target::open(path, WriteMode::Replace, TransferOptions::default(), Arc::default()).await?;
-    crate::pump(crate::Source::bytes(data), target, &crate::Transfer::quiet().with_sync()).await.map(drop).map_err(|err| err.error)
+    let report: Arc<crate::Report> = Arc::default();
+    let target = crate::Target::open(path, WriteMode::Replace, TransferOptions { seen, ..TransferOptions::default() }, report.clone()).await?;
+    crate::pump(crate::Source::bytes(data), target, &crate::Transfer::quiet().with_sync()).await.map_err(|err| err.error)?;
+    Ok(report.stamp())
 }
 
-/// Користувачі й групи машини, де лежить `path` (TS-9.2): для сервера —
+/// Відмова запису в розділ, ім'я якого вже не про той розділ, з яким
+/// писець його взяв (MD-9.2, SPEC section-write SW-1.2).
+const SECTION_MOVED: &str = "The section is no longer where it was in the document: reopen it from the panel";
+
+/// Чи пише ціль місця `path` за квитком `seen` (правило цілі розділу, SPEC
+/// section-write SW-1.2): розділ Markdown — лише в документ того знімка, з
+/// якого взято ім'я (час зміни документа — той, що в квитку, і файл досі
+/// такий, як знімок), і в розділ під цим іменем того самого розміру; решта
+/// місць — так. Відмова має вид `Io`:
+/// перезапису над розділом нема (SW-1.3). Кличе її сама ціль у мить запису,
+/// а писці, що на «змінено» питають людину, — раніше за своє питання.
+pub async fn may_write(path: &VfsPath, seen: Option<crate::Stamp>) -> VfsResult<()> {
+    match path {
+        VfsPath::Markdown { file, inner } if !inner.is_empty() => section_fits(file, inner, seen).await.map(drop),
+        _ => Ok(()),
+    }
+}
+
+/// Правило цілі розділу `inner` документа `file`: поточний документ і запис
+/// розділу в ньому, якщо квиток `seen` підходить.
+pub(crate) async fn section_fits(file: &VfsPath, inner: &str, seen: Option<crate::Stamp>) -> VfsResult<(Arc<crate::open::OpenMarkdown>, crate::markdown::MdEntry)> {
+    let seen = seen.filter(|seen| *seen != crate::Stamp::GONE).ok_or_else(|| VfsError::Io(SECTION_MOVED.into()))?;
+    let doc = crate::open::markdown_current(file).await?;
+    if (doc.meta.mtime, doc.meta.mtime_nsec) != (seen.mtime, seen.nsec) {
+        return Err(VfsError::Io(crate::open::DOCUMENT_CHANGED.into()));
+    }
+    let entry = crate::markdown::find(&doc.index, inner)
+        .filter(|entry| !entry.is_dir && entry.range.len() as u64 == seen.size)
+        .cloned()
+        .ok_or_else(|| VfsError::Io(SECTION_MOVED.into()))?;
+    // Квиток — з цього знімка; файл досі він, з розміром документа
+    // (MD-9.2).
+    doc.unchanged(file).await?;
+    Ok((doc, entry))
+}
+
+/// Квиток наступного запису розділу `inner` після того, як у документ
+/// `file` записано `written` і розділ став байтами `section` (SPEC
+/// section-write SW-1.4): знімок реєстру — геть і новий з файла (MD-9.3);
+/// документ — рівно записаний, а під тим самим іменем — файл-розділ рівно з
+/// `section` на тому самому місці, — відбиток цього розділу. Інакше
+/// записане розпалось на кілька розділів, змінило ім'я чи стало каталогом,
+/// або документ уже змінили — `Stamp::GONE`: наступний запис за ним
+/// відмовить.
+pub(crate) async fn section_written(file: &VfsPath, inner: &str, written: &[u8], section: std::ops::Range<usize>) -> crate::Stamp {
+    crate::open::markdown_forget(file);
+    let Ok(doc) = crate::open::markdown_snapshot(file).await else {
+        return crate::Stamp::GONE;
+    };
+    if doc.doc.as_slice() != written {
+        // Чужий запис услід за своїм: знімок не того, що людина побачить
+        // після свого запису, — геть і він.
+        crate::open::markdown_forget(file);
+        return crate::Stamp::GONE;
+    }
+    match crate::markdown::find(&doc.index, inner) {
+        Some(entry) if !entry.is_dir && entry.range == section => crate::Stamp::of(&markdown_meta(&doc.meta, entry)),
+        _ => crate::Stamp::GONE,
+    }
+}
+
+/// Користувачі й групи машини, де лежить `path` (TS-9.4): для сервера —
 /// з сервера, для хоста `ops://` — з його Opsbox, решта — цієї машини.
 pub async fn owner_tables(path: &VfsPath) -> VfsResult<crate::ops::OwnerTables> {
     if let Some(server) = path.server() {
@@ -330,7 +430,7 @@ pub async fn owner_tables(path: &VfsPath) -> VfsResult<crate::ops::OwnerTables> 
     Ok((crate::host::users(), crate::host::groups()))
 }
 
-/// Каталог із батьками на будь-якому виді (SPEC transitions TS-9.2): по
+/// Каталог із батьками на будь-якому виді (SPEC transitions TS-9.3): по
 /// кроках, як цілі копіювання; наявні батьки — не помилка, а наявний сам
 /// каталог — так, як у MC (`mc_mkdir`, `cmd.c:776`).
 pub async fn create_dir_all(path: &VfsPath) -> VfsResult<()> {
@@ -339,6 +439,9 @@ pub async fn create_dir_all(path: &VfsPath) -> VfsResult<()> {
     while let Some(dir) = at {
         match metadata(&dir, true).await {
             Ok(meta) if meta.is_dir() => break,
+            // На самому шляху вже щось лежить — «вже є», як `mkdir` (CE-4.3,
+            // R-65); «не каталог» — про проміжний складник.
+            Ok(_) if dir == *path => return Err(VfsError::AlreadyExists),
             Ok(_) => return Err(VfsError::NotADirectory),
             Err(VfsError::NotFound) => {
                 at = dir.parent();
@@ -559,15 +662,15 @@ pub async fn statfs(path: &VfsPath) -> Option<(u64, u64)> {
 /// вікна (SPEC §41.3).
 pub fn caps(path: &VfsPath) -> Caps {
     match path {
-        VfsPath::Local(_) => Caps { write: true, local: true, inodes: true, special: true, same_ids: true },
-        VfsPath::Archive { .. } => Caps { write: false, local: false, inodes: false, special: false, same_ids: false },
+        VfsPath::Local(_) => Caps { write: true, local: true, inodes: true, special: true, same_ids: true, rename_replaces: true },
+        VfsPath::Archive { .. } => Caps { write: false, local: false, inodes: false, special: false, same_ids: false, rename_replaces: false },
         // Розділ пишеться разом із документом: у документі на диску чи
         // сервері — так, в архіві — ні (MD-2.2).
-        VfsPath::Markdown { file, .. } => Caps { write: caps(file).write, local: false, inodes: false, special: false, same_ids: false },
+        VfsPath::Markdown { file, .. } => Caps { write: caps(file).write, local: false, inodes: false, special: false, same_ids: false, rename_replaces: false },
         // Числові uid і gid цієї машини на сервері належать іншим людям.
-        VfsPath::Sftp { .. } => Caps { write: true, local: false, inodes: false, special: false, same_ids: false },
+        VfsPath::Sftp { .. } => Caps { write: true, local: false, inodes: false, special: false, same_ids: false, rename_replaces: false },
         // Хост `ops://` — інша машина, але локальна ФС для свого Opsbox.
-        VfsPath::Ops { .. } => Caps { write: true, local: false, inodes: true, special: true, same_ids: false },
+        VfsPath::Ops { .. } => Caps { write: true, local: false, inodes: true, special: true, same_ids: false, rename_replaces: true },
     }
 }
 
@@ -711,6 +814,10 @@ pub enum WriteMode {
     Append,
     /// Докачати: джерело від довжини цілі — в її кінець (Reget).
     Resume,
+    /// Нова ціль: ім'я вже зайняте — `AlreadyExists`, наявний файл не
+    /// чіпається (`O_EXCL`, як `new_dst` coreutils, `copy.c:956`). Так
+    /// пишеться ціль у каталозі, який створила сама операція (R-11).
+    Create,
 }
 
 /// Що вміє передача (VO-2.5): клон блоків і резерв місця — лише в маршруті
@@ -728,6 +835,10 @@ pub struct TransferOptions {
     /// (bigjob opsbox-protocol PT-6.18): для хоста `ops://` — у кінці
     /// запису (`ByteSink.end`), для решти — `set_attributes` після закриття.
     pub attributes: Attributes,
+    /// Квиток писця — відбиток місця, з яким він узяв ім'я (SPEC
+    /// section-write SW-1.1): ціль розділу Markdown без нього не пише
+    /// (SW-1.2); решта видів його не дивиться.
+    pub seen: Option<crate::Stamp>,
 }
 
 /// Чекає `future` на поточному потоці — для фонових потоків, що вже є
@@ -787,6 +898,25 @@ pub async fn canonicalize(path: &VfsPath) -> VfsResult<VfsPath> {
 
 /// Рекурсивний розмір каталогу (F-2.17). Ітеративно (I-12.19); на сервері —
 /// `du` там само, без тисяч запитів по мережі.
+/// Чи файл розріджений (EN-2.1): на диску — `is_sparse`, на хості `ops://`
+/// — його ж відповіддю; решта видів дірок не знає.
+pub async fn is_sparse(path: &VfsPath) -> VfsResult<bool> {
+    match path {
+        VfsPath::Local(local) => {
+            // Не звичайний файл (FIFO заблокував би відкриття) — не розріджений.
+            if !std::fs::metadata(local)?.is_file() {
+                return Ok(false);
+            }
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(local)?;
+            let meta = file.metadata()?;
+            Ok(crate::target::is_sparse(&file, &meta))
+        }
+        VfsPath::Ops { server, path } => crate::ops::backend()?.is_sparse(server, &crate::ops::host_local(path)).await,
+        _ => Ok(false),
+    }
+}
+
 pub async fn dir_size(path: &VfsPath) -> VfsResult<u64> {
     tree_size(path, Arc::new(|| false)).await.map(|(bytes, _)| bytes)
 }
@@ -830,22 +960,19 @@ pub async fn tree_size(path: &VfsPath, cancelled: Arc<dyn Fn() -> bool + Send + 
         VfsPath::Markdown { .. } => Ok((metadata(path, false).await?.size, 1)),
         VfsPath::Ops { server, path } => crate::ops::backend()?.tree_size(server, &crate::ops::host_local(path)).await,
         VfsPath::Sftp { server, path: remote } => {
-            let quoted = crate::sftp::shell_quote(remote);
-            let command = format!("du -sb -- {quoted} && find {quoted} ! -type d | wc -l");
+            // Те саме правило, що локально (HR-2.1, R-79); запасний обхід —
+            // коли команди нема чи вона не вміє (R-212).
+            let command = crate::sftp::tree_size_command(&crate::sftp::shell_quote(remote));
             match crate::sftp::exec_with(server, &command, cancelled.clone()).await {
                 Err(VfsError::Cancelled) => return Err(VfsError::Cancelled),
-                Ok((0, out, _)) => {
-                    let out = String::from_utf8_lossy(&out);
-                    let mut lines = out.lines();
-                    let bytes = lines.next().and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse().ok());
-                    let count = lines.next().and_then(|l| l.trim().parse().ok());
-                    if let (Some(bytes), Some(count)) = (bytes, count) {
-                        return Ok((bytes, count));
+                Ok((_, out, _)) => {
+                    if let Some(size) = crate::sftp::parse_tree_size(&out) {
+                        return Ok(size);
                     }
                 }
                 _ => {}
             }
-            // Без `du` (не POSIX-оболонка, лише SFTP) — обхід через SFTP.
+            // Без shell (лише SFTP) чи без `find -printf` — обхід через SFTP.
             let (mut total, mut count) = (0u64, 0usize);
             let mut stack = vec![path.clone()];
             while let Some(dir) = stack.pop() {
@@ -874,7 +1001,7 @@ mod write_tests {
     use super::*;
 
     fn write(path: &Path, text: &str) {
-        block_on(write_all(&VfsPath::Local(path.to_path_buf()), text.as_bytes().to_vec())).unwrap();
+        block_on(write_all(&VfsPath::Local(path.to_path_buf()), text.as_bytes().to_vec(), None)).unwrap();
     }
 
     #[test]
@@ -943,7 +1070,101 @@ mod write_tests {
         assert!(block_on(remove_joint(std::slice::from_ref(&section), &Joint::default())).is_err());
     }
 
-    /// SPEC transitions TS-9.2: F7 — з батьками на будь-якому виді, а наявний
+    /// Документ із розділами `# A` і `# B` і його корінь.
+    fn sections(dir: &Path) -> (std::path::PathBuf, VfsPath) {
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "# A\nперший\n# B\nдругий\n").unwrap();
+        let root = VfsPath::Markdown { file: Box::new(VfsPath::Local(doc.clone())), inner: String::new() };
+        (doc, root)
+    }
+
+    /// Квиток розділу `name`, як його бере писець: метадані розділу.
+    fn ticket(root: &VfsPath, name: &str) -> Option<crate::Stamp> {
+        Some(crate::Stamp::of(&block_on(metadata(&root.join(name), true)).unwrap()))
+    }
+
+    /// SPEC section-write SW-1.4 (R-24): записане, що розпалось на два
+    /// розділи, дає зіпсований квиток, і наступний запис за ним відмовляє,
+    /// а не пише весь текст у першу частину.
+    #[test]
+    fn розпад_розділу_псує_квиток() {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, root) = sections(dir.path());
+        let section = root.join("01 A.md");
+        let next = block_on(write_all(&section, "# A\nперший\n# Next\nще\n".as_bytes().to_vec(), ticket(&root, "01 A.md"))).unwrap();
+        assert_eq!(next, Some(crate::Stamp::GONE));
+        let written = std::fs::read_to_string(&doc).unwrap();
+        assert_eq!(written, "# A\nперший\n# Next\nще\n# B\nдругий\n");
+        let err = block_on(write_all(&section, "# A\nперший\n# Next\nще і ще\n".as_bytes().to_vec(), next)).unwrap_err();
+        assert!(err.to_string().contains("no longer where it was"), "{err}");
+        assert!(matches!(block_on(may_write(&section, next)), Err(VfsError::Io(_))));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), written, "документ не змінено");
+    }
+
+    /// SW-1.4: записане лишилось розділом під своїм іменем — квиток від цілі,
+    /// і наступний запис за ним проходить; перевід рядка MD-8.2 — теж розділ.
+    #[test]
+    fn цілий_розділ_дає_квиток() {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, root) = sections(dir.path());
+        let section = root.join("01 A.md");
+        let next = block_on(write_all(&section, "# A\nновий".as_bytes().to_vec(), ticket(&root, "01 A.md"))).unwrap();
+        assert_eq!(next, ticket(&root, "01 A.md"));
+        block_on(write_all(&section, "# A\nще новіший\n".as_bytes().to_vec(), next)).unwrap();
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "# A\nще новіший\n# B\nдругий\n");
+    }
+
+    /// SW-1.1: без квитка розділ не пишеться («Overwrite it? Yes»,
+    /// запис за шляхом).
+    #[test]
+    fn розділ_без_квитка_не_пишеться() {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, root) = sections(dir.path());
+        block_on(read_dir_shown(&root)).unwrap();
+        assert!(block_on(write_all(&root.join("02 B.md"), "# B\nx\n".as_bytes().to_vec(), None)).is_err());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "# A\nперший\n# B\nдругий\n");
+    }
+
+    /// SW-1.2 (R-433): знімок, якого вже нема в реєстрі, результату запису
+    /// не міняє — незмінений документ пишеться за квитком, змінений — ні.
+    #[test]
+    fn квиток_без_знімка_в_реєстрі() {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, root) = sections(dir.path());
+        let seen = ticket(&root, "02 B.md");
+        crate::open::markdown_forget(&VfsPath::Local(doc.clone()));
+        block_on(write_all(&root.join("02 B.md"), "# B\nнове\n".as_bytes().to_vec(), seen)).unwrap();
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "# A\nперший\n# B\nнове\n");
+
+        let seen = ticket(&root, "02 B.md");
+        crate::open::markdown_forget(&VfsPath::Local(doc.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&doc, "# A\nчуже\n# B\nнове\n").unwrap();
+        let err = block_on(write_all(&root.join("02 B.md"), "# B\nмоє\n".as_bytes().to_vec(), seen)).unwrap_err();
+        assert_eq!(err.to_string(), "Document has changed");
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "# A\nчуже\n# B\nнове\n");
+    }
+
+    /// SW-2.1 (R-23): знімок оновлює лише каталог панелі — `read_dir` і
+    /// `metadata` читають той, що людина бачила, і F8 звіряє файл саме з ним.
+    #[test]
+    fn знімок_оновлює_лише_панель() {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, root) = sections(dir.path());
+        // Панель тримає документ (EN-1.4): LRU паралельних тестів його не бере.
+        let _panel = crate::hold(&root);
+        block_on(read_dir_shown(&root)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&doc, "# A\nперший\n# C\nчуже\n# B\nдругий\n").unwrap();
+        let names: Vec<_> = block_on(read_dir(&root)).unwrap().into_iter().map(|entry| entry.name).collect();
+        assert_eq!(names, ["01 A.md", "02 B.md"], "read_dir — зі знімка");
+        let err = block_on(remove_joint(&[root.join("02 B.md")], &Joint::default())).unwrap_err();
+        assert_eq!(err.to_string(), "Document has changed");
+        let names: Vec<_> = block_on(read_dir_shown(&root)).unwrap().into_iter().map(|entry| entry.name).collect();
+        assert_eq!(names, ["01 A.md", "02 C.md", "03 B.md"], "панель бачить документ, яким він є");
+    }
+
+    /// SPEC transitions TS-9.3: F7 — з батьками на будь-якому виді, а наявний
     /// каталог — помилка, як у MC.
     #[test]
     fn каталог_з_батьками_а_наявний_помилка() {
@@ -954,6 +1175,8 @@ mod write_tests {
         assert_eq!(block_on(create_dir_all(&deep)), Err(VfsError::AlreadyExists));
         std::fs::write(dir.path().join("f"), "").unwrap();
         assert_eq!(block_on(create_dir_all(&VfsPath::Local(dir.path().join("f/x")))), Err(VfsError::NotADirectory));
+        // F7 на місці файла — «вже є», як `mkdir` (CE-4.3, R-65).
+        assert_eq!(block_on(create_dir_all(&VfsPath::Local(dir.path().join("f")))), Err(VfsError::AlreadyExists));
     }
 
     #[test]

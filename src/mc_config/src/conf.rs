@@ -1,6 +1,7 @@
 //! Налаштування як конф-файли (PRD §6.13, SPEC §22, DR-055).
 //!
-//! Кожен файл — форма діалогу, тільки у файлі: блоки `[Section]`, над кожною
+//! Опції перших шести файлів міняють і діалоги меню Options (`mc_shell::options_box`,
+//! DR-539), а файл можна правити й руками: блоки `[Section]`, над кожною
 //! опцією коментар і рядок `Values:`. Файл — сховище стану: ZMC завжди пише
 //! його цілком у цьому форматі (`render`), тож стороннє там не зберігається.
 //! Розбір (`parse`) застосовує значення поверх наявних і збирає порядкові
@@ -40,6 +41,18 @@ pub struct Opt {
     pub kind: Kind,
     pub get: fn(&Config) -> Value,
     pub set: fn(&mut Config, Value),
+}
+
+impl Opt {
+    /// Значення опції, як його пише файл.
+    pub fn text(&self, config: &Config) -> String {
+        show(&(self.get)(config))
+    }
+
+    /// Розбір значення за видом опції; `Err` — що очікувалось.
+    pub fn parse(&self, raw: &str) -> Result<Value, String> {
+        read(self.kind, raw)
+    }
 }
 
 pub enum Body {
@@ -127,6 +140,39 @@ fn read(kind: Kind, raw: &str) -> Result<Value, String> {
     }
 }
 
+/// Як знайти клавішу команди в контексті робочого keymap, записану за
+/// PRD §7.4 (I-6.7a); ставить бінарник, бо keymap знає лише він.
+static KEY_LOOKUP: std::sync::OnceLock<fn(&str, &str) -> Option<String>> = std::sync::OnceLock::new();
+
+pub fn set_key_lookup(lookup: fn(&str, &str) -> Option<String>) {
+    KEY_LOOKUP.set(lookup).ok();
+}
+
+/// Пояснення з клавішами з keymap: ` ({контекст:Команда})` стає ` (Ctl-w)`, а
+/// для команди без прив'язки зникає разом із дужками. Клавіш, вписаних у
+/// текст руками, нема (I-6.7a).
+fn help_text(help: &str) -> String {
+    let mut out = String::new();
+    let mut rest = help;
+    while let Some((before, after)) = rest.split_once(" ({") {
+        out.push_str(before);
+        let Some((reference, tail)) = after.split_once("})") else {
+            out.push_str(" ({");
+            rest = after;
+            break;
+        };
+        let key = reference
+            .split_once(':')
+            .and_then(|(context, command)| KEY_LOOKUP.get().and_then(|lookup| lookup(context, command)));
+        if let Some(key) = key {
+            out.push_str(&format!(" ({key})"));
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Файл у своєму форматі.
 pub fn render(file: &ConfFile, config: &Config) -> String {
     let mut out = format!(
@@ -142,7 +188,7 @@ pub fn render(file: &ConfFile, config: &Config) -> String {
                     out.push_str(&format!("\n[{section}]\n"));
                 }
                 out.push('\n');
-                for line in opt.help.lines() {
+                for line in help_text(opt.help).lines() {
                     out.push_str(&format!("# {line}\n"));
                 }
                 if let Some(values) = values_line(opt.kind) {
@@ -153,7 +199,7 @@ pub fn render(file: &ConfFile, config: &Config) -> String {
         }
         Body::Pairs { help, get, .. } => {
             out.push('\n');
-            for line in help.lines() {
+            for line in help_text(help).lines() {
                 out.push_str(&format!("# {line}\n"));
             }
             out.push('\n');
@@ -262,7 +308,7 @@ pub fn load_all(dir: &Path) -> (Config, Vec<ConfError>) {
         // (codeReview260927 WGF #80).
         let mut errors: Vec<ConfError> =
             parse_error.into_iter().map(|message| ConfError { file: "config.toml".into(), line: 0, message }).collect();
-        if let Err(err) = save_all(dir, &config, &[]) {
+        if let Some(err) = save_all(dir, &config, &[]).failed.first() {
             errors.push(ConfError {
                 file: "config.toml".into(),
                 line: 0,
@@ -276,22 +322,46 @@ pub fn load_all(dir: &Path) -> (Config, Vec<ConfError>) {
     let mut config = Config::default();
     let mut errors = Vec::new();
     for file in &files {
-        if let Ok(text) = std::fs::read_to_string(dir.join(file.name)) {
-            errors.extend(parse(file, &text, &mut config));
+        match read_file(dir, file.name) {
+            Ok(Some(text)) => errors.extend(parse(file, &text, &mut config)),
+            Ok(None) => {}
+            Err(err) => errors.push(err),
         }
     }
     (config, errors)
 }
 
+/// Текст конф-файла; `None` — файла нема. Не прочитався — помилка з
+/// причиною: людина бачить чому, а запис його не перепише (`save_all`,
+/// archReview261124 Н6). Одне правило для старту й перечитування (R-99).
+fn read_file(dir: &Path, name: &str) -> Result<Option<String>, ConfError> {
+    match std::fs::read_to_string(dir.join(name)) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfError { file: name.to_string(), line: 0, message: err.to_string() }),
+    }
+}
+
 /// Перечитує один файл: написане застосовується, ключ, якого у файлі нема,
 /// стає типовим, погане значення лишає те, що було. Решта `config` — без
-/// змін. Файла нема — нічого не змінюється.
+/// змін. Файла нема в мить читання — його опції типові, як на старті
+/// (I-22.5, valise-file VF-3.1, R-101); не прочитався — помилка, і нічого
+/// не змінюється.
 pub fn reload_one(dir: &Path, name: &str, config: &mut Config) -> Vec<ConfError> {
     let Some(file) = files().into_iter().find(|f| f.name == name) else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
-        return Vec::new();
+    let text = match read_file(dir, name) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            let defaults = Config::default();
+            match &file.body {
+                Body::Options(options) => options.iter().for_each(|opt| (opt.set)(config, (opt.get)(&defaults))),
+                Body::Pairs { get, set, .. } => set(config, get(&defaults)),
+            }
+            return Vec::new();
+        }
+        Err(err) => return vec![err],
     };
     let mut named = Vec::new();
     let errors = parse_marking(&file, &text, config, &mut named);
@@ -306,20 +376,44 @@ pub fn reload_one(dir: &Path, name: &str, config: &mut Config) -> Vec<ConfError>
     errors
 }
 
+/// Що записав `save_all`: імена записаних і тексти помилок тих, що не
+/// записались.
+#[derive(Debug, Default)]
+pub struct Saved {
+    pub written: Vec<&'static str>,
+    pub failed: Vec<String>,
+}
+
 /// Пише файли, чий вміст відрізняється від записаного, крім `skip` (файли з
-/// помилками). Повертає імена записаних.
-pub fn save_all(dir: &Path, config: &Config, skip: &[&str]) -> std::io::Result<Vec<&'static str>> {
-    std::fs::create_dir_all(dir)?;
-    let mut written = Vec::new();
+/// помилками, чужі незчитані зміни). Кожен файл — окремо: файл, який людина
+/// зробила лише для читання, не зупиняє запису решти (R-186).
+pub fn save_all(dir: &Path, config: &Config, skip: &[&str]) -> Saved {
+    let mut saved = Saved::default();
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        saved.failed.push(format!("{}: {err}", dir.display()));
+        return saved;
+    }
     for file in files().into_iter().filter(|f| !skip.contains(&f.name)) {
         let text = render(&file, config);
         let path = dir.join(file.name);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-            mc_paths::atomic::write_atomic(&path, text.as_bytes())?;
-            written.push(file.name);
+        let on_disk = match std::fs::read_to_string(&path) {
+            Ok(on_disk) => Some(on_disk),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            // Файл, що не прочитався, не переписується: у ньому те, чого
+            // пам'ять вікна не знає (archReview261124 Н6).
+            Err(err) => {
+                saved.failed.push(format!("{}: {err}", file.name));
+                continue;
+            }
+        };
+        if on_disk.as_deref() != Some(text.as_str()) {
+            match mc_paths::atomic::write_atomic(&path, text.as_bytes()) {
+                Ok(()) => saved.written.push(file.name),
+                Err(err) => saved.failed.push(format!("{}: {err}", file.name)),
+            }
         }
     }
-    Ok(written)
+    saved
 }
 
 // --- Таблиці опцій --------------------------------------------------------
@@ -418,6 +512,9 @@ const OBSOLETE: &[(&str, &str, &str)] = &[
     ("panels.conf", "Main", "auto_save_panels"),
     // Run завжди в терміналі (bigjob shell-layer SL-11.1).
     ("shell.conf", "Runner", "terminal_programs"),
+    // Обмін Ctl і Alt — властивість keymap, F12 і Sht-F12 — його вміст (PRD §7.3, DR-445).
+    ("configuration.conf", "Keyboard", "swap_ctrl_alt"),
+    ("configuration.conf", "Keyboard", "swap_fresh_prompt"),
 ];
 
 /// Усі ключі, що будь-коли були у файлах ZMC: `файл [розділ] ключ`. Прибрати
@@ -446,8 +543,6 @@ fn configuration() -> Vec<Opt> {
         flag!(O, "cd_follows_links", "cd follows symbolic links.", options.cd_symlinks),
         flag!(O, "safe_delete", "The delete question starts on No.", options.safe_delete),
         flag!(O, "safe_overwrite", "The 'File exists' question starts on No.", options.safe_overwrite),
-        flag!("Keyboard", "swap_ctrl_alt", "Swap Ctrl and Alt modifiers (I-6.13).", keyboard.swap_ctrl_alt),
-        flag!("Keyboard", "swap_fresh_prompt", "Swap F12 and Shift+F12: new shell vs Runs (shell-layer SL-12.3).", keyboard.swap_fresh_prompt),
     ]
 }
 
@@ -527,6 +622,19 @@ fn confirmation() -> Vec<Opt> {
 
 
 fn appearance() -> Vec<Opt> {
+    /// Мілісекунди характеру прокрутки (`[Scrolling]`).
+    macro_rules! ms {
+        ($key:literal, $help:literal, $field:ident) => {
+            Opt {
+                section: "Scrolling",
+                key: $key,
+                help: $help,
+                kind: Kind::Int { min: 0, max: 1000 },
+                get: |c| Value::Int(c.appearance.scrolling.$field.into()),
+                set: |c, v| c.appearance.scrolling.$field = i(v) as u32,
+            }
+        };
+    }
     const S: &str = "Skin";
     const F: &str = "Font";
     const M: &str = "Markdown";
@@ -567,7 +675,7 @@ fn appearance() -> Vec<Opt> {
         Opt {
             section: M,
             key: "themes",
-            help: "Themes Alt+M in the viewer switches between, in this order.",
+            help: "Themes the viewer switches between with MarkdownStyle ({viewer:MarkdownStyle}), in this order.",
             kind: Kind::List,
             get: |c| Value::List(c.appearance.markdown_themes.clone()),
             set: |c, v| {
@@ -579,10 +687,24 @@ fn appearance() -> Vec<Opt> {
         Opt {
             section: M,
             key: "font_size",
-            help: "Size of rendered Markdown text, in points; code and headings follow it.\nCtrl+= and Ctrl+- in the viewer change it.",
+            help: "Size of rendered Markdown text, in points; code and headings follow it.\nMarkdownFontBigger ({viewer:MarkdownFontBigger}) and MarkdownFontSmaller ({viewer:MarkdownFontSmaller})\nin the viewer change it.",
             kind: Kind::Int { min: 6, max: 48 },
             get: |c| Value::Int(c.appearance.markdown_font_size.round() as i64),
             set: |c, v| c.appearance.markdown_font_size = i(v) as f32,
+        },
+        ms!("wheel_start", "How softly text starts to move, in milliseconds: 0 — at once, more — softer.\nHere and below: wheel — a click of the mouse wheel, line — arrow keys, page — PageUp\nand PageDown. A change applies as soon as this file is saved.", wheel_start),
+        ms!("wheel_fade", "How long the movement takes to die away, in milliseconds: less — sharper,\nmore — text glides longer. With both numbers 0 text jumps at once.", wheel_fade),
+        ms!("line_start", "The same for arrow keys: how softly text starts.", line_start),
+        ms!("line_fade", "The same for arrow keys: how long the movement dies away.", line_fade),
+        ms!("page_start", "The same for PageUp and PageDown: how softly a page starts.", page_start),
+        ms!("page_fade", "The same for PageUp and PageDown: how long a page dies away. Too little, and the\neye does not follow the line it was on.", page_fade),
+        Opt {
+            section: "Scrolling",
+            key: "page_speed",
+            help: "Screens a second while PageUp or PageDown is held down.",
+            kind: Kind::Int { min: 1, max: 50 },
+            get: |c| Value::Int(c.appearance.scrolling.page_speed.into()),
+            set: |c, v| c.appearance.scrolling.page_speed = i(v) as u32,
         },
     ]
 }
@@ -650,9 +772,9 @@ fn editor() -> Vec<Opt> {
             get: |c| Value::Text(c.editor.filesize_threshold.clone()),
             set: |c, v| c.editor.filesize_threshold = t(v),
         },
-        flag!(D, "wrap", "Wrap long lines at the last column (Ctrl+W toggles).", editor.wrap),
-        flag!(D, "syntax_highlighting", "Colour the text by its language (Ctrl+S toggles).", editor.syntax_highlighting),
-        flag!(D, "line_numbers", "Show line numbers in the editor (Alt+N toggles).", editor.line_numbers),
+        flag!(D, "wrap", "Wrap long lines at the last column; WrapMode ({editor:WrapMode}) toggles it.", editor.wrap),
+        flag!(D, "syntax_highlighting", "Colour the text by its language; SyntaxOnOff ({editor:SyntaxOnOff}) toggles it.", editor.syntax_highlighting),
+        flag!(D, "line_numbers", "Show line numbers in the editor; ShowNumbers ({editor:ShowNumbers}) toggles them.", editor.line_numbers),
         flag!(D, "full_file_name", "Show the full path of the file in the status line.", editor.state_full_filename),
         flag!(
             T,
@@ -663,7 +785,7 @@ fn editor() -> Vec<Opt> {
         Opt {
             section: O,
             key: "word_wrap_line_length",
-            help: "Line width for Format paragraph (Alt+P).",
+            help: "Line width for Format paragraph ({editor:ParagraphFormat}).",
             kind: Kind::Int { min: 2, max: 1000 },
             get: |c| Value::Int(i64::from(c.editor.word_wrap_line_length)),
             set: |c, v| c.editor.word_wrap_line_length = i(v) as u32,
@@ -781,7 +903,7 @@ fn listing() -> Vec<Opt> {
     options
 }
 
-/// Усі файли. Перші шість відкриваються з меню Options; `shell.conf` —
+/// Усі файли. Перші шість мають діалоги в меню Options; `shell.conf` —
 /// налаштування Prompt і Runs без пункту меню (SPEC SH-13.6); решта — стан
 /// діалогів, яких у меню Options нема (Find file, Listing format, External
 /// panelize).
@@ -800,12 +922,20 @@ pub fn files() -> Vec<ConfFile> {
             name: "panelize.conf",
             title: "External panelize",
             body: Body::Pairs {
-                help: "Commands of External panelize (Ctrl+X !), one per line:\nlabel = command",
+                help: "Commands of External panelize ({filemanager:ExternalPanelize}), one per line:\nlabel = command",
                 get: |c| c.panelize.clone(),
                 set: |c, pairs| c.panelize = pairs,
             },
         },
     ]
+}
+
+/// Опції файла `name` — для його діалогу (SPEC §22.3).
+pub fn options(name: &str) -> Vec<Opt> {
+    match files().into_iter().find(|f| f.name == name).map(|f| f.body) {
+        Some(Body::Options(options)) => options,
+        _ => Vec::new(),
+    }
 }
 
 /// Чи це один із наших конф-файлів.
@@ -924,8 +1054,10 @@ mod tests {
     #[test]
     fn мітки_й_застарілі_ключі() {
         let file = files().into_iter().find(|f| f.name == "panelize.conf").unwrap();
-        let mut config = Config::default();
-        config.panelize = vec![("a = b".into(), "ls".into()), ("#tag".into(), "find .".into()), ("\"q\\".into(), "x".into())];
+        let config = Config {
+            panelize: vec![("a = b".into(), "ls".into()), ("#tag".into(), "find .".into()), ("\"q\\".into(), "x".into())],
+            ..Config::default()
+        };
         let text = render(&file, &config);
         let mut back = Config::default();
         assert!(parse(&file, &text, &mut back).is_empty());
@@ -962,9 +1094,30 @@ mod tests {
         assert_eq!(config.panel.show_hidden, !defaults.panel.show_hidden);
         assert_eq!(config.panel.show_backup, defaults.panel.show_backup);
         // Файл із помилками не переписується.
-        let written = save_all(&dir, &config, &["panels.conf"]).unwrap();
+        let written = save_all(&dir, &config, &["panels.conf"]).written;
         assert!(!written.contains(&"panels.conf"));
         assert_eq!(std::fs::read_to_string(dir.join("panels.conf")).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn видалений_файл_дає_типові_опції() {
+        let dir = std::env::temp_dir().join(format!("zmc-conf-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let defaults = Config::default();
+        let mut config = Config::default();
+        config.panel.show_hidden = !defaults.panel.show_hidden;
+        assert!(reload_one(&dir, "panels.conf", &mut config).is_empty());
+        assert_eq!(config.panel.show_hidden, defaults.panel.show_hidden);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Клавіша в поясненні — з keymap; без прив'язки зникає з дужками.
+    #[test]
+    fn клавіші_в_поясненнях_з_keymap() {
+        set_key_lookup(|context, command| (context == "editor" && command == "WrapMode").then(|| "Ctl-w".to_string()));
+        assert_eq!(help_text("Wrap; WrapMode ({editor:WrapMode}) toggles it."), "Wrap; WrapMode (Ctl-w) toggles it.");
+        assert_eq!(help_text("Width for Format paragraph ({editor:ParagraphFormat})."), "Width for Format paragraph.");
+        assert_eq!(help_text("No keys here."), "No keys here.");
     }
 }

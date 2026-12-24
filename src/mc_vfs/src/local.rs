@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
-use crate::{DirEntry, FileType, Meta, VfsResult};
+use crate::{DirEntry, FileType, Meta, VfsError, VfsResult};
 
 pub(crate) fn meta_of(meta: &std::fs::Metadata) -> Meta {
     let ft = meta.file_type();
@@ -68,7 +68,15 @@ pub(crate) fn entry(name: OsString, path: &Path) -> Option<DirEntry> {
 }
 
 pub(crate) fn read_dir(path: &Path) -> VfsResult<Vec<DirEntry>> {
-    Ok(std::fs::read_dir(path)?
+    // Каталог читається, щоб у нього зайти, — як `chdir` MC: без права
+    // пошуку (`r--`) `readdir` дав би імена, а `lstat` кожного падав би, і
+    // панель показала б «порожній» каталог без жодного слова (R-77).
+    // Спершу відкриття: каталогу нема — NotFound, а не «нема права».
+    let entries = std::fs::read_dir(path)?;
+    if !accessible(path, libc::X_OK) {
+        return Err(VfsError::PermissionDenied);
+    }
+    Ok(entries
         .flatten()
         .filter_map(|e| entry(e.file_name(), &e.path()))
         .collect())
@@ -119,7 +127,11 @@ pub(crate) fn statfs(path: &Path) -> Option<(u64, u64)> {
     }
     // SAFETY: `statvfs` повернув 0 — структуру заповнено.
     let stat = unsafe { stat.assume_init() };
+    // Типи полів `statvfs` у libc залежать від платформи (`c_ulong`,
+    // `fsblkcnt_t`): на цій вони вже u64, на інших — ні.
+    #[allow(clippy::unnecessary_cast)]
     let block = stat.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
     let (avail, total) = (stat.f_bavail as u64 * block, stat.f_blocks as u64 * block);
     (avail != 0 || total != 0).then_some((avail, total))
 }
@@ -133,16 +145,19 @@ pub(crate) fn transfer(source: &Path, target: &Path, how: crate::WriteMode, opts
     Ok(done)
 }
 
+/// Чи має процес право `mode` на шлях (`faccessat` з `AT_EACCESS`).
+fn accessible(path: &Path, mode: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: рядок C живий на час виклику.
+    unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+}
+
 /// Право писати локальне місце: наявний файл (за симлінком) — `W_OK`,
 /// новий — право писати й заходити в каталог (`faccessat` з
 /// `AT_EACCESS`, як `writable_destination` coreutils).
 pub(crate) fn writable(path: &Path) -> crate::Writable {
-    use std::os::unix::ffi::OsStrExt as _;
-    let access = |path: &Path, mode| {
-        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
-        // SAFETY: рядок C живий на час виклику.
-        unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), mode, libc::AT_EACCESS) == 0 }
-    };
+    let access = accessible;
     let ok = if path.exists() {
         access(path, libc::W_OK)
     } else {

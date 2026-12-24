@@ -12,6 +12,11 @@ on top of a modern editor, with Claude Code working alongside. It is not there y
 
 ![Two panels](doc/screenshots/panels.png)
 
+## Support ZMC
+
+ZMC is free software made by one person. If you would like it to go on, you can support the
+work [on Patreon](https://www.patreon.com/mustafirus): it buys time to keep building it.
+
 ## Status
 
 **Under active development: a preview, not yet a tool for daily use.** ZMC is published so
@@ -39,7 +44,7 @@ it is finished yet.
 
 **Midnight Commander, as your fingers remember it.**
 Two panels, the MC menus, dialogs and colors, and MC's default key map: F3 to view,
-F4 to edit, F5 to copy, Ctrl+O for the shell, Insert to mark. Labels and dialog layouts are
+F4 to edit, F5 to copy, Ctl-o for the shell, Ins to mark. Labels and dialog layouts are
 taken from the MC sources, not from memory.
 
 **Not limited by a terminal.**
@@ -114,14 +119,14 @@ Build and run:
 ```sh
 git clone https://github.com/zmc-project/zmc && cd zmc
 script/fetch-deps.sh      # downloads Zed and all other dependencies into vendor/
-cargo build --release -p zmc -p zmc_cmd -p zmc_opsbox -p zmc_ssh_mux
+cargo build --release -p zmc -p zmc_cmd -p zmc_opsbox
 ./target/release/zmc
 ```
 
 ZMC consists of several binaries that must come from the same build: `zmc` (the
-window), `zmc-opsbox` (the helper process), `zmc-cmd` and `zmc-ssh-mux`; build them with
-one command, as above. Working on remote hosts also needs the static `zmc-opsbox` for each
-host architecture: `script/build-opsbox.sh --release x86_64 aarch64`.
+window), `zmc-opsbox` (the helper process) and `zmc-cmd`; build them with one command, as
+above. Working on remote hosts needs the system OpenSSH client (`ssh`, 8.4 or newer) and the
+static `zmc-opsbox` for each host architecture: `script/build-opsbox.sh --release x86_64 aarch64`.
 
 ## Documentation
 

@@ -10,31 +10,36 @@ mod error;
 mod local;
 mod machine;
 pub mod markdown;
+pub mod name;
 mod meta;
 mod open;
 mod path;
 mod pump;
 mod source;
 mod temp;
+mod tilde;
 pub mod host;
 pub mod ops;
 pub mod sftp;
+pub mod ssh;
 mod tar;
 mod target;
 mod vfs;
+pub mod viewtext;
 
 pub use control::{Control, Progress, Report, Transfer};
-pub use error::{Anchor, ConnectError, Step, TargetState, TransferError, VfsError, VfsResult, Written, unix_error_string};
-pub use machine::{Machine, inside, known_machine, local_machine_id, machine, path_on_machine};
+pub use error::{Anchor, Found as FoundOr, Step, TargetState, TransferError, VfsError, VfsResult, Written, unix_error_string};
+pub use machine::{Machine, comparable, inside, known_machine, local_machine_id, machine, path_on_machine};
 pub use open::{Hold, archive_index, cached_archives, free_archives, hold, held, under};
 pub use ops::{Executor, executor, from_host, on_host};
 pub use pump::{copy_file, local_copy, pump};
 pub use source::{Access, ChunkSender, Source, Window, read, read_all};
 pub use temp::{TempCopy, TempDir, clean_temp_root};
 pub use meta::{AttributeFailure, AttributeStep, Attributes, Caps, DirEntry, FileType, Meta, ModeMasks, Stamp, Times, is_safe_name};
-pub use path::{DocPlace, MD_PREFIX, OPS_PREFIX, Server, Space, TAR_PREFIX, VfsPath};
+pub use path::{DocPlace, MD_PREFIX, OPS_PREFIX, Server, Space, Stored, TAR_PREFIX, VfsPath};
+pub use tilde::{Tilde, home_rest};
 pub use tar::*;
-pub use target::{ChunkReceiver, Target, TargetFile};
+pub use target::{ChunkReceiver, Target, TargetFile, set_written_attributes};
 pub use vfs::*;
 
 /// Шаблон shell — у регулярний вираз, як `mc_search__glob_translate_to_regex`
@@ -83,7 +88,8 @@ pub fn glob_to_regex(pattern: &str) -> String {
 /// Скомпільований шаблон shell (`glob_to_regex`); хибний (`[` без пари) —
 /// `None`: тоді нічому не відповідає.
 pub fn glob_regex(pattern: &str, case_sensitive: bool) -> Option<regex::Regex> {
-    regex::RegexBuilder::new(&glob_to_regex(pattern)).case_insensitive(!case_sensitive).build().ok()
+    // `*` і `?` беруть будь-яку літеру імені, і перевід рядка теж (R-283).
+    regex::RegexBuilder::new(&glob_to_regex(pattern)).case_insensitive(!case_sensitive).dot_matches_new_line(true).build().ok()
 }
 
 /// Ім'я відповідає шаблону shell (`glob_to_regex`). Скомпільований вираз

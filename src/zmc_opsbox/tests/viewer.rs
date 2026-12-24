@@ -7,8 +7,9 @@
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::io::Write as _;
-use std::rc::Rc;
 
 use mc_session::{CampLink, Found, Host, Take};
 use mc_vfs::{VfsError, VfsPath};
@@ -56,27 +57,22 @@ impl Opsbox {
         std::env::temp_dir().join(format!("zmc-{}", self.id))
     }
 
-    /// `attach` і рукостискання.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, std::process::Child) {
+    /// З'єднання і рукостискання.
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>) -> (CampLink, common::Wire) {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        let mut child = command
+        command.arg("ensure");
+        command
             .env("ZMC_TMPDIR", self.run_dir())
-            .env("XDG_STATE_HOME", self.state_dir())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+            .env("XDG_STATE_HOME", self.state_dir());
+        let mut child = common::enter(&mut command, None);
+        let (connection, driver) = child.connection();
         ex.spawn(driver).detach();
         (CampLink::hello_as(connection, "laptop", mc_proto::BUILD).await.unwrap(), child)
     }
 }
 
 async fn host(camp: &CampLink) -> Host {
-    camp.take(Take::New, 1, Rc::new(mc_session::NoAsker)).await.unwrap().host
+    camp.take(Take::New, 1).await.unwrap().host
 }
 
 fn local(path: &std::path::Path) -> VfsPath {
@@ -139,6 +135,43 @@ fn файл_росте_на_місці() {
         assert_eq!(view.read(8, 6).await.unwrap(), b"three\n".to_vec());
         assert_eq!(view.line_of(14).await.unwrap(), 3);
         assert_eq!(view.line_offset(3).await.unwrap(), 8);
+    });
+}
+
+/// Частини документа Markdown (bigjob markdown-render MR-4.4): навколо місця,
+/// заголовок за slug, версія за текстом — переписаний на місці файл дає нову,
+/// той самий текст — ту саму; підмінений — `changed`; не UTF-8 — `Plain`.
+#[test]
+fn частини_markdown() {
+    use mc_markdown::{Answer, At};
+    run(async |host, dir| {
+        let file = dir.join("doc.md");
+        let first = "# One\n\ntext\n\n## Two\n\n[a]: /1\n";
+        std::fs::write(&file, first).unwrap();
+        let Found { object: view, reply } = host.viewer().open(&local(&file));
+        // Конвеєром, не чекаючи відповіді знаходження.
+        let asked = view.markdown(&At::Line(2), 0, 0, 0, false);
+        reply.await.unwrap();
+        let Answer::Parts(parts) = asked.await.unwrap() else { panic!() };
+        assert_eq!((parts.line, parts.first_line, parts.lines, parts.text), (2, 2, 8, vec!["text\n\n".to_string()]));
+        assert_eq!(parts.definitions, "[a]: /1\n");
+        let Answer::Parts(two) = view.markdown(&At::Heading("two".into()), 99, 0, parts.version, false).await.unwrap() else { panic!() };
+        assert_eq!((two.line, two.first_line, two.version, two.definitions.as_str()), (4, 0, parts.version, ""));
+        assert_eq!(view.markdown(&At::Heading("no".into()), 0, 0, 0, false).await.unwrap(), Answer::NoSuchPlace);
+        // Той самий файл переписано на місці: версія нова, тоді знову колишня.
+        std::fs::write(&file, "new\n\ntext\n").unwrap();
+        let Answer::Parts(new) = view.markdown(&At::Line(0), 0, 99, parts.version, false).await.unwrap() else { panic!() };
+        assert_ne!(new.version, parts.version);
+        assert_eq!(new.text.concat(), "new\n\ntext\n");
+        std::fs::write(&file, first).unwrap();
+        let Answer::Parts(back) = view.markdown(&At::Line(0), 0, 0, 0, true).await.unwrap() else { panic!() };
+        assert_eq!(back.version, parts.version);
+        std::fs::write(&file, b"\xff\xfe").unwrap();
+        assert_eq!(view.markdown(&At::Line(0), 0, 0, 0, false).await.unwrap(), Answer::Plain);
+        let other = dir.join("other.md");
+        std::fs::write(&other, b"other\n").unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        assert!(matches!(view.markdown(&At::Line(0), 0, 0, 0, false).await, Err(VfsError::Changed(_))));
     });
 }
 

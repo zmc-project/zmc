@@ -31,8 +31,8 @@ impl McShell {
                 }
             })
             .keys(crate::chooser::ChooserKeys::Rows)
-            .on_key(move |this, key, index, _, cx| {
-                this.extension_key(key, index, &keys, cx);
+            .on_key(move |this, key, index, list, _, cx| {
+                this.extension_key(key, index, &keys, list, cx);
             })
             .window(rows, width)
             .boxed(),
@@ -131,14 +131,14 @@ impl McShell {
     }
 
     /// F8 у списку установлених — видалити, з питанням.
-    pub(crate) fn extension_key(&mut self, key: &str, index: usize, installed: &[mc_editor::extensions::Installed], cx: &mut Context<Self>) -> bool {
+    pub(crate) fn extension_key(&mut self, key: &str, index: usize, installed: &[mc_editor::extensions::Installed], list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
         if !matches!(key, "f8" | "delete") {
             return false;
         }
         let Some(ext) = installed.get(index).cloned() else {
             return true;
         };
-        self.close_chooser(cx);
+        self.dismiss(list, cx);
         self.modals.show(crate::query::QueryDialog::new("Language extensions", format!("Remove extension \"{}\"?\nIts languages stay until ZMC is restarted.", ext.name), &["&Yes", "&No"], 1, true, {
             let id = ext.id;
             move |this, answer, _, cx| {

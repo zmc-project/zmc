@@ -11,7 +11,7 @@ use mc_proto::opsbox_capnp::{Signal, input};
 pub trait Target {
     /// Клавіші — програмі (чи, для вільного Shell, — набраним наперед).
     fn write(&self, bytes: &[u8]);
-    /// Ctrl+D: байт 0x04 у pty.
+    /// Ctl-d: байт 0x04 у pty.
     fn eof(&self);
     /// Термінал, у який пише ввід: його `flushed` — зворотний тиск.
     fn terminal(&self) -> Option<Rc<mc_term::Terminal>>;

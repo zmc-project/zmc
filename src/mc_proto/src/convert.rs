@@ -38,7 +38,7 @@ pub fn write_path(mut out: vfs_path::Builder, path: &VfsPath) {
 /// Шлях місця з дроту. Вид, якого ця версія не знає (новіший Pult чи хост),
 /// — «не підтримується», а не сира помилка розбору: людина бачить, що
 /// процес хоста — іншої версії (SPEC §45.1, codeReview261009 #16).
-/// Чи можна писати місце — у схему й назад (TS-9.2).
+/// Чи можна писати місце — у схему й назад (TS-9.4).
 pub fn writable_to(writable: mc_vfs::Writable) -> crate::opsbox_capnp::Writable {
     match writable {
         mc_vfs::Writable::Yes => crate::opsbox_capnp::Writable::Yes,
@@ -129,7 +129,7 @@ pub fn read_server(input: server::Reader) -> capnp::Result<Server> {
 }
 
 pub fn text(reader: capnp::text::Reader) -> capnp::Result<String> {
-    reader.to_string().map_err(|err| rpc_failure(&VfsError::Protocol(err.to_string())))
+    reader.to_string().map_err(|err| rpc_failure(VfsError::Protocol(err.to_string())))
 }
 
 fn file_type_to(kind: FileType) -> Kind {
@@ -345,6 +345,7 @@ pub fn write_error(mut out: error::Builder, err: &VfsError) {
         VfsError::Unsupported => error_kind::Unsupported,
         VfsError::Cancelled => error_kind::Cancelled,
         VfsError::Connect(_) => error_kind::Connect,
+        VfsError::ConnectAsks => error_kind::ConnectAsks,
         VfsError::Protocol(_) => error_kind::Protocol,
         VfsError::Io(_) => error_kind::Io,
         VfsError::Lost(_) => error_kind::Lost,
@@ -357,21 +358,6 @@ pub fn write_error(mut out: error::Builder, err: &VfsError) {
     out.set_message(err.to_string());
     if let VfsError::TooLarge(size) = err {
         out.set_size(*size);
-    }
-    if let VfsError::Connect(connect) = err {
-        use crate::opsbox_capnp::ConnectKind;
-        out.set_connect(match connect {
-            mc_vfs::ConnectError::Network(_) => ConnectKind::Network,
-            mc_vfs::ConnectError::UnknownHost { .. } => ConnectKind::UnknownHost,
-            mc_vfs::ConnectError::HostKeyChanged => ConnectKind::HostKeyChanged,
-            mc_vfs::ConnectError::AuthFailed => ConnectKind::AuthFailed,
-        });
-        if let mc_vfs::ConnectError::UnknownHost { fingerprints } = connect {
-            let mut list = out.init_fingerprints(fingerprints.len() as u32);
-            for (index, fingerprint) in fingerprints.iter().enumerate() {
-                list.set(index as u32, fingerprint.as_str());
-            }
-        }
     }
 }
 
@@ -394,21 +380,8 @@ pub fn read_error(input: error::Reader) -> capnp::Result<VfsError> {
         error_kind::CrossDevice => VfsError::CrossDevice,
         error_kind::Unsupported => VfsError::Unsupported,
         error_kind::Cancelled => VfsError::Cancelled,
-        error_kind::Connect => {
-            use crate::opsbox_capnp::ConnectKind;
-            VfsError::Connect(match input.get_connect()? {
-                ConnectKind::Network => mc_vfs::ConnectError::Network(message),
-                ConnectKind::UnknownHost => {
-                    let mut fingerprints = Vec::new();
-                    for fingerprint in input.get_fingerprints()?.iter() {
-                        fingerprints.push(text(fingerprint?)?);
-                    }
-                    mc_vfs::ConnectError::UnknownHost { fingerprints }
-                }
-                ConnectKind::HostKeyChanged => mc_vfs::ConnectError::HostKeyChanged,
-                ConnectKind::AuthFailed => mc_vfs::ConnectError::AuthFailed,
-            })
-        }
+        error_kind::Connect => VfsError::Connect(message),
+        error_kind::ConnectAsks => VfsError::ConnectAsks,
         error_kind::Protocol => VfsError::Protocol(message),
         error_kind::Lost => VfsError::Lost(message),
         error_kind::NotStarted => VfsError::NotStarted(message),
@@ -425,6 +398,7 @@ pub fn write_mode(how: mc_vfs::WriteMode) -> crate::opsbox_capnp::WriteMode {
         mc_vfs::WriteMode::Replace => Mode::Replace,
         mc_vfs::WriteMode::Append => Mode::Append,
         mc_vfs::WriteMode::Resume => Mode::Resume,
+        mc_vfs::WriteMode::Create => Mode::Create,
     }
 }
 
@@ -434,6 +408,7 @@ pub fn read_mode(how: crate::opsbox_capnp::WriteMode) -> mc_vfs::WriteMode {
         Mode::Replace => mc_vfs::WriteMode::Replace,
         Mode::Append => mc_vfs::WriteMode::Append,
         Mode::Resume => mc_vfs::WriteMode::Resume,
+        Mode::Create => mc_vfs::WriteMode::Create,
     }
 }
 

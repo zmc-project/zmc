@@ -32,13 +32,13 @@ impl McShell {
         };
         let terminal = match state {
             StripState::Rest => None,
-            StripState::Command(screen) => self.render_command_rows(screen, rows, room.rows.saturating_sub(rows), columns, window, cx),
+            StripState::Command(screen) => self.render_command_rows(screen, rows, room.rows.saturating_sub(rows), window, cx),
             StripState::Pause(screen) => {
                 // Для Shell рядок спокою під Panels — його нове запрошення
                 // (ST-3.5): рядки полотна — без нього, бо його місце займає
                 // Prompt.
                 let new_prompt = matches!(screen, ShellScreen::Shell(_)) && room.code.prompt_row();
-                self.render_pause_rows(screen, rows - rest, new_prompt, columns, cx)
+                self.render_pause_rows(screen, rows - rest, new_prompt, cx)
             }
         };
         let rest = (rest > 0).then(|| self.render_rest_line(columns, room));
@@ -67,7 +67,7 @@ impl McShell {
 
     /// Рядок-повідомлення про питання Run (ST-3.3): текст питання і `? waits`
     /// (SH-8.5a), без поля відповіді — набір належить екрану над strip, а
-    /// відповідають у terminal (Ctrl+O, F2).
+    /// відповідають у terminal (Ctl-o, F2).
     fn render_question_notice(&self, columns: usize) -> Option<AnyElement> {
         let run = self.session.shell.runs.get(self.session.shell.question_notice()?)?;
         let question = run.facts().asking()?.to_string();
@@ -113,7 +113,7 @@ impl McShell {
                 .w(self.metrics.cell_width * width as f32)
                 .h(self.metrics.line_height)
                 .bg(self.theme.palette.default_bg)
-                .child(mc_termview::grid_element(cells, None, &self.metrics).size_full())
+                .child(term_grid(cells, None, &self.metrics, &self.theme.palette))
                 .into_any_element(),
         )
     }
@@ -121,11 +121,11 @@ impl McShell {
     /// Рядки команди, поки людина в terminal у strip (ST-3.4, ST-4.2): низ
     /// полотна заввишки `rows`, з курсором програми; миша — як на полотні
     /// screen (ST-7.4). `top` — рядок вікна, з якого strip починається.
-    fn render_command_rows(&self, screen: ShellScreen, rows: usize, top: usize, columns: usize, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_command_rows(&self, screen: ShellScreen, rows: usize, top: usize, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let focused = self.focus.is_focused(window) && !self.input_layer().blocked();
         let id = match screen {
             ShellScreen::Shell(id) => id,
-            ShellScreen::Run(id) => return self.render_run_rows(id, rows, Some(top), focused, columns, cx),
+            ShellScreen::Run(id) => return self.render_run_rows(id, rows, Some(top), focused, cx),
             ShellScreen::Runs => return None,
         };
         let shell = self.session.shell.shells.get(id)?;
@@ -163,7 +163,7 @@ impl McShell {
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    this.shell_drag(id, canvas_point(event.position), px(0.), event.modifiers.shift, cx);
+                    this.shell_drag(id, canvas_point(event.position), event.modifiers.shift, cx);
                 }
             }))
             .into_any_element(),
@@ -173,13 +173,13 @@ impl McShell {
     /// Рядки скінченої команди в паузі (ST-5.2, ST-5.5): низ, що влазить у
     /// `rows`. `new_prompt` — без рядка нового запрошення Shell: його місце
     /// займає рядок спокою з Prompt.
-    fn render_pause_rows(&self, screen: ShellScreen, rows: usize, new_prompt: bool, columns: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_pause_rows(&self, screen: ShellScreen, rows: usize, new_prompt: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if rows == 0 {
             return None;
         }
         let id = match screen {
             ShellScreen::Shell(id) => id,
-            ShellScreen::Run(id) => return self.render_run_rows(id, rows, None, false, columns, cx),
+            ShellScreen::Run(id) => return self.render_run_rows(id, rows, None, false, cx),
             ShellScreen::Runs => return None,
         };
         let shell = self.session.shell.shells.get(id)?;
@@ -189,16 +189,29 @@ impl McShell {
         Some(grid.into_any_element())
     }
 
-    /// Run у strip (ST-3.4, ST-12.6): рядок команди, складений як заголовок
-    /// запису Runs (SH-9.2), і під ним нижні рядки полотна — разом `rows`
-    /// рядків; рядок команди лишається першим, хоч би що не влазило (ST-3.5).
+    /// Run у strip (ST-3.4, ST-12.6): рядок команди — верхній рядок полотна,
+    /// його пише в terminal Opsbox (B-167), — і під ним нижні рядки полотна,
+    /// разом `rows` рядків; рядок команди лишається першим, хоч би що не
+    /// влазило (ST-3.5). Полотна без кадру чи з рядком команди, що виїхав
+    /// (`escaped`), рядок команди — з даних запуску (`run_header`), а під
+    /// ним — полотно від верху (R-134, R-135).
     /// `top` — рядок вікна, з якого strip починається, поки людина в
     /// terminal: тоді миша — як на полотні Run screen (ST-7.4).
-    fn render_run_rows(&self, id: u64, rows: usize, top: Option<usize>, focused: bool, columns: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_run_rows(&self, id: u64, rows: usize, top: Option<usize>, focused: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.session.shell.runs.get(id)?;
-        let header = self.run_command_row(run, columns);
+        let command = run.command_rows();
+        let range = command.rows;
+        let own = range.is_empty() || command.escaped;
+        let header = if own {
+            let columns = if run.canvas().cols > 0 { run.canvas().cols } else { usize::from(self.session.shell.runs.size.0) };
+            let cells = crate::runs_screen::run_header_cells(run.prompt(), run.shown_cmd(), columns, &self.theme.palette);
+            div().w_full().h(self.metrics.line_height).bg(self.theme.palette.default_bg).child(term_grid(cells, None, &self.metrics, &self.theme.palette)).into_any_element()
+        } else {
+            let (header, _) = self.canvas_rows(run.canvas(), range.start..(range.start + 1).min(range.end), 1, false, None);
+            div().w_full().h(self.metrics.line_height).child(header).into_any_element()
+        };
         let body = rows.saturating_sub(1);
-        let range = run.command_rows().rows;
+        let range = if own { range } else { (range.start + 1).min(range.end)..range.end };
         if body == 0 || range.is_empty() {
             return Some(header);
         }
@@ -209,7 +222,6 @@ impl McShell {
                 // полотна від першого показаного.
                 let shift = self.metrics.line_height * (top as f32 + 1. - first as f32);
                 let canvas_point = move |position: gpui::Point<Pixels>| gpui::point(position.x, (position.y - shift).max(px(0.)));
-                let height = self.metrics.line_height * run.canvas().rows as f32;
                 grid.on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
                     let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
                     if lines == 0. {
@@ -237,7 +249,7 @@ impl McShell {
                 )
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                     if event.pressed_button == Some(MouseButton::Left) {
-                        this.run_drag(id, canvas_point(event.position), height, event.modifiers.shift, cx);
+                        this.run_drag(id, canvas_point(event.position), event.modifiers.shift, cx);
                     }
                 }))
                 .into_any_element()
@@ -245,30 +257,6 @@ impl McShell {
             None => grid.into_any_element(),
         };
         Some(div().w_full().flex().flex_col().child(header).child(grid).into_any_element())
-    }
-
-    /// Рядок команди Run (ST-3.4): запрошення в мить Enter і команда, довге
-    /// запрошення скорочується посередині — як заголовок запису Runs (SH-9.2).
-    fn run_command_row(&self, run: &crate::runs::RunView, columns: usize) -> AnyElement {
-        let text = crate::runs_screen::run_header(run.prompt(), &run.cmd().replace('\n', " ↵ "), columns);
-        let style = mc_text::sgr::Style { flags: mc_text::sgr::BOLD, ..mc_text::sgr::Style::default() };
-        let palette = &self.theme.palette;
-        let mut cells = Vec::new();
-        let mut column = 0;
-        for c in text.chars() {
-            let width = mc_text::char_width(c).max(1);
-            if column + width > columns {
-                break;
-            }
-            cells.push(mc_termview::canvas::grid_cell(0, column, &c.to_string(), width == 2, style, false, palette));
-            column += width;
-        }
-        div()
-            .w_full()
-            .h(self.metrics.line_height)
-            .bg(palette.default_bg)
-            .child(mc_termview::grid_element(cells, None, &self.metrics).size_full())
-            .into_any_element()
     }
 
     /// Рядки полотна `range` — нижні `rows` з них — елементом сітки і
@@ -294,7 +282,10 @@ impl McShell {
             .w_full()
             .h(self.metrics.line_height * height as f32)
             .bg(self.theme.palette.default_bg)
-            .child(mc_termview::grid_element(shown, shown_cursor, &self.metrics).size_full());
+            .child(term_grid(shown, shown_cursor, &self.metrics, &self.theme.palette))
+            // Протягування без Sht — виділення термінала чи звіт програмі
+            // (B-189).
+            .child(mc_widget::screen::record_own_drag());
         (grid, first)
     }
 
@@ -326,7 +317,7 @@ impl McShell {
                 .child(self.prompt.answer().render_field(style, &self.metrics, columns.saturating_sub(width), focused))
                 .into_any_element();
         }
-        // Ctrl+R (B-120): підпис пошуку на місці запрошення, знайдене — в полі.
+        // Ctl-r (B-120): підпис пошуку на місці запрошення, знайдене — в полі.
         if let Some((label, found)) = self.prompt.search_line() {
             let width = mc_text::display_width(&label).min(columns.saturating_sub(8));
             let shown = mc_text::truncate_left(&label, width);
@@ -339,19 +330,27 @@ impl McShell {
                 .into_any_element();
         }
         // Бекенд Prompt зайнятий (Shell виконує команду) чи holder порожній:
-        // Prompt схований, у рядку — низ current screen і тьмяна підказка F12
-        // (SL-7.1, ST-3.3). Та сама умова, що й шар Prompt у стеку вводу
-        // (R-19).
+        // Prompt схований, у рядку — низ current screen і тьмяна підказка
+        // FreshPrompt з клавішею з keymap (SL-7.1, ST-3.3, SPEC key-place
+        // KP-2.7). Та сама умова, що й шар Prompt у стеку вводу (R-19).
         if !self.session.shell.prompt_free() {
-            let hint = " F12 fresh prompt ";
-            let hint_width = mc_text::display_width(hint);
+            let hint = match crate::keyplace::key(&FreshPrompt, &self.screen_place()) {
+                Some(key) => format!(" {key} fresh prompt "),
+                None => " FreshPrompt ".to_string(),
+            };
+            let hint_width = mc_text::display_width(&hint);
+            // `? waits` — і тут, ліворуч від підказки: зайнятий бекенд Prompt
+            // не робить Run, що чекає, менш помітним (SH-8.5a, R-202).
+            let mark = self.session.shell.waits_unseen().then_some(" ? waits ");
+            let mark_width = mark.map_or(0, mc_text::display_width);
             return div()
                 .flex()
                 .h(self.metrics.line_height)
                 .bg(style.bg)
-                .children(self.current_screen_row(columns.saturating_sub(hint_width)))
+                .children(self.current_screen_row(columns.saturating_sub(hint_width + mark_width)))
                 .child(div().flex_1())
-                .child(self.text(hint.to_string(), mc_theme::Style::new(self.theme.palette.gray, style.bg), Some(hint_width)))
+                .children(mark.map(|mark| self.text(mark.to_string(), mc_theme::Style::new(self.theme.palette.gray, style.bg), Some(mark_width))))
+                .child(self.text(hint, mc_theme::Style::new(self.theme.palette.gray, style.bg), Some(hint_width)))
                 .into_any_element();
         }
         // Позначка в кінці рядка: Run чекає відповіді (SH-8.5a).
@@ -401,7 +400,7 @@ impl McShell {
             .w(self.metrics.cell_width * col as f32)
             .h(self.metrics.line_height)
             .bg(self.theme.palette.default_bg)
-            .child(mc_termview::grid_element(cells, None, &self.metrics).size_full())
+            .child(term_grid(cells, None, &self.metrics, &self.theme.palette))
             .into_any_element();
         Some((element, col))
     }
@@ -432,7 +431,7 @@ impl McShell {
                 self.session.shell.hide();
             }
         }
-        self.refocus(cx);
+        // Фокус іде за показаним сам (`settle`, RH-2.1).
         cx.notify();
     }
 
@@ -444,15 +443,13 @@ impl McShell {
         if self.input_layer().blocked() {
             return false;
         }
-        let (ended, go) = match self.session.shell.first_key() {
+        // Run screen зникає разом із паузою, запис лягає в Runs (ST-5.4), а
+        // Run, якого більше не тримає ніхто, відпускається — `settle_runs`
+        // (RH-1.2); screen Shell лишається.
+        let go = match self.session.shell.first_key() {
             Key::Pass => return false,
-            Key::Released { ended, go } => (ended, go),
+            Key::Released { go, .. } => go,
         };
-        // Run screen зникає разом із паузою, запис лягає в Runs (ST-5.4);
-        // screen Shell лишається.
-        if let ShellScreen::Run(id) = ended {
-            self.settle_finished(id, cx);
-        }
         if go == Go::Stay {
             cx.notify();
             return false;
@@ -462,7 +459,7 @@ impl McShell {
     }
 
     /// Клік по екрану Code layer над strip з командою (ST-7.4): людина —
-    /// туди, як Ctrl+O, і клік діє там.
+    /// туди, як Ctl-o, і клік діє там.
     pub(crate) fn leave_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.session.shell.strip_state(), StripState::Command(_)) {
             self.leave_terminal(window, cx);
@@ -478,6 +475,27 @@ pub(crate) fn rest_row(canvas: &Canvas) -> usize {
     } else {
         canvas.cursor.0
     }
+}
+
+/// Рядки термінала поза його екраном (strip, Runs): малюнок і ті самі
+/// клітинки в сітці екрана, щоб Sht-виділення брало видимий текст
+/// (I-4.25, grid-twin GT-1.1).
+pub(crate) fn term_grid(cells: Vec<mc_termview::GridCell>, cursor: Option<(mc_termview::CursorShape, usize)>, metrics: &mc_text::TextMetrics, palette: &mc_theme::Palette) -> Div {
+    let recorded = cells
+        .iter()
+        .map(|cell| mc_widget::screen::RecordedCell {
+            row: cell.row,
+            column: cell.column,
+            text: cell.text.clone(),
+            width: if cell.wide { 2 } else { 1 },
+            colors: (cell.fg, cell.bg),
+        })
+        .collect();
+    div()
+        .relative()
+        .size_full()
+        .child(mc_widget::screen::record_cells(recorded, (palette.default_fg, palette.default_bg)))
+        .child(mc_termview::grid_element(cells, cursor, metrics).size_full())
 }
 
 #[cfg(test)]

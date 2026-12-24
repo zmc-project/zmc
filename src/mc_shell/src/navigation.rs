@@ -64,8 +64,16 @@ impl McShell {
         self.panels[side.index()].mode
     }
 
-    pub(crate) fn set_mode(&mut self, side: Side, mode: PanelMode) {
+    /// Режим панелі `side`. Хоч одна панель лишається списком, як
+    /// `create_panel` MC (`layout.c:1107-1114`): не-списковий режим на бік,
+    /// друга панель якого вже не список, не ставиться (R-74). `false` — не
+    /// поставлено.
+    pub(crate) fn set_mode(&mut self, side: Side, mode: PanelMode) -> bool {
+        if mode != PanelMode::Listing && self.panels[side.other().index()].mode != PanelMode::Listing {
+            return false;
+        }
         self.panels[side.index()].mode = mode;
+        true
     }
 
     /// Формати панелі `side` (TS-15).
@@ -311,11 +319,11 @@ impl McShell {
     }
 
     pub(crate) fn move_up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Lines(-1), window, cx) {
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Lines(-1), window, cx) {
             return;
         }
-        if self.active_text_viewer().is_some() {
-            self.viewer_scroll(-1, cx);
+        if !self.protocol_action && self.active_text_viewer().is_some() {
+            self.viewer_shift_rows(crate::scrolling::Shift::Rows(-1, crate::scrolling::paces(cx).line), cx);
             return;
         }
         let (items, lines, scroll) = self.step_params(window);
@@ -324,11 +332,11 @@ impl McShell {
     }
 
     pub(crate) fn move_down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Lines(1), window, cx) {
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Lines(1), window, cx) {
             return;
         }
-        if self.active_text_viewer().is_some() {
-            self.viewer_scroll(1, cx);
+        if !self.protocol_action && self.active_text_viewer().is_some() {
+            self.viewer_shift_rows(crate::scrolling::Shift::Rows(1, crate::scrolling::paces(cx).line), cx);
             return;
         }
         let (items, lines, scroll) = self.step_params(window);
@@ -338,28 +346,25 @@ impl McShell {
 
     /// Переглядач: пів сторінки вниз / вгору (`d` / `u` у MC).
     pub(crate) fn half_page_down(&mut self, _: &HalfPageDown, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Pages(0.5), window, cx) {
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Pages(0.5), window, cx) {
             return;
         }
-        // Сторінку знає модель переглядача — свого вікна (B-124).
-        self.viewer_step(|viewer| viewer.scroll(viewer.page() / 2), cx);
+        self.viewer_page(true, true, cx);
     }
 
     pub(crate) fn half_page_up(&mut self, _: &HalfPageUp, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Pages(-0.5), window, cx) {
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Pages(-0.5), window, cx) {
             return;
         }
-        self.viewer_step(|viewer| viewer.scroll(-viewer.page() / 2), cx);
+        self.viewer_page(false, true, cx);
     }
 
     pub(crate) fn page_up(&mut self, _: &PageUp, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Pages(-1.), window, cx) {
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Pages(-1.), window, cx) {
             return;
         }
-        // Переглядач — на всі рядки даних (`mcview_move_up (view,
-        // view->data_area.lines)`); їх знає модель (B-124).
-        if self.active_text_viewer().is_some() {
-            self.viewer_step(|viewer| viewer.scroll(-viewer.page()), cx);
+        if !self.protocol_action && self.active_text_viewer().is_some() {
+            self.viewer_page(false, false, cx);
             return;
         }
         let items = self.page_items(self.active, window);
@@ -368,11 +373,11 @@ impl McShell {
     }
 
     pub(crate) fn page_down(&mut self, _: &PageDown, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Pages(1.), window, cx) {
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Pages(1.), window, cx) {
             return;
         }
-        if self.active_text_viewer().is_some() {
-            self.viewer_step(|viewer| viewer.scroll(viewer.page()), cx);
+        if !self.protocol_action && self.active_text_viewer().is_some() {
+            self.viewer_page(true, false, cx);
             return;
         }
         let items = self.page_items(self.active, window);
@@ -381,10 +386,13 @@ impl McShell {
     }
 
     pub(crate) fn top(&mut self, _: &Top, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Top, window, cx) {
+        if !self.protocol_action {
+            self.trail_leave(window, cx);
+        }
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Top, window, cx) {
             return;
         }
-        if self.active_text_viewer().is_some() {
+        if !self.protocol_action && self.active_text_viewer().is_some() {
             self.viewer_step(|viewer| viewer.goto_offset(0), cx);
             return;
         }
@@ -395,23 +403,60 @@ impl McShell {
     }
 
     pub(crate) fn bottom(&mut self, _: &Bottom, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view_scroll(crate::markdown_view::MarkdownScroll::Bottom, window, cx) {
+        if !self.protocol_action {
+            self.trail_leave(window, cx);
+        }
+        if !self.protocol_action && self.view_scroll(crate::markdown::MarkdownScroll::Bottom, window, cx) {
             return;
         }
         // У переглядачі — остання сторінка файлу (`mcview_moveto_bottom`).
-        if self.active_text_viewer().is_some() {
-            self.viewer_step(
+        if !self.protocol_action && self.active_text_viewer().is_some() {
+            self.viewer_to_end(cx);
+            return;
+        }
+        let last = self.list(self.active).entries().len().saturating_sub(1);
+        self.active_list_mut().move_to(last);
+        cx.notify();
+    }
+
+    /// End простого переглядача: над файлом — спершу новий розмір, як
+    /// `mcview_update_filesize` у `mcview_moveto_bottom` (`move.c:243-253`,
+    /// R-94): лог, що росте, показується з новим кінцем, як у вигляді вікна
+    /// (`window_to_end`). Уміст цілком у пам'яті — без питання.
+    fn viewer_to_end(&mut self, cx: &mut Context<Self>) {
+        let to_end = |this: &mut Self, cx: &mut Context<Self>| {
+            this.viewer_step(
                 move |viewer| {
                     viewer.to_last_page();
                     viewer.search_from_end();
                 },
                 cx,
             );
+        };
+        let whole = self.active_text_viewer().is_none_or(mc_viewer::Viewer::is_whole);
+        let Some((id, origin, file, generation)) = (!whole).then(|| self.active_view_file()).flatten() else {
+            to_end(self, cx);
             return;
-        }
-        let last = self.list(self.active).entries().len().saturating_sub(1);
-        self.active_list_mut().move_to(last);
-        cx.notify();
+        };
+        let filter = self.file().is_some_and(|file| file.filter.is_some());
+        let probe = crate::viewerlink::on_view_file(self.quiet(), origin, file, |file| file.probe());
+        cx.spawn(async move |this, cx| {
+            let (probe, refound) = probe.await;
+            this.update(cx, |this, cx| {
+                if !this.viewer_current(id, generation, refound) {
+                    return;
+                }
+                let Some(viewer) = this.active_text_viewer_mut().filter(|viewer| viewer.id == id) else { return };
+                // Вивід фільтра росте подіями команди: менший розмір файла
+                // його не вкорочує.
+                if let Ok(probe) = probe {
+                    viewer.set_size(if filter { probe.size.max(viewer.size) } else { probe.size });
+                }
+                to_end(this, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn enter(&mut self, _: &Enter, _w: &mut Window, cx: &mut Context<Self>) {
@@ -472,7 +517,7 @@ impl McShell {
                 let path = entry.path();
                 // Великий файл із сервера чи хоста качається цілком — спершу
                 // питання.
-                if !matches!(path, mc_vfs::VfsPath::Archive { .. }) && entry.size > self.edit_threshold() {
+                if !matches!(path, mc_vfs::VfsPath::Archive { .. }) && self.too_large(entry.size) {
                     self.modals.show(crate::query::QueryDialog::new("Open", format!(
                             "File \"{}\" is {} MB.\nDownload it to open?",
                             entry.display_name(),
@@ -509,11 +554,11 @@ impl McShell {
             // `./ім'я`, як `do_enter_on_file_entry` (`panel.c:2916`): Run
             // стартує в каталозі панелі (SH-14.1). Файл з іншого каталогу
             // (панелізований список) — повним шляхом. Ім'я — `name_quote`, як
-            // у MC: без лапок (B-085).
+            // у MC: без лапок (B-085), з байтів (PF-3.2).
             let here = self.list(self.active).cwd.as_local().is_some_and(|cwd| path.parent() == Some(cwd));
             let command = match path.file_name() {
-                Some(name) if here => format!("./{}", mc_ext::macros::name_quote(&name.to_string_lossy())),
-                _ => mc_ext::macros::name_quote(&path.to_string_lossy()),
+                Some(name) if here => format!("./{}", mc_paths::shell::name_quote(name.as_encoded_bytes())),
+                _ => mc_paths::shell::name_quote(path.as_os_str().as_encoded_bytes()),
             };
             if self.conf.config().confirm.execute {
                 self.modals.show(crate::query::QueryDialog::new("mc", "Do you really want to execute?".into(), &["&Yes", "&No"], 0, false, move |this, answer, _, cx| {
@@ -552,10 +597,13 @@ impl McShell {
             let copy = mc_session::PultCopy::download(&name, place.clone(), &session).await?;
             Ok::<_, mc_vfs::VfsError>((std::rc::Rc::new(copy), writable))
         };
-        self.call_result(self.link_target(), crate::call::Call::action(), work, move |this, copied, cx| match copied {
-            Ok((copy, writable)) => this.open_desktop_copy(copy, writable, cx),
-            Err(err) => {
+        self.call_result(self.link_target(), crate::call::Call::action(), work, move |this, copied, cx| {
+            let copied = copied.or(|err| {
                 this.modals.message("Open", format!("Cannot open file\n{}\n{err}", path.display()));
+                crate::call::Handled::Shown
+            });
+            if let Some((copy, writable)) = copied {
+                this.open_desktop_copy(copy, writable, cx);
             }
         }, cx);
     }
@@ -568,8 +616,14 @@ impl McShell {
         let desktop = std::rc::Rc::new(DesktopCopy::new(copy.clone()));
         self.desktop_copies.push(desktop.clone());
         let opened = copy.path().fs_path().to_path_buf();
-        cx.background_spawn(async move { mc_ext::open::open(&opened) }).detach();
+        let opening = cx.background_spawn(async move { mc_ext::open::open(&opened) });
         let task = cx.spawn(async move |this, cx| {
+            // Програми нема — копію нікому тримати: геть разом з опитуванням,
+            // а не до кінця вікна (R-84).
+            if !opening.await {
+                this.update(cx, |this, _| this.desktop_copies.retain(|held| !std::rc::Rc::ptr_eq(held, &desktop))).ok();
+                return;
+            }
             if writable.await == mc_vfs::Writable::No {
                 return;
             }
@@ -586,7 +640,7 @@ impl McShell {
                 if now == seen {
                     continue;
                 }
-                seen = now;
+                let before = std::mem::replace(&mut seen, now);
                 // Той самий запис у місце, що й Save (OP-1.8); сесія відмовляє
                 // писати копію іншої сесії (EN-4.4).
                 let mut result = match desktop.write(&this, false, cx).await {
@@ -594,6 +648,13 @@ impl McShell {
                     Ok(None) => continue,
                     Ok(Some(result)) => result,
                 };
+                // Сесії тимчасово нема (обрив, переприв'язка) — це не відмова
+                // місця: зміна чекає зв'язку й іде наступним опитуванням (EN-4.4a,
+                // R-187).
+                if matches!(&result, Err(mc_vfs::VfsError::Io(text)) if text == crate::link::NOT_READY) {
+                    seen = before;
+                    continue;
+                }
                 // Місце змінили чи прибрали, відколи його прочитано, або
                 // вузол копії мертвий після переприв'язки — звірити нема з
                 // чим: переписати — лише за згодою людини, інакше копію
@@ -642,7 +703,15 @@ impl McShell {
     /// мертвий сервер не дав би вийти. Невдалі — лишено людині; повертає
     /// текст про них для повідомлення, `None` — усе на місці.
     pub(crate) fn flush_desktop_copies(&self, cx: &mut Context<Self>) -> impl std::future::Future<Output = Option<String>> + 'static + use<> {
-        let copies: Vec<_> = self.desktop_copies.iter().filter(|desktop| desktop.writable.get()).cloned().collect();
+        // Копії старої сесії (після переїзду) писати нікуди: інша сесія їх
+        // не пише (EN-4.4a). Змінена — лишається людині без спроби запису,
+        // а не скасовує вихід помилкою (quit-debts QD-2.2, R-132).
+        let session = self.quiet();
+        let mine = |desktop: &&std::rc::Rc<DesktopCopy>| session.as_ref().is_some_and(|session| desktop.copy.belongs_to(session));
+        for desktop in self.desktop_copies.iter().filter(|desktop| desktop.writable.get() && !mine(desktop)) {
+            desktop.keep_if_changed();
+        }
+        let copies: Vec<_> = self.desktop_copies.iter().filter(|desktop| desktop.writable.get() && mine(desktop)).cloned().collect();
         let this = cx.weak_entity();
         let mut cx = cx.to_async();
         async move {
@@ -706,6 +775,14 @@ impl DesktopCopy {
         Ok(self.write_locked(this, false, cx).await?.unwrap_or_else(|| Err(mc_vfs::VfsError::Io(format!("Cannot read {}", file.display())))))
     }
 
+    /// Копія змінилась відтоді, як її вміст востаннє дійшов на місце, — лишити
+    /// людині: прибирання кореня її не видалить.
+    pub(crate) fn keep_if_changed(&self) {
+        if modified(self.copy.path().fs_path()) != self.written.get() {
+            self.copy.keep();
+        }
+    }
+
     async fn write_locked(&self, this: &gpui::WeakEntity<McShell>, force: bool, cx: &mut gpui::AsyncApp) -> Result<Option<mc_vfs::VfsResult<()>>, ()> {
         let file = self.copy.path().fs_path();
         let now = modified(file);
@@ -748,11 +825,19 @@ impl McShell {
         self.navigate(self.active, crate::panelload::Nav::Load(target), cx);
     }
 
-    /// Ctrl+PgUp (`goto_parent_dir`, `panel.c:2266–2302`): у панелізованому
+    /// Ctl-PgUp (`goto_parent_dir`, `panel.c:2266–2302`): у панелізованому
     /// списку — у каталог запису під курсором, курсор на сам файл (R-31);
     /// інакше — у батьківський каталог.
     pub(crate) fn cd_parent(&mut self, _: &CdParent, _w: &mut Window, cx: &mut Context<Self>) {
         let list = self.list(self.active);
+        // `..` панелізованого списку — корінь панелізації, як `goto_parent_dir`,
+        // а не рівень над ним (R-209).
+        if list.panelized && list.selected().is_some_and(|entry| entry.is_parent) {
+            let root = list.cwd.clone();
+            self.navigate(self.active, crate::panelload::Nav::Load(root), cx);
+            cx.notify();
+            return;
+        }
         let found = list.panelized.then(|| list.selected().filter(|entry| !entry.is_parent).map(|entry| entry.path())).flatten();
         if let Some(path) = found
             && let Some(dir) = path.parent()
@@ -770,10 +855,20 @@ impl McShell {
         if self.mode(self.active.other()) != PanelMode::Listing {
             return;
         }
-        self.active = self.active.other();
-        // Інша панель — інший current dir (SL-9.1): бекенд Prompt іде за ним.
-        self.sync_shell_dir(cx);
+        self.set_active(self.active.other(), cx);
         cx.notify();
+    }
+
+    /// Активна панель — `side`, хоч би як її вибрали (Tab, миша, меню, Info
+    /// на іншій): інша панель — інший current dir (SL-9.1, SL-9.2), бекенд
+    /// Prompt іде за ним, а швидкий пошук закінчується (R-60).
+    pub(crate) fn set_active(&mut self, side: Side, cx: &mut Context<Self>) {
+        if self.active == side {
+            return;
+        }
+        self.active = side;
+        self.stop_search();
+        self.sync_shell_dir(cx);
     }
 
     /// `mark_file`: позначення, далі вниз, якщо ввімкнено `mark_moves_down`.
@@ -791,9 +886,9 @@ impl McShell {
         self.paint_and_move(true, window, cx);
     }
 
-    /// Shift+↑↓ — «фарба»: перший файл мазка вирішує, позначати чи знімати,
+    /// Sht-↑↓ — «фарба»: перший файл мазка вирішує, позначати чи знімати,
     /// і далі те саме з кожним наступним, а не перемикання кожного (як у MC).
-    /// Мазок — поки тримається Shift.
+    /// Мазок — поки тримається Sht.
     fn paint_and_move(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
         let list = self.list(self.active);
         let first = !list.is_marked(list.cursor);
@@ -1003,24 +1098,24 @@ impl McShell {
     }
 
     pub(crate) fn sort_by_name(&mut self, _: &SortByName, _w: &mut Window, cx: &mut Context<Self>) {
-        self.active_list_mut().set_sort_field(mc_panel::SortField::Name);
+        self.active_list_mut().set_sort_field_key(mc_panel::SortField::Name);
         cx.notify();
     }
 
     pub(crate) fn sort_by_ext(&mut self, _: &SortByExt, _w: &mut Window, cx: &mut Context<Self>) {
         self.active_list_mut()
-            .set_sort_field(mc_panel::SortField::Extension);
+            .set_sort_field_key(mc_panel::SortField::Extension);
         cx.notify();
     }
 
     pub(crate) fn sort_by_size(&mut self, _: &SortBySize, _w: &mut Window, cx: &mut Context<Self>) {
-        self.active_list_mut().set_sort_field(mc_panel::SortField::Size);
+        self.active_list_mut().set_sort_field_key(mc_panel::SortField::Size);
         cx.notify();
     }
 
     pub(crate) fn sort_by_mtime(&mut self, _: &SortByMTime, _w: &mut Window, cx: &mut Context<Self>) {
         self.active_list_mut()
-            .set_sort_field(mc_panel::SortField::MTime);
+            .set_sort_field_key(mc_panel::SortField::MTime);
         cx.notify();
     }
 
@@ -1028,7 +1123,12 @@ impl McShell {
         // `UP_RELOAD` знімає панелізацію — лише з поточної (`cmd.c:793`,
         // `UP_ONLY_CURRENT`): знахідки на іншій панелі лишаються.
         self.active_list_mut().panelized = false;
-        self.refresh_both(cx);
+        // Лише поточна панель, а сусідня — коли показує той самий каталог,
+        // як `reread_cmd` (R-292).
+        self.reload_panel(self.active, cx);
+        if self.list(self.active.other()).cwd == self.list(self.active).cwd {
+            self.reload_panel(self.active.other(), cx);
+        }
     }
 
     pub(crate) fn swap(&mut self, _: &Swap, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1047,14 +1147,14 @@ impl McShell {
         }
         // Активним лишається той самий каталог, а не той самий бік
         // (`layout.c:1287`, codeReview261006 #33). Швидкий пошук — бокові:
-        // на Ctrl+U він закінчується.
+        // на Ctl-u він закінчується.
         self.active = self.active.other();
         self.stop_search();
         cx.notify();
     }
 
     /// F-2.17: рахує у фоні, щоб панель на 100k записів не вішала вікно.
-    /// Ctrl+Space (`smart_dirsize_cmd`, `cmd.c:1207–1263`, R-32): на `..` чи
+    /// Ctl-Space (`smart_dirsize_cmd`, `cmd.c:1207–1263`, R-32): на `..` чи
     /// з позначеними каталогами — усі каталоги панелі (позначені, коли є);
     /// інакше — каталог під курсором, і з `mark_moves_down` — крок униз.
     pub(crate) fn dir_size(&mut self, _: &DirSize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1080,100 +1180,58 @@ impl McShell {
             cx.notify();
             return;
         }
+        // Рахунок уже йде: другий поруч не стартує (R-67). Рахунок — задача,
+        // яку тримає його заглушка: знята заглушка (Esc, зміна сесії) кидає
+        // і задачу, тож «рахунок іде» — це «заглушка відкрита» (R-80).
+        if self.session.dir_sizing.is_some_and(|ticket| self.modals.is_open(ticket)) {
+            return;
+        }
+        let Some(session) = self.quiet() else {
+            self.no_session(cx);
+            return;
+        };
+        // Задача з блоком «Directory scanning» і Abort, як `smart_dirsize_cmd`
+        // MC (`cmd.c:1236`, I-11.12): Esc кінчає рахунок, а пораховане вже лишається
+        // в панелі.
+        let scanning = |path: &mc_vfs::VfsPath| format!("Directory scanning: {}", path.display());
+        let notice = self.wait_notice(targets.first().map(scanning).unwrap_or_default(), cx);
+        // Блок каже, який каталог рахується зараз (R-75); лічильника всередині
+        // дерева нема — розмір приходить однією сумою (§26.1).
+        let title = notice.title();
+        let ticket = self.modals.wait_cancel(notice, Box::new(|_, cx| cx.notify()));
+        self.session.dir_sizing = Some(ticket);
         // Розміри — тій самій панелі; пішла в інший каталог — рахувати далі
         // нема для кого. Перечитування того самого каталогу не заважає:
         // розмір шукає свій запис за шляхом. Кожен розмір — у панель, щойно
-        // пораховано: наступний каталог — наступним викликом.
-        let panel = self.content_dir_target(self.active);
-        self.dir_size_next(panel, targets, cx);
-    }
-
-    fn dir_size_next(&mut self, panel: crate::targets::Target, mut targets: Vec<mc_vfs::VfsPath>, cx: &mut Context<Self>) {
-        if targets.is_empty() {
-            return;
-        }
-        let path = targets.remove(0);
-        let probe = path.clone();
-        self.call_result(panel.clone(), crate::call::Call::action(), move |host| async move { host.files().dir_size(&probe).await.unwrap_or(0) }, move |this, size, cx| {
-            // Вміст — хоч би на якому боці він тепер (Ctrl+U).
-            if let Some(side) = this.target_side(&panel) {
-                this.list_mut(side).set_dir_size(&path, size);
-                this.dir_size_next(panel, targets, cx);
+        // пораховано.
+        let panel = self.panel_in_target(self.active);
+        let work = cx.spawn(async move |this, cx| {
+            for path in targets {
+                title.set(scanning(&path));
+                let size = session.files().dir_size(&path).await.unwrap_or(0);
+                let further = this
+                    .update(cx, |this, cx| {
+                        let side = this.target_side(&panel)?;
+                        this.list_mut(side).set_dir_size(&path, size);
+                        cx.notify();
+                        Some(())
+                    })
+                    .ok()
+                    .flatten();
+                if further.is_none() {
+                    break;
+                }
             }
-        }, cx);
-    }
-
-    pub(crate) fn cd_quick(&mut self, _: &CdQuick, _w: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.list(self.active).cwd.display();
-        self.show_dialog(crate::field_dialogs::CdQuickDialog {
-            input: self.history_input(cwd, 50, "input"),
+            this.update(cx, |this, cx| {
+                // Задача дійшла до кінця: заглушка її відпускає, щоб зняття
+                // не кинуло задачу, що саме виконується.
+                this.modals.release_work(ticket);
+                this.dismiss(ticket, cx);
+                cx.notify();
+            })
+            .ok();
         });
-        cx.notify();
-    }
-
-    /// Доповнення шляху в діалозі Quick cd (I-11.10): рядок обгортається
-    /// в `cd <текст>` для bash, результат вставляється в поле діалогу.
-    pub(crate) fn complete_cd_field(
-        &mut self,
-        ticket: modals::Ticket,
-        text: String,
-        cursor: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let list = self.list(self.active);
-        let Some(dir) = list.cwd.as_local().map(std::path::Path::to_path_buf).filter(|_| list.cwd.is_local()) else {
-            return;
-        };
-        let cd_line = format!("cd {text}");
-        let cd_cursor = 3 + cursor;
-        let work = move |session: mc_session::Session| async move {
-            match session.runner() {
-                Some(runner) => Some(runner.complete(&cd_line, cd_cursor, &dir).await),
-                None => None,
-            }
-        };
-        // Застарілу відповідь відкидає звірка поля нижче, тож задачу не тримаємо.
-        let task = self.call_owned_in(self.link_target(), crate::call::Call::action(), work, move |this, found, _window, cx| {
-            let completion = match found {
-                Some(Ok(mut completion)) => {
-                    // bash бачив «cd », тому word_start включає «cd » (3 знаки);
-                    // поле діалогу не має «cd » — зсуваємо назад.
-                    completion.word_start = completion.word_start.saturating_sub(3);
-                    completion
-                }
-                // Parent не стартував — причина повідомленням (PT-4.7).
-                Some(Err(mc_vfs::VfsError::NotStarted(reason))) => {
-                    this.modals.error(reason);
-                    cx.notify();
-                    return;
-                }
-                _ => return,
-            };
-            let Some(input) = this.dialog_field(ticket) else { return };
-            if input.value() != text || input.cursor() != cursor {
-                return;
-            }
-            let candidates = &completion.candidates;
-            if candidates.is_empty() {
-                return;
-            }
-            if candidates.len() == 1 {
-                apply_cd_completion(input, &text, cursor, &completion, &candidates[0], true);
-            } else {
-                let common = candidates.iter().skip(1).fold(candidates[0].clone(), |acc, c| {
-                    acc.chars().zip(c.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect()
-                });
-                let current: String = text.chars().skip(completion.word_start).take(cursor.saturating_sub(completion.word_start)).collect();
-                if common.chars().count() > current.chars().count() {
-                    apply_cd_completion(input, &text, cursor, &completion, &common, false);
-                }
-            }
-            cx.notify();
-        }, window, cx);
-        if let Some(task) = task {
-            task.detach();
-        }
+        self.modals.hold_work(ticket, work);
     }
 
     pub(crate) fn history_prev(&mut self, _: &HistoryPrev, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1188,17 +1246,14 @@ impl McShell {
 
     /// `directory_history_list`: історія каталогів під верхнім краєм панелі.
     pub(crate) fn history(&mut self, _: &History, window: &mut Window, cx: &mut Context<Self>) {
-        let items: Vec<String> = self
-            .list(self.active)
-            .history()
-            .iter()
-            .map(|p| p.display())
-            .collect();
+        let dirs = self.list(self.active).history().to_vec();
+        let items: Vec<String> = dirs.iter().map(|p| p.display()).collect();
         let anchor = self.panel_origin(self.active, window);
-        // Історія каталогів: шляхи VFS у синтаксисі MC.
-        self.show_history("Directory history", crate::chooser::ChooserKeys::Plain, items, None, anchor, window, |this, end, chosen, _, cx| {
-            if let crate::chooser::ChooserEnd::Chosen(_) = end
-                && let Some(path) = mc_vfs::VfsPath::parse(&chosen)
+        // Історія каталогів: показ — синтаксис MC, вибір — сам шлях за номером,
+        // а не розбір показаного (PF-1.2, R-357).
+        self.show_history("Directory history", crate::chooser::ChooserKeys::Plain, items, None, anchor, window, move |this, end, _, _, cx| {
+            if let crate::chooser::ChooserEnd::Chosen(index) = end
+                && let Some(path) = dirs.get(index).cloned()
             {
                 this.navigate(this.active, crate::panelload::Nav::Load(path), cx);
             }
@@ -1221,9 +1276,8 @@ impl McShell {
     /// повторно — назад у Listing.
     pub(crate) fn set_other_mode(&mut self, mode: PanelMode, side: Option<Side>, cx: &mut Context<Self>) {
         if let Some(side) = side {
-            self.set_mode(side, mode);
-            if side == self.active && mode != PanelMode::Listing {
-                self.active = side.other();
+            if self.set_mode(side, mode) && side == self.active && mode != PanelMode::Listing {
+                self.set_active(side.other(), cx);
             }
             cx.notify();
             return;
@@ -1271,10 +1325,16 @@ impl McShell {
     /// Рядки Info запису `entry` з даними Opsbox `info` (`None` — Opsbox їх
     /// не дав).
     fn info_text(&self, entry: &mc_panel::FileEntry, info: Option<mc_session::PathInfo>, rows: usize, columns: usize) -> Vec<String> {
-        let owner = entry.user.clone().unwrap_or_else(|| self.host_facts().user_name(entry.uid));
-        let group = entry.group.clone().unwrap_or_else(|| self.host_facts().group_name(entry.gid));
-        // `i18n_adjust`: ширина «File: %s» і ще 2.
-        let fit = columns.saturating_sub("File: %s".len() + 2);
+        // Таблиці машини Opsbox — лише там, де номери ті самі (R-230).
+        let (owner, group) = self.owner_names(&entry.path(), entry.uid, entry.gid, entry.user.as_ref(), entry.group.as_ref());
+        // `i18n_adjust`: ширина «File: %s» і ще 2 — від повної ширини панелі
+        // з рамкою, як `w->cols` MC (`info.c:150`); `columns` — без рамки.
+        let fit = (columns + 2).saturating_sub("File: %s".len() + 2);
+        // Filesystem і Device — за місцем, що лишилось у рядку всередині
+        // рамки після підпису: MC на довгій точці монтування малює поверх
+        // правої рамки, а тут середнє обрізання не перекривається правим
+        // (R-154).
+        let fit_fs = columns.saturating_sub("  Filesystem: ".len());
         let mut lines = vec![format!(" File: {}", mc_text::truncate_middle(&entry.display_name(), fit))];
         let location = info.as_ref().map_or_else(|| format!("{:X}h", entry.inode), |info| format!("{:X}h:{:X}h", info.dev, info.ino));
         lines.push(format!("  Location:   {location}"));
@@ -1286,7 +1346,8 @@ impl McShell {
         if kind == libc::S_IFCHR || kind == libc::S_IFBLK {
             lines.push(format!("  Dev. type: major {}, minor {}", libc::major(entry.rdev), libc::minor(entry.rdev)));
         } else {
-            let mut size = format!("  Size:       {}", mc_panel::size_trunc_len(entry.size, 9, 0));
+            // Порахований Ctl-Space розмір каталогу — як у колонці розміру (R-211).
+            let mut size = format!("  Size:       {}", mc_panel::size_trunc_len(entry.dir_size.unwrap_or(entry.size), 9, 0));
             if let Some(info) = &info {
                 size.push_str(&format!(" ({} {})", info.blocks, if info.blocks == 1 { "block" } else { "blocks" }));
             }
@@ -1296,8 +1357,8 @@ impl McShell {
         lines.push(format!("  Modified:   {}", mc_panel::file_date(entry.mtime)));
         lines.push(format!("  Accessed:   {}", mc_panel::file_date(entry.atime)));
         let fs = info.as_ref().and_then(|info| info.fs.as_ref());
-        lines.push(format!("  Filesystem: {}", mc_text::truncate_middle(fs.map_or("", |fs| fs.mount_point.as_str()), fit)));
-        lines.push(format!("  Device:     {}", mc_text::truncate_middle(fs.map_or("", |fs| fs.device.as_str()), fit)));
+        lines.push(format!("  Filesystem: {}", mc_text::truncate_middle(fs.map_or("", |fs| fs.mount_point.as_str()), fit_fs)));
+        lines.push(format!("  Device:     {}", mc_text::truncate_middle(fs.map_or("", |fs| fs.device.as_str()), fit_fs)));
         lines.push(match fs {
             Some(fs) => format!("  Type:       {} ({:X}h)", fs.fs_type, fs.fs_dev),
             None => "  Type:       non-local vfs".to_string(),
@@ -1396,7 +1457,11 @@ impl McShell {
             && let Some(host) = self.quiet()
         {
             *self.session.quick_view_loading.borrow_mut() = Some(key.clone());
-            cx.spawn(async move |this, cx| {
+            // Читання — через 100 мс після останнього руху курсора, а
+            // попередній запит кидається разом зі своїм читанням (I-10.14,
+            // R-210): курсор, що пробігає список, не читає кожного файла.
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                 let view = quick_view_read(host, path, image, rows, columns)
                     .await
                     .unwrap_or_else(|err| QuickView::Lines(err.to_string().lines().map(|l| format!("  {l}")).collect()));
@@ -1408,26 +1473,34 @@ impl McShell {
                     }
                 })
                 .ok();
-            })
-            .detach();
+            });
+            *self.session.quick_view_task.borrow_mut() = Some(task);
+        }
+        // До відповіді — попередній показаний вміст, і новий стає одним
+        // кадром, як Info (DR-349, R-213); шлях — лише коли показаного нема.
+        if let Some((_, view)) = self.session.quick_view_cache.borrow().as_ref() {
+            return view.clone();
         }
         QuickView::Lines(vec![String::new(), format!("  {}", entry.path().display())])
     }
 
     /// Адресат позначок операції: активна панель у своєму каталозі, якщо
     /// джерела — її позначені записи.
-    pub(crate) fn marks_target(&self, targets: &[crate::operations::Target]) -> Option<crate::targets::Target> {
-        self.targets_are_marked(targets).then(|| self.content_dir_target(self.active))
+    pub(crate) fn marks_target(&self, targets: &[crate::operations::Target]) -> Option<crate::fsop::Marked> {
+        self.targets_are_marked(targets).then(|| crate::fsop::Marked { panel: self.panel_in_target(self.active), paths: targets.iter().map(|target| target.path.clone()).collect() })
     }
 
     /// Джерела операції — це позначені записи активної панелі, а не запис під
     /// курсором.
     pub(crate) fn targets_are_marked(&self, targets: &[crate::operations::Target]) -> bool {
         let list = self.list(self.active);
-        !list.marked.is_empty()
-            && targets.iter().all(|target| {
-                list.marked.iter().any(|index| list.entries().get(*index).is_some_and(|entry| entry.path() == target.path))
-            })
+        if list.marked.is_empty() {
+            return false;
+        }
+        // Множина шляхів позначених — раз, а не пара на кожне джерело:
+        // тисячі позначених інакше вішали вікно на старті операції (R-145).
+        let marked: std::collections::HashSet<mc_vfs::VfsPath> = list.marked.iter().filter_map(|index| list.entries().get(*index).map(|entry| entry.path())).collect();
+        targets.iter().all(|target| marked.contains(&target.path))
     }
 
     /// Після операції перечитуються обидві панелі: призначення теж змінилось.
@@ -1477,26 +1550,6 @@ impl McShell {
         }
     }
 
-}
-
-/// Вставка доповнення в поле діалогу Quick cd (I-11.10).
-fn apply_cd_completion(input: &mut Input, line: &str, cursor: usize, completion: &mc_session::run::Completion, text: &str, full: bool) {
-    let filenames = completion.filenames();
-    let mut inserted = if filenames && !completion.has("noquote") {
-        if completion.quote.is_empty() { mc_ext::macros::name_quote(text) } else { text.to_string() }
-    } else {
-        text.to_string()
-    };
-    if full && filenames && text.ends_with('/') && !inserted.ends_with('/') {
-        inserted.push('/');
-    }
-    let start = completion.word_start.min(cursor);
-    let quote_len = completion.quote.chars().count();
-    let prefix: String = line.chars().take(start + quote_len).collect();
-    let suffix: String = line.chars().skip(cursor).collect();
-    let value = format!("{prefix}{inserted}{suffix}");
-    let at = prefix.chars().count() + inserted.chars().count();
-    input.set_value_at(value, at);
 }
 
 /// Рядки екрана Code layer (ST-2.1): рядки вікна мінус strip.

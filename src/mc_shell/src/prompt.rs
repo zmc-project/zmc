@@ -12,14 +12,15 @@ pub(crate) struct Prompt {
     /// Історія — історія bash валізи (I-15.8).
     history: Vec<String>,
     history_pos: usize,
-    /// Набране до першого Alt+P: Alt+N за останнім записом повертає.
+    /// Набране до першого Alt-p: Alt-n за останнім записом повертає.
     typed: String,
-    /// Доповнення, що чекає вибору зі списку, і запит, що йде (SH-7.2).
-    completion: Option<(String, usize, mc_session::run::Completion)>,
+    /// Запит доповнення, що йде (SH-7.2). Доповнення, що чекає вибору,
+    /// несе продовження списку, а не поле (DC-1.9, R-128).
     completion_task: Option<gpui::Task<()>>,
     /// Enter над Parent shell, що чекає відповіді про повноту рядка (PT-4.8):
-    /// новий Enter кидає попередній, тож рядок не запускається двічі.
-    enter_task: Option<gpui::Task<()>>,
+    /// новий Enter кидає попередній, тож рядок не запускається двічі. Те
+    /// саме для Enter над Shell (`shell_enter`).
+    pub(crate) enter_task: Option<gpui::Task<()>>,
     /// Рядок і курсор після першого Tab без `complete_show_all`: другий Tab
     /// на тому самому рядку показує список (`input_complete`, DO_QUERY).
     completion_tabbed: Option<(String, usize)>,
@@ -27,20 +28,52 @@ pub(crate) struct Prompt {
     /// воно (Run, текст, secret).
     answer: Input,
     answer_key: Option<(u64, String, bool)>,
-    /// Стани рядка до правок — для Ctrl+_ (`undo` readline, B-120).
+    /// Стани рядка до правок — для Ctl-_ (`undo` readline, B-120).
     undo: Vec<(String, usize)>,
-    /// Останній Alt+.: запис історії, звідки вставлено слово, і де воно в
+    /// Останній Alt-.: запис історії, звідки вставлено слово, і де воно в
     /// рядку (початок і довжина в знаках) — повтор бере ранішу команду.
     yank_arg: Option<(usize, usize, usize)>,
-    /// Ctrl+R, що йде (`reverse-search-history`).
+    /// Ctl-r, що йде (`reverse-search-history`).
     search: Option<HistorySearch>,
     /// Набране наперед, уже поставлене на початок рядка: наступна подія
     /// `typeahead` (набране, поки Pult ще не знав про вільний Shell) стає
     /// після нього, а не перед ним (R-103).
     typeahead: String,
+    /// Остання вставка кількох рядків: рядок до неї і рядок після. Esc
+    /// повертає перший, поки рядок — другий (SH-7.8, R-122).
+    pasted: Option<((String, usize), String)>,
 }
 
-/// Пошук в історії Ctrl+R: що шукаємо, знайдений запис і рядок до пошуку.
+/// Рядок, який Prompt віддав Enter (SPEC prompt-commitment PC-1): власність
+/// Prompt, доки не прийде один із кінців — `Prompt::done` чи
+/// `Prompt::refused`. Створює лише `Prompt::give`.
+#[must_use = "відданий рядок мусить отримати кінець: Prompt::done чи Prompt::refused"]
+pub(crate) struct Given {
+    line: String,
+    ended: bool,
+}
+
+impl Given {
+    /// Рядок, як його набрано: так він іде bash.
+    pub(crate) fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// Рядок без пробілів по краях — для перевірок Pult (`exit`, `cd`).
+    pub(crate) fn trimmed(&self) -> &str {
+        self.line.trim()
+    }
+}
+
+impl Drop for Given {
+    fn drop(&mut self) {
+        if !self.ended {
+            log::warn!("prompt: відданий рядок зник без кінця: {:?}", self.line);
+        }
+    }
+}
+
+/// Пошук в історії Ctl-r: що шукаємо, знайдений запис і рядок до пошуку.
 struct HistorySearch {
     query: String,
     found: Option<usize>,
@@ -48,7 +81,7 @@ struct HistorySearch {
     saved: (String, usize),
 }
 
-/// Скільки станів рядка пам'ятає Ctrl+_.
+/// Скільки станів рядка пам'ятає Ctl-_.
 const UNDO_LIMIT: usize = 100;
 
 impl Default for Prompt {
@@ -58,7 +91,6 @@ impl Default for Prompt {
             history: Vec::new(),
             history_pos: 0,
             typed: String::new(),
-            completion: None,
             completion_task: None,
             enter_task: None,
             completion_tabbed: None,
@@ -68,6 +100,7 @@ impl Default for Prompt {
             yank_arg: None,
             search: None,
             typeahead: String::new(),
+            pasted: None,
         }
     }
 }
@@ -107,13 +140,21 @@ impl Prompt {
                     }
                     out.push('\n');
                 }
-                // Керуючі послідовності (стрілки, звіти миші) і керуючі знаки.
-                '\x1b' => {
-                    while chars.peek().is_some_and(|n| !n.is_ascii_alphabetic() && *n != '\x1b') {
+                // Керуючі послідовності за ECMA-48 (SL-5.8): CSI — байти
+                // параметрів і проміжні (0x20–0x3F), тоді один завершальний
+                // (0x40–0x7E): стрілки, `\e[3~`, межі вставки, послідовності
+                // мосту; SS3 і `ESC` + знак — ще один знак. Текст після них
+                // лишається.
+                '\x1b' => match chars.next() {
+                    Some('[') => {
+                        while chars.next_if(|n| ('\x20'..='\x3f').contains(n)).is_some() {}
+                        chars.next_if(|n| ('\x40'..='\x7e').contains(n));
+                    }
+                    Some('O') => {
                         chars.next();
                     }
-                    chars.next();
-                }
+                    _ => {}
+                },
                 c if c.is_control() => {}
                 c => out.push(c),
             }
@@ -151,7 +192,7 @@ impl Prompt {
         (self.line.value().to_string(), self.line.cursor())
     }
 
-    /// Рядок змінився — його попередній стан стає кроком Ctrl+_.
+    /// Рядок змінився — його попередній стан стає кроком Ctl-_.
     fn remember(&mut self, before: (String, usize)) {
         if before.0 != self.line.value() {
             self.undo.push(before);
@@ -161,8 +202,8 @@ impl Prompt {
         }
     }
 
-    /// Правка рядка readline (B-120): Ctrl+W, Ctrl+U, Ctrl+T, Alt+T,
-    /// Alt+U, Alt+L, Alt+C.
+    /// Правка рядка readline (B-120): Ctl-w, Ctl-u, Ctl-t, Alt-t,
+    /// Alt-u, Alt-l, Alt-c.
     pub(crate) fn readline(&mut self, op: mc_widget::Readline) {
         let before = self.snapshot();
         if self.line.readline(op) {
@@ -172,7 +213,13 @@ impl Prompt {
         self.yank_arg = None;
     }
 
-    /// Ctrl+_ (`undo`): рядок до останньої правки.
+    /// Ctl-_ (`undo`): рядок до останньої правки.
+    /// Є що відкотити: undo діє й на спорожнілому рядку, — інакше правку,
+    /// що його спорожнила, не повернути (DR-527).
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     fn undo(&mut self) {
         if let Some((value, cursor)) = self.undo.pop() {
             self.line.set_value_at(value, cursor);
@@ -181,7 +228,7 @@ impl Prompt {
         self.yank_arg = None;
     }
 
-    /// Alt+. (`yank-last-arg`): останнє слово попередньої команди на місце
+    /// Alt-. (`yank-last-arg`): останнє слово попередньої команди на місце
     /// курсора; повтор одразу після — слово ще ранішої замість вставленого.
     pub(crate) fn yank_last_arg(&mut self) {
         let cursor = self.line.cursor();
@@ -189,7 +236,7 @@ impl Prompt {
             Some((index, start, len)) if start + len == cursor => (index, start, len),
             _ => (self.history.len(), cursor, 0),
         };
-        let Some((index, word)) = (0..from).rev().find_map(|index| crate::histexpand::last_word(&self.history[index]).map(|word| (index, word))) else {
+        let Some((index, word)) = (0..from).rev().find_map(|index| last_word(&self.history[index]).map(|word| (index, word))) else {
             return;
         };
         let before = self.snapshot();
@@ -203,7 +250,7 @@ impl Prompt {
         self.yank_arg = Some((index, start, count));
     }
 
-    /// Ctrl+R: початок пошуку чи наступний, ранішій збіг.
+    /// Ctl-r: початок пошуку чи наступний, ранішій збіг.
     pub(crate) fn search_history(&mut self) {
         let from = match &self.search {
             Some(search) => search.found.unwrap_or(self.history.len()),
@@ -230,7 +277,7 @@ impl Prompt {
         }
     }
 
-    /// Пошук Ctrl+R на екрані: підпис і знайдений рядок.
+    /// Пошук Ctl-r на екрані: підпис і знайдений рядок.
     pub(crate) fn search_line(&self) -> Option<(String, String)> {
         let search = self.search.as_ref()?;
         let label = format!("({}reverse-i-search)`{}': ", if search.failed { "failed " } else { "" }, search.query);
@@ -247,7 +294,7 @@ impl Prompt {
         }
     }
 
-    /// Клавіша під час Ctrl+R. `Some(true)` — взята пошуком, `None` — пошук
+    /// Клавіша під час Ctl-r. `Some(true)` — взята пошуком, `None` — пошук
     /// прийнято, клавіша йде далі як звичайна.
     fn search_key(&mut self, keystroke: &gpui::Keystroke) -> Option<bool> {
         let search = self.search.as_mut()?;
@@ -286,23 +333,26 @@ impl Prompt {
     /// `command_insert` (`command.c:326`), F-6.7, F-6.10: ім'я екранується
     /// `name_quote`, як у MC (інакше файл із пробілом або `$` ламає
     /// команду), і стає на місце курсора; `extra_space` — пробіл після.
-    pub(crate) fn insert_name(&mut self, text: &str, extra_space: bool) {
-        if text.is_empty() {
+    /// Ім'я — байтами: байт не в UTF-8 доходить до bash тим самим (PF-3.2,
+    /// R-416).
+    pub(crate) fn insert_name(&mut self, name: &std::ffi::OsStr, extra_space: bool) {
+        if name.is_empty() {
             return;
         }
-        self.line.insert(&mc_ext::macros::name_quote(text));
+        self.search_accept();
+        self.line.insert(&mc_paths::shell::name_quote(name.as_encoded_bytes()));
         if extra_space {
             self.line.insert(" ");
         }
     }
 
-    /// Enter: рядок — команда, історія — на кінець.
-    /// Рядок забрано командою: Prompt порожній, позиція історії — за
-    /// останнім записом, як після Enter у readline. Так для будь-якого
-    /// бекенду: Run, Shell, перехоплений `cd`.
-    pub(crate) fn take_command(&mut self) -> Option<String> {
-        let line = self.line.value().trim().to_string();
-        if line.is_empty() {
+    /// Enter: рядок віддано бекенду (SPEC prompt-commitment PC-1.1). Prompt
+    /// порожній, позиція історії — за останнім записом, як після Enter у
+    /// readline. Рядок — як набраний (пробіл попереду — для `HISTCONTROL`
+    /// людини, R-56); кінець йому дає лише Prompt (`done`, `refused`).
+    pub(crate) fn give(&mut self) -> Option<Given> {
+        let line = self.line.value().to_string();
+        if line.trim().is_empty() {
             return None;
         }
         self.completion_task = None;
@@ -310,7 +360,35 @@ impl Prompt {
         self.line.set_value("");
         self.undo.clear();
         self.yank_arg = None;
-        Some(line)
+        Some(Given { line, ended: false })
+    }
+
+    /// Відданий рядок виконано чи взято функцією каталогу (PC-1.2).
+    pub(crate) fn done(&mut self, mut given: Given) {
+        given.ended = true;
+    }
+
+    /// Відданий рядок не виконано (PC-1.2): знову в полі, якщо поле
+    /// порожнє, — нового набраного він не затирає.
+    pub(crate) fn refused(&mut self, mut given: Given) {
+        given.ended = true;
+        if self.line.value().is_empty() {
+            let line = std::mem::take(&mut given.line);
+            let at = line.chars().count();
+            self.line.set_value_at(line, at);
+        }
+    }
+
+    /// Ctl-c у Prompt без позначеного (DR-451): набраний рядок відкинуто,
+    /// як у bash, — без історії й без сигналу: бекенд вільний, переривати
+    /// нічого.
+    pub(crate) fn interrupt(&mut self) {
+        self.search = None;
+        self.completion_task = None;
+        self.history_pos = self.history.len();
+        self.line.set_value("");
+        self.undo.clear();
+        self.yank_arg = None;
     }
 
     /// Історія bash прийшла з Opsbox: поки людина гортає історію, позиція
@@ -330,7 +408,7 @@ impl Prompt {
             return;
         }
         // Набране — у пам'ять перед першим кроком назад, як MC кладе його в
-        // історію (`input.c:600`); Alt+N за останнім записом його повертає
+        // історію (`input.c:600`); Alt-n за останнім записом його повертає
         // (codeReview261006 WGF #79).
         if self.history_pos >= self.history.len() {
             self.typed = self.line.value().to_string();
@@ -404,7 +482,6 @@ impl Prompt {
     /// Скидання сесії (EN-11.4): доповнення й питання знімаються, рядок і
     /// історія лишаються.
     pub(crate) fn session_reset(&mut self) {
-        self.completion = None;
         self.completion_task = None;
         self.answer_key = None;
         self.answer = Input::new("", 200);
@@ -417,44 +494,113 @@ impl Prompt {
     }
 
     /// Esc прибирає вставку кількох рядків (SH-7.8).
+    /// Esc, поки доповнення рахується (SH-7.4): запит — геть, клавіша
+    /// взята; відповідь, що прийде, застосовувати нікому.
+    pub(crate) fn escape_completion(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        keystroke.key == "escape" && keystroke.modifiers == gpui::Modifiers::none() && self.completion_task.take().is_some()
+    }
+
+    /// Вставка в рядок; кілька рядків — запам'ятати, як було до неї (SH-7.8).
+    pub(crate) fn paste(&mut self, text: &str) {
+        let before = self.snapshot();
+        self.line.paste(text);
+        let after = self.line.value().to_string();
+        let multiline = after.matches('\n').count() > before.0.matches('\n').count();
+        self.pasted = multiline.then(|| (before.clone(), after));
+        self.remember(before);
+    }
+
+    /// Esc прибирає вставку кількох рядків (SH-7.8): рядок — як до неї,
+    /// кроком Ctl-_. Перевід рядка, що прийшов не вставкою (продовження
+    /// неповної команди, запис історії), і вставку, після якої рядок
+    /// правили, Esc не чіпає (R-122).
     pub(crate) fn escape_paste(&mut self, keystroke: &gpui::Keystroke) -> bool {
-        if keystroke.key != "escape" || !self.line.value().contains('\n') {
+        if keystroke.key != "escape" {
             return false;
         }
-        self.line.set_value("");
+        let Some((before, after)) = self.pasted.take() else { return false };
+        if self.line.value() != after {
+            return false;
+        }
+        let now = self.snapshot();
+        self.line.set_value_at(before.0, before.1);
+        self.remember(now);
         true
     }
 
     /// I-15.3: друковані символи належать рядку, стрілки — панелі; рядок бере
-    /// лише те, що він вставить, і команди `[input]` з Ctrl і Alt, яких
-    /// панель не бере. Набраний рядок бере ще Ctrl+← / Ctrl+→ (`WordLeft`,
+    /// лише те, що він вставить, і команди `[input]` з Ctl і Alt, яких
+    /// панель не бере. Набраний рядок бере ще Ctl-← / Ctl-→ (`WordLeft`,
     /// `WordRight` `[input]` MC) і Home / End (SH-7.10). Подальший набір
     /// скасовує доповнення (SH-7.4).
     pub(crate) fn command_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
         if let Some(taken) = self.search_key(keystroke) {
             return taken;
         }
-        // Клавіші readline (B-120): тут — ті, яких не взяв keymap (Main log,
-        // і Ctrl+W, Ctrl+_ під Panels); зайняті під Panels клавіші MC доходять
-        // сюди діями `Prompt*`, лише коли в рядку щось набрано.
-        if let Some(op) = readline_key(keystroke) {
-            match op {
-                PromptOp::Edit(op) => self.readline(op),
-                PromptOp::Undo => self.undo(),
-                PromptOp::YankLastArg => self.yank_last_arg(),
-                PromptOp::Search => self.search_history(),
-            }
-            return true;
-        }
+        // Клавіші readline — лише команди `Prompt*` keymap (DR-527): чого
+        // keymap не дав, того Prompt не знає.
         let printable = keystroke.key_char.as_deref().is_some_and(|c| c.chars().count() == 1 && !c.chars().next().is_some_and(char::is_control));
         let m = &keystroke.modifiers;
-        let input_command = (m.control || m.alt) && !m.shift && matches!(keystroke.key.as_str(), "a" | "e" | "b" | "f" | "h" | "d" | "k" | "y" | "backspace") && !(m.control && m.alt);
         let plain = !m.control && !m.alt && !m.shift && !m.platform;
+        // Sht з ←/→, Ctl-Sht з ←/→, Sht з Home/End — позначення
+        // набраного (`[input]` MC, B-189); панель цих клавіш не має.
+        let marking = m.shift && !m.alt && !m.platform && (matches!(keystroke.key.as_str(), "left" | "right") || (!m.control && matches!(keystroke.key.as_str(), "home" | "end")));
         let typed_motion = !self.is_empty()
-            && ((m.control && !m.alt && !m.shift && matches!(keystroke.key.as_str(), "left" | "right")) || (plain && matches!(keystroke.key.as_str(), "home" | "end")));
-        let editing = matches!(keystroke.key.as_str(), "backspace" | "delete") || input_command || typed_motion || (printable && !m.control && !m.alt && !m.platform);
+            && ((m.control && !m.alt && !m.shift && matches!(keystroke.key.as_str(), "left" | "right")) || (plain && matches!(keystroke.key.as_str(), "home" | "end")) || marking);
+        // Клавіша, яку має `[input]` keymap, — лише його команда і лише над
+        // набраним рядком; на порожньому вона панелі (I-6.17, SPEC key-place
+        // KP-5.1).
+        if mc_widget::input_command(keystroke).is_some() {
+            return !self.is_empty() && self.typed_key(keystroke);
+        }
+        let editing = matches!(keystroke.key.as_str(), "backspace" | "delete") || typed_motion || (printable && !m.control && !m.alt && !m.platform);
         editing && self.typed_key(keystroke)
     }
+}
+
+/// Останнє слово запису історії — для Alt-. (`yank-last-arg`, SPEC
+/// prompt-commitment PC-4.5): клавіша readline, а не розширення історії.
+fn last_word(line: &str) -> Option<String> {
+    words(line).pop()
+}
+
+/// Слова запису історії, як їх ділить readline: пробіли поза лапками.
+fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        if escaped {
+            word.push(c);
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') if quote != Some('\'') => {
+                escaped = true;
+                word.push(c);
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.push(c);
+            }
+            (Some(q), c) if c == q => {
+                quote = None;
+                word.push(c);
+            }
+            (None, c) if c.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
 }
 
 /// Дія readline Prompt.
@@ -465,42 +611,23 @@ enum PromptOp {
     Search,
 }
 
-/// Клавіша readline (B-120): Ctrl+W, Ctrl+U, Ctrl+T, Alt+T, Alt+U, Alt+L,
-/// Alt+C, Ctrl+_, Alt+., Ctrl+R.
-fn readline_key(keystroke: &gpui::Keystroke) -> Option<PromptOp> {
-    use mc_widget::Readline as R;
-    let m = &keystroke.modifiers;
-    if m.platform {
-        return None;
-    }
-    Some(match (m.control, m.alt, m.shift, keystroke.key.as_str()) {
-        (true, false, false, "w") => PromptOp::Edit(R::UnixWordRubout),
-        (true, false, false, "u") => PromptOp::Edit(R::UnixLineDiscard),
-        (true, false, false, "t") => PromptOp::Edit(R::TransposeChars),
-        (false, true, false, "t") => PromptOp::Edit(R::TransposeWords),
-        (false, true, false, "u") => PromptOp::Edit(R::UpcaseWord),
-        (false, true, false, "l") => PromptOp::Edit(R::DowncaseWord),
-        (false, true, false, "c") => PromptOp::Edit(R::CapitalizeWord),
-        // Ctrl+_ — це Ctrl+Shift+-: як прийде, залежить від розкладки.
-        (true, false, _, "_") | (true, false, true, "-") => PromptOp::Undo,
-        (false, true, false, ".") => PromptOp::YankLastArg,
-        (true, false, false, "r") => PromptOp::Search,
-        _ => return None,
-    })
-}
-
 impl McShell {
     /// Клавіша readline (B-120, SL-5.10). Під Panels її займає команда MC:
-    /// діє, лише коли в Prompt щось набрано (чи йде Ctrl+R), як Tab, інакше —
+    /// діє, лише коли в Prompt щось набрано (чи йде Ctl-r), як Tab, інакше —
     /// команда MC тієї самої клавіші (SH-7.11). У Runs і на screen Shell
     /// команд MC на ній нема: там — як рядок bash у subshell MC, і на
-    /// порожньому рядку теж (Ctrl+R — пошук в історії, R-20).
+    /// порожньому рядку теж (Ctl-r — пошук в історії, R-20).
     fn prompt_readline(&mut self, op: PromptOp, cx: &mut Context<Self>) {
         let layer = self.input_layer();
-        let empty = self.prompt.is_empty() && self.prompt.search.is_none();
-        if !layer.prompt() || (empty && layer.screen() == Some(crate::input::InputLayer::Panels)) {
+        let empty = self.prompt.is_empty() && self.prompt.search.is_none() && !(matches!(op, PromptOp::Undo) && self.prompt.can_undo());
+        if !self.prompt_writable() || (empty && layer.screen() == Some(crate::input::InputLayer::Panels)) {
             cx.propagate();
             return;
+        }
+        // Посеред Ctl-r інша клавіша приймає пошук і діє над знайденим
+        // рядком, як у bash (SL-5.10, `search_key`).
+        if !matches!(op, PromptOp::Search) {
+            self.prompt.search_accept();
         }
         match op {
             PromptOp::Edit(op) => self.prompt.readline(op),
@@ -516,14 +643,14 @@ impl McShell {
     /// Lynx-like `cd`); ←/→ відмова ще й тоді, коли панель у кілька колонок,
     /// — як у MC, де колонки рухаються раніше за командний рядок. У Runs і на
     /// screen Shell господареві ці клавіші не потрібні — Prompt бере їх
-    /// завжди, тож вони не провалюються до bash. Посеред Ctrl+R — пошук
+    /// завжди, тож вони не провалюються до bash. Посеред Ctl-r — пошук
     /// прийнято, далі рух, як у bash (`search_key`).
     pub(crate) fn prompt_motion(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let layer = self.input_layer();
         let empty = self.prompt.is_empty() && self.prompt.search.is_none();
         let panels = layer.screen() == Some(crate::input::InputLayer::Panels);
         let columns = matches!(key, "left" | "right") && panels && self.panels_take_arrows(window);
-        if !layer.prompt() || (panels && empty) || columns {
+        if !self.prompt_writable() || (panels && empty) || columns {
             cx.propagate();
             return;
         }
@@ -536,6 +663,14 @@ impl McShell {
 
     pub(crate) fn prompt_kill_line(&mut self, _: &PromptKillLine, _: &mut Window, cx: &mut Context<Self>) {
         self.prompt_readline(PromptOp::Edit(mc_widget::Readline::UnixLineDiscard), cx);
+    }
+
+    pub(crate) fn prompt_word_rubout(&mut self, _: &crate::PromptWordRubout, _: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_readline(PromptOp::Edit(mc_widget::Readline::UnixWordRubout), cx);
+    }
+
+    pub(crate) fn prompt_undo(&mut self, _: &crate::PromptUndo, _: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_readline(PromptOp::Undo, cx);
     }
 
     pub(crate) fn prompt_history_search(&mut self, _: &PromptHistorySearch, _: &mut Window, cx: &mut Context<Self>) {
@@ -579,7 +714,7 @@ impl McShell {
             cx.propagate();
             return;
         }
-        // Enter посеред Ctrl+R виконує знайдене, як у bash.
+        // Enter посеред Ctl-r виконує знайдене, як у bash.
         self.prompt.search_accept();
         // Бекенд Prompt — Shell: у порядку MC (`command.c:189–211`) — спершу
         // перехоплення простого `cd` (функція каталогу, не в історію, SL-9.4),
@@ -591,37 +726,26 @@ impl McShell {
             // bash не зробить, чи очевидно простий (SL-9.4); решта йде мостом,
             // а каталог прийде подією запрошення (SL-9.5).
             if self.pult_takes_shell_cd(&line) && self.prompt_cd(&line, cx) {
-                self.prompt.take_command();
-            } else if self.here_dir().is_some() {
+                if let Some(given) = self.prompt.give() {
+                    self.prompt.done(given);
+                }
+            } else if self.prompt_at() != Some(crate::shelllayer::PromptAt::Panels) || self.here_dir().is_some() {
+                // Нелокальна панель відмовляє лише рядку під Panels: на screen
+                // Shell рядок — у bash, де людина його й набрала (R-55).
                 self.shell_enter(id, cx);
             }
             cx.notify();
             return;
         }
-        // Розширення історії (`!!`, `!$`, `^старе^нове`) — до запуску:
-        // Run іде неінтерактивним bash, де воно вимкнене (B-120, DR-269).
-        match crate::histexpand::expand(self.prompt.line.value(), &self.prompt.history) {
-            // `:p` — лише показати розширений рядок, як у bash, без запуску.
-            Ok(Some(expanded)) if expanded.print => {
-                self.prompt.line.set_value(expanded.line);
-                cx.notify();
-                return;
-            }
-            Ok(Some(expanded)) => self.prompt.line.set_value(expanded.line),
-            Ok(None) => {}
-            Err(err) => {
-                self.modals.error(err);
-                cx.notify();
-                return;
-            }
-        }
-        // Повноту рядка каже Parent shell (SL-5.4, SL-5.6, PT-4.8): неповний
-        // лишається в Prompt з переводом рядка, як у Shell. Parent не
-        // стартував чи не відповів — Enter іде далі, і Run покаже ту саму
-        // причину.
+        // Рядок розбирає bash Parent shell (SPEC prompt-commitment PC-4.3):
+        // розширення історії (`!!`, `!$`, `^старе^нове`) і повноту (SL-5.4,
+        // SL-5.6, PT-4.8). Неповний лишається в Prompt нерозширеним, з
+        // переводом рядка: розширення — один раз, над повним рядком (R-482).
+        // Parent не стартував чи не відповів — Enter іде далі з рядком як є, і
+        // запуск Run покаже причину й поверне рядок (PC-1.3).
         let line = self.prompt.line.value().to_string();
         let Some(parse) = self.quiet().and_then(|session| session.runner()).map(|runner| runner.parse(&line)) else {
-            self.prompt_take_run(cx);
+            self.prompt_take_run(None, cx);
             return;
         };
         // Доповнення, що рахує, Enter не чекає: задача кидається, а з нею й
@@ -629,40 +753,57 @@ impl McShell {
         self.prompt.completion_task = None;
         let link = self.link_target();
         self.prompt.enter_task = Some(cx.spawn(async move |this, cx| {
-            let complete = parse.await;
+            let parsed = parse.await;
             this.update(cx, |this, cx| {
                 // Рядок змінився, поки чекали, — Enter був для іншого тексту.
                 if !this.still(&link) || this.prompt.line.value() != line {
                     return;
                 }
-                if let Ok(false) = complete {
-                    let at = this.prompt.line.cursor();
-                    this.prompt.line.set_value_at(format!("{line}\n"), at + 1);
-                    cx.notify();
-                    return;
+                use mc_session::run::Parsed;
+                match parsed {
+                    // Курсор — у кінець, після переводу: рядок продовжується
+                    // з нового рядка, як у bash, хоч би Enter був посередині.
+                    Ok(Parsed::Incomplete(_)) => {
+                        let at = line.chars().count() + 1;
+                        this.prompt.line.set_value_at(format!("{line}\n"), at);
+                    }
+                    // `:p` — лише показати розширений рядок, як у bash.
+                    Ok(Parsed::Print(expanded)) => this.prompt.line.set_value(expanded),
+                    // Помилка розширення — повідомлення bash, рядок лишається.
+                    Ok(Parsed::Failed(text)) => {
+                        this.modals.error(text);
+                    }
+                    Ok(Parsed::Complete(expanded)) => this.prompt_take_run(Some(expanded), cx),
+                    Err(_) => this.prompt_take_run(None, cx),
                 }
-                this.prompt_take_run(cx);
+                cx.notify();
             })
             .ok();
         }));
     }
 
     /// Enter над Parent shell з повним рядком: `exit`, простий `cd` чи Run.
-    fn prompt_take_run(&mut self, cx: &mut Context<Self>) {
-        let Some(line) = self.prompt.take_command() else { return };
+    /// `expanded` — рядок після розширення історії: віддається він.
+    fn prompt_take_run(&mut self, expanded: Option<String>, cx: &mut Context<Self>) {
+        if let Some(expanded) = expanded.filter(|expanded| expanded != self.prompt.line.value()) {
+            self.prompt.line.set_value(expanded);
+        }
+        let Some(given) = self.prompt.give() else { return };
         // `exit` і `logout` у Parent shell закривають Runs (SL-5.9, SL-10.2);
         // у Shell вони — звичайні команди мостом.
-        if is_exit(&line) {
+        if is_exit(given.trimmed()) {
+            self.prompt.done(given);
             self.close_runs_screen(cx);
             return;
         }
         // Перехоплений `cd` в історію не йде (SL-9.4).
+        let line = given.trimmed().to_string();
         if self.prompt_cd(&line, cx) {
+            self.prompt.done(given);
             return;
         }
-        if !self.run_prompt(&line, cx) {
-            self.prompt.line.set_value(&line);
-        }
+        // Run: кінець рядка — за відповіддю запуску (PC-1.3).
+        self.run_prompt(given, cx);
         cx.notify();
     }
 
@@ -674,17 +815,10 @@ impl McShell {
         let Some(rest) = cd_argument(line).filter(|_| !has_unquoted_metacharacters(line)) else {
             return false;
         };
-        // `cd.c:91`: `str_shell_unescape` — вставлене Alt+Enter `My\ Docs`
-        // і набране в лапках ведуть у той самий каталог.
-        let target = mc_ext::shell_unescape(rest.trim());
-        let values: Vec<(String, String)> = variable_names(&target)
-            .into_iter()
-            .map(|name| {
-                let value = self.host_var(&name).unwrap_or_default();
-                (name, value)
-            })
-            .collect();
-        self.cd_to(&expand_variables(&target, &values), cx);
+        // Лапки, `\`, `~` і змінні — один прохід `cd_word` (PC-5.1): вставлене
+        // Alt-Enter `My\ Docs` і набране в лапках ведуть у той самий каталог,
+        // а `\$` лишається знаком.
+        self.cd_to(rest, cx);
         true
     }
 
@@ -693,16 +827,52 @@ impl McShell {
     /// бере Pult за правилом MC (`command.c:189`). З решти Pult бере лише
     /// очевидно простий рядок, якому не треба розбору shell; усе інше — лапки,
     /// `\`, змінні, `!`, шаблони, кілька слів — виконує bash сам.
+    ///
+    /// Відносне слово при заданому `CDPATH` bash шукає спершу там, а не в
+    /// каталозі панелі, — такий рядок теж виконує bash (R-146).
     fn pult_takes_shell_cd(&self, line: &str) -> bool {
         let Some(arg) = cd_argument(line).map(str::trim) else { return false };
-        !self.list(self.active).cwd.is_local() || crate::paths::is_address(arg) || is_plain_cd_word(arg)
+        if self.list(self.active).cwd.command_dir().is_none() || crate::paths::is_address(arg) {
+            return true;
+        }
+        is_plain_cd_word(arg) && !(cdpath_applies(arg) && self.host_var("CDPATH").is_some_and(|cdpath| !cdpath.is_empty()))
     }
 
-    pub(crate) fn cd_to(&mut self, target: &str, cx: &mut Context<Self>) {
+    /// Рядок `cd`, набраний людиною (Prompt, Quick cd), — у панель: розкрито
+    /// один раз (`paths::cd_word`, SPEC prompt-commitment PC-5.1), далі —
+    /// адреса без повторного розкриття. `~` без відомої домівки — помилка, а
+    /// не каталог `~` (PF-2.5).
+    pub(crate) fn cd_to(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let home = self.host_facts().home();
+        match crate::paths::cd_word(typed, home.as_deref(), &|name| self.host_var(name)) {
+            Some(target) => self.cd_address(&target, cx),
+            None => {
+                self.modals.error(format!("Cannot change directory to\n{}", typed.trim()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Збережене місце (hotlist, список VFS) — у панель; `None` — місця не
+    /// вийшло, `shown` — як його назвати людині.
+    pub(crate) fn cd_place(&mut self, path: Option<mc_vfs::VfsPath>, shown: &str, cx: &mut Context<Self>) {
+        let failure = format!("Cannot change directory to\n{shown}");
+        match path {
+            Some(path) => self.navigate(self.active, crate::panelload::Nav::Cd(path, failure), cx),
+            None => {
+                self.modals.error(failure);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Адреса, набрана людиною, — у панель: один каскад «сервер → `-` →
+    /// шлях» для Prompt і Quick cd (archReview261122 П2, `UserAddress`).
+    pub(crate) fn cd_address(&mut self, target: &str, cx: &mut Context<Self>) {
         // `cd sftp://…` — сервер SFTP (`vfs_path_from_str`), `cd ops://…` —
         // хост з Opsbox.
         if crate::sftp::remote_link(target) {
-            self.sftp_cd(self.active, target, cx);
+            self.sftp_cd(self.active, target, None, cx);
             return;
         }
         // `cd -` — попередній каталог панелі (`panel.c:3367`, I-9.4 `lwd`).
@@ -720,7 +890,7 @@ impl McShell {
             // Відносно каталогу панелі — і в архіві, і на сервері; шлях VFS у
             // синтаксисі MC (`sub/a.tar/utar://x`, `~/d.md/md://01 A`) — теж:
             // файл архіву чи документа розгортається, як звичайний шлях.
-            match self.resolve_in_panel(target, self.active, crate::paths::Absolute::Local) {
+            match self.resolve_word_in_panel(target, self.active) {
                 Ok(path) => path,
                 Err(bad) => {
                     self.modals.error(bad.to_string());
@@ -729,15 +899,39 @@ impl McShell {
                 }
             }
         };
-        // Чи це каталог, скаже Opsbox, читаючи його.
+        // Чи це каталог, скаже Opsbox, читаючи його. Відносний шлях, що не
+        // відкрився, шукається ще в каталогах `CDPATH` хоста, як `cd_to` MC
+        // (`cd.c:280`, R-146), — за розгорнутим шляхом (R-479).
         let failure = format!("Cannot change directory to\n{}", path.display());
-        self.navigate(self.active, crate::panelload::Nav::Cd(path, failure), cx);
+        let mut paths = vec![path];
+        if !target.is_empty() && !std::path::Path::new(target).is_absolute() && !crate::paths::is_address(target) {
+            let cdpath = self.host_var("CDPATH").unwrap_or_default();
+            for base in cdpath.split(':').filter(|base| !base.is_empty()) {
+                if let Ok(path) = self.resolve_word_in_panel(&format!("{}/{target}", base.trim_end_matches('/')), self.active) {
+                    paths.push(path);
+                }
+            }
+        }
+        self.navigate(self.active, crate::panelload::Nav::CdSearch(paths, failure), cx);
         cx.notify();
     }
 
-    /// Ім'я — у Prompt ([`Prompt::insert_name`]).
-    pub(crate) fn put_into_prompt(&mut self, text: &str, extra_space: bool, cx: &mut Context<Self>) {
-        self.prompt.insert_name(text, extra_space);
+    /// Чи може команда писати в рядок Prompt (SPEC prompt-commitment
+    /// PC-2.1): Prompt бере набір, а питання програми на його місці нема —
+    /// питання володіє клавішами набору (DC-3.3, R-34).
+    pub(crate) fn prompt_writable(&self) -> bool {
+        let layer = self.input_layer();
+        layer.prompt() && !layer.question()
+    }
+
+    /// Ім'я — у Prompt ([`Prompt::insert_name`]); під питанням програми — у
+    /// відповідь текстом, як вставка (PC-2.2, EN-11.3).
+    pub(crate) fn put_into_prompt(&mut self, name: &std::ffi::OsStr, extra_space: bool, cx: &mut Context<Self>) {
+        if self.input_layer().question() {
+            self.prompt.answer_mut().insert(&name.to_string_lossy());
+        } else {
+            self.prompt.insert_name(name, extra_space);
+        }
         cx.notify();
     }
 
@@ -745,9 +939,9 @@ impl McShell {
     /// кінці, без пробілу. `~` в екранованому шляху shell не розгорнув би.
     fn put_panel_path(&mut self, side: Side, cx: &mut Context<Self>) {
         let list = self.list(side);
-        let mut path = list.cwd.display();
-        if !path.ends_with('/') {
-            path.push('/');
+        let mut path = list.cwd.to_os_string();
+        if !path.as_encoded_bytes().ends_with(b"/") {
+            path.push("/");
         }
         self.put_into_prompt(&path, false, cx);
     }
@@ -759,7 +953,7 @@ impl McShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(entry) = self.list(self.active).selected() {
-            let name = entry.display_name();
+            let name = entry.name.clone();
             self.put_into_prompt(&name, true, cx);
         }
     }
@@ -771,7 +965,7 @@ impl McShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(entry) = self.list(self.active).selected() {
-            let path = entry.path().display();
+            let path = entry.path().to_os_string();
             self.put_into_prompt(&path, true, cx);
         }
     }
@@ -795,25 +989,27 @@ impl McShell {
         }
     }
 
-    /// Імена для Ctrl+X T / Ctrl+X Ctrl+T (`put_tagged`, `filemanager.c:759`):
+    /// Імена для Ctl-x t / Ctl-x Ctl-t (`put_tagged`, `filemanager.c:759`):
     /// позначені, а без них — запис під курсором. Панель не в режимі списку
     /// (Info, Quick view) — нічого: її списку не видно (`filemanager.c:790`).
-    pub(crate) fn tagged_names(&self, side: Side) -> Vec<String> {
+    pub(crate) fn tagged_names(&self, side: Side) -> Vec<std::ffi::OsString> {
         if self.mode(side) != crate::PanelMode::Listing {
             return Vec::new();
         }
         let list = self.list(side);
         if list.marked.is_empty() {
-            return list.selected().filter(|e| !e.is_parent).map(|e| e.display_name()).into_iter().collect();
+            return list.selected().filter(|e| !e.is_parent).map(|e| e.name.clone()).into_iter().collect();
         }
         let mut marked: Vec<usize> = list.marked.iter().copied().collect();
         marked.sort_unstable();
-        marked.into_iter().filter_map(|i| list.entries().get(i)).map(|e| e.display_name()).collect()
+        marked.into_iter().filter_map(|i| list.entries().get(i)).map(|e| e.name.clone()).collect()
     }
 
-    /// Tab, Alt+Tab, Esc Tab у Prompt (SH-7.2): варіанти дає bash. Порожній
+    /// Tab, Alt-Tab, Esc Tab у Prompt (SH-7.2): варіанти дає bash. Порожній
     /// Prompt — клавіша далі, панелям (Tab перемикає панелі, як у MC).
     pub(crate) fn complete(&mut self, _: &Complete, window: &mut Window, cx: &mut Context<Self>) {
+        // Tab посеред Ctl-r приймає пошук і доповнює знайдений рядок.
+        self.prompt.search_accept();
         if self.prompt.line.value().trim().is_empty() {
             cx.propagate();
             return;
@@ -824,36 +1020,36 @@ impl McShell {
             return;
         }
         let list = self.list(self.active);
-        let Some(dir) = list.cwd.as_local().map(std::path::Path::to_path_buf).filter(|_| list.cwd.is_local()) else {
+        let Some(dir) = list.cwd.command_dir().map(std::path::Path::to_path_buf) else {
             return;
         };
         let line = self.prompt.line.value().to_string();
         let cursor = self.prompt.line.cursor();
         let asked = line.clone();
+        // Runner ще не стартував — доповнення нема.
         let work = move |session: mc_session::Session| async move {
             match session.runner() {
-                Some(runner) => Some(runner.complete(&asked, cursor, &dir).await),
-                None => None,
+                Some(runner) => runner.complete(&asked, cursor, &dir).await.map(Some),
+                None => Ok(None),
             }
         };
         // Подальший набір чи Esc кидає задачу — і запит: Opsbox убиває форк
         // (SH-7.4). Доповнення — того самого зв'язку й рядка.
         self.prompt.completion_task = self.call_owned_in(self.link_target(), crate::call::Call::action(), work, move |this, found, window, cx| {
-            let completion = match found {
-                Some(Ok(completion)) => completion,
+            let found = found.or(|err| match err {
                 // Parent не стартував — причина повідомленням, як невдалий
                 // запуск Run (PT-4.7).
-                Some(Err(mc_vfs::VfsError::NotStarted(reason))) => {
+                mc_vfs::VfsError::NotStarted(reason) => {
                     this.modals.error(reason);
                     cx.notify();
-                    return;
+                    crate::call::Handled::Shown
                 }
-                Some(Err(err)) => {
+                err => {
                     log::warn!("completion: {err}");
-                    return;
+                    crate::call::Handled::Logged
                 }
-                None => return,
-            };
+            });
+            let Some(Some(completion)) = found else { return };
             if this.prompt.line.value() == line && this.prompt.line.cursor() == cursor {
                 this.complete_with(line, cursor, completion, window, cx);
             }
@@ -877,7 +1073,10 @@ impl McShell {
         let common = candidates.iter().skip(1).fold(candidates[0].clone(), |acc, c| {
             acc.chars().zip(c.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect()
         });
-        let current: String = line.chars().skip(completion.word_start).take(cursor.saturating_sub(completion.word_start)).collect();
+        // Слово під курсором — як у варіантах: без відкритої лапки й
+        // екранування, інакше `"fo` чи `My\ Do` не дадуть спільного початку
+        // (SH-7.3).
+        let current = typed_word(&line, cursor, &completion);
         let tabbed = self.prompt.completion_tabbed.take() == Some((line.clone(), cursor));
         if common.chars().count() > current.chars().count() {
             self.apply_completion(&line, cursor, &completion, &common, false, cx);
@@ -904,22 +1103,17 @@ impl McShell {
         if x + w > columns {
             x = columns.saturating_sub(w);
         }
-        let word: String = line.chars().skip(completion.word_start + completion.quote.chars().count()).take(cursor.saturating_sub(completion.word_start + completion.quote.chars().count())).collect();
-        let word = unescape(&word);
+        let word = typed_word(&line, cursor, &completion);
         let filter = crate::chooser::CompletionFilter { base: word.chars().count(), word, all: candidates.clone(), shown: (0..candidates.len()).collect() };
         let names = candidates.clone();
-        self.prompt.completion = Some((line, cursor, completion));
         // Доповнення — без заголовка (`dlg_create (…, NULL)`). Вибраний рядок
         // — підпис зі звуженого списку, тож продовження бере саме його.
         self.modals.show(
             crate::chooser::ChooserDialog::new("Completion", candidates, move |this, end, _, cx| {
-                match end {
-                    crate::chooser::ChooserEnd::Chosen(index) => {
-                        if let Some(chosen) = names.get(index) {
-                            this.completion_chosen(chosen, cx);
-                        }
-                    }
-                    _ => this.prompt.completion = None,
+                if let crate::chooser::ChooserEnd::Chosen(index) = end
+                    && let Some(chosen) = names.get(index)
+                {
+                    this.completion_chosen(&completion, chosen, cx);
                 }
             })
             .keys(crate::chooser::ChooserKeys::Completion(filter))
@@ -931,11 +1125,9 @@ impl McShell {
 
     /// Варіант зі списку доповнення.
     /// Рядок міг змінитися набором у списку — вставка йде в поточний.
-    pub(crate) fn completion_chosen(&mut self, chosen: &str, cx: &mut Context<Self>) {
-        if let Some((_, _, completion)) = self.prompt.completion.take() {
-            let (line, cursor) = (self.prompt.line.value().to_string(), self.prompt.line.cursor());
-            self.apply_completion(&line, cursor, &completion, chosen, true, cx);
-        }
+    pub(crate) fn completion_chosen(&mut self, completion: &mc_session::run::Completion, chosen: &str, cx: &mut Context<Self>) {
+        let (line, cursor) = (self.prompt.line.value().to_string(), self.prompt.line.cursor());
+        self.apply_completion(&line, cursor, completion, chosen, true, cx);
     }
 
     /// Слово від `word_start` до курсора — на `text`, як readline: ім'я файла
@@ -984,8 +1176,22 @@ impl McShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items = self.prompt.history.clone();
-        let current = (self.prompt.history_pos < items.len()).then_some(self.prompt.history_pos);
+        // Під питанням програми список історії не відкривається: вибране
+        // лягло б у схований рядок і погасило питання (PC-2.1).
+        if self.input_layer().question() {
+            cx.propagate();
+            return;
+        }
+        // Набране в Prompt фільтрує записи, як grep по історії (SL-5.7);
+        // порожній Prompt — уся історія з поточною позицією.
+        let typed = self.prompt.line.value().to_string();
+        let (items, current) = if typed.trim().is_empty() {
+            let items = self.prompt.history.clone();
+            let current = (self.prompt.history_pos < items.len()).then_some(self.prompt.history_pos);
+            (items, current)
+        } else {
+            (self.prompt.history.iter().filter(|entry| entry.contains(typed.as_str())).cloned().collect(), None)
+        };
         let columns = self.window_columns(window);
         let anchor = (
             self.screen_rows(window).saturating_sub(1),
@@ -1006,8 +1212,9 @@ impl McShell {
         cx: &mut Context<Self>,
     ) {
         // На screen Shell стрілка вгору — історія, лише коли Prompt активний
-        // (Shell вільний); зайнятому — клавіша йде програмі.
-        if !self.input_layer().prompt() {
+        // (Shell вільний); зайнятому — клавіша йде програмі. Під питанням
+        // програми — клавіша далі, рядок не чіпається (PC-2.1).
+        if !self.prompt_writable() {
             cx.propagate();
             return;
         }
@@ -1022,7 +1229,7 @@ impl McShell {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_layer().prompt() {
+        if !self.prompt_writable() {
             cx.propagate();
             return;
         }
@@ -1039,30 +1246,6 @@ fn is_exit(line: &str) -> bool {
     let first = words.next();
     let code = words.next();
     matches!(first, Some("exit" | "logout")) && words.next().is_none() && code.is_none_or(|code| code.parse::<i32>().is_ok())
-}
-
-/// Імена змінних `$X` і `${X}` у шляху `cd`.
-fn variable_names(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut rest = text;
-    while let Some((_, after)) = rest.split_once('$') {
-        rest = after;
-        let body = rest.strip_prefix('{').unwrap_or(rest);
-        let name: String = body.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
-}
-
-/// `$X` і `${X}` — значеннями; `~` на початку лишається для панелі.
-fn expand_variables(text: &str, values: &[(String, String)]) -> String {
-    let mut out = text.to_string();
-    for (name, value) in values {
-        out = out.replace(&format!("${{{name}}}"), value).replace(&format!("${name}"), value);
-    }
-    out
 }
 
 /// `command_has_unquoted_metacharacters` (`command.c:112`): `;`, `|`, `&` поза
@@ -1101,6 +1284,13 @@ fn cd_argument(line: &str) -> Option<&str> {
     line.strip_prefix("cd").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
+/// Чи шукає bash слово `cd` у `CDPATH`: відносне, і перша частина — не `.`
+/// чи `..` (POSIX `cd`, крок 5).
+fn cdpath_applies(word: &str) -> bool {
+    let first = word.split('/').next().unwrap_or_default();
+    !word.is_empty() && word != "-" && !word.starts_with('/') && !word.starts_with('~') && first != "." && first != ".."
+}
+
 /// Аргумент `cd`, який bash зрозумів би так само, як панель: нічого, `-` чи
 /// одне слово без знаків, що їх розбирає shell. `~` — лише сама чи перед `/`
 /// на початку (`~user` розгортає bash); слово з `-` на початку — ключ `cd`.
@@ -1115,15 +1305,36 @@ fn is_plain_cd_word(word: &str) -> bool {
 }
 
 #[cfg(test)]
+mod paste_tests {
+    use super::Prompt;
+
+    fn key(name: &str) -> gpui::Keystroke {
+        gpui::Keystroke::parse(name).unwrap()
+    }
+
+    /// R-122: Esc прибирає вставку кількох рядків — рядок як до неї, — а
+    /// продовження неповної команди, однорядкову вставку і вставку, після
+    /// якої рядок правили, не чіпає; Ctl-_ повертає прибране.
+    #[test]
+    fn esc_прибирає_лише_вставку() {
+        let mut prompt = Prompt::default();
+        prompt.line_mut().set_value("for f in *; do\n");
+        assert!(!prompt.escape_paste(&key("escape")), "продовження — не вставка");
+        prompt.paste("echo a\necho b");
+        assert!(prompt.escape_paste(&key("escape")));
+        assert_eq!(prompt.line().value(), "for f in *; do\n");
+        prompt.paste("x");
+        assert!(!prompt.escape_paste(&key("escape")), "однорядкова вставка");
+        prompt.paste("a\nb");
+        let edited = format!("{}z", prompt.line().value());
+        prompt.line_mut().set_value(edited);
+        assert!(!prompt.escape_paste(&key("escape")), "рядок правили після вставки");
+    }
+}
+
+#[cfg(test)]
 mod metacharacter_tests {
     use super::has_unquoted_metacharacters as meta;
-
-    #[test]
-    fn змінні_в_cd() {
-        assert_eq!(super::variable_names("$HOME/x/${PROJ}"), vec!["HOME", "PROJ"]);
-        let values = [("HOME".to_string(), "/h".to_string()), ("PROJ".to_string(), "p".to_string())];
-        assert_eq!(super::expand_variables("$HOME/x/${PROJ}", &values), "/h/x/p");
-    }
 
     #[test]
     fn складені_команди_як_у_mc() {
@@ -1173,6 +1384,14 @@ mod metacharacter_tests {
     }
 }
 
+/// Слово доповнення до курсора так, як його бачать варіанти: без
+/// відкритої лапки й без екранування (`CompletionFilter`, SH-7.3).
+pub(crate) fn typed_word(line: &str, cursor: usize, completion: &mc_session::run::Completion) -> String {
+    let start = completion.word_start + completion.quote.chars().count();
+    let word: String = line.chars().skip(start).take(cursor.saturating_sub(start)).collect();
+    unescape(&word)
+}
+
 /// Слово рядка без екранування `\`: з ним порівнюються варіанти bash.
 fn unescape(word: &str) -> String {
     let mut out = String::new();
@@ -1192,6 +1411,15 @@ fn unescape(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alt-. бере останнє слово запису історії з лапками, як readline.
+    #[test]
+    fn останнє_слово_запису() {
+        assert_eq!(last_word("git commit -m 'one two'").as_deref(), Some("'one two'"));
+        assert_eq!(last_word("cp a\\ b /tmp").as_deref(), Some("/tmp"));
+        assert_eq!(last_word("ls My\\ Docs").as_deref(), Some("My\\ Docs"));
+        assert_eq!(last_word("   "), None);
+    }
 
     #[test]
     fn слово_без_екранування() {
@@ -1215,6 +1443,9 @@ mod tests {
         let mut prompt = Prompt::default();
         prompt.prepend_typeahead(b"\x1b[A\x1b[B\n");
         assert!(prompt.is_empty(), "лише керуюче — нічого");
+        let mut prompt = Prompt::default();
+        prompt.prepend_typeahead(b"\x1b[3~ls\x1b[200~ -la\x1b[201~\x1b[9871~\x1bOPx\x1b.y");
+        assert_eq!(prompt.line().value(), "ls -laxy", "послідовності на ~, SS3 і Alt-знак — лише вони геть (R-159)");
     }
 
     /// R-103: дві події того самого запрошення — набране до мітки `B` і
@@ -1235,8 +1466,54 @@ mod tests {
         assert_eq!(prompt.line().value(), "xls");
     }
 
+    /// PC-1 (R-29, R-56): відданий рядок — як набраний, з пробілом
+    /// попереду; відмова повертає його в порожній Prompt і не затирає
+    /// набраного за цей час; виконаний — не вертається.
+    #[test]
+    fn відданий_рядок_має_два_кінці() {
+        let mut prompt = Prompt::default();
+        prompt.line_mut().set_value(" export TOKEN=x");
+        let given = prompt.give().unwrap();
+        assert_eq!((given.line(), given.trimmed()), (" export TOKEN=x", "export TOKEN=x"));
+        assert!(prompt.is_empty());
+        prompt.refused(given);
+        assert_eq!(prompt.line().value(), " export TOKEN=x", "відмова — рядок назад");
+        let given = prompt.give().unwrap();
+        prompt.line_mut().set_value("ls");
+        prompt.refused(given);
+        assert_eq!(prompt.line().value(), "ls", "нове набране не затерто");
+        prompt.line_mut().set_value("date");
+        let given = prompt.give().unwrap();
+        prompt.done(given);
+        assert!(prompt.is_empty());
+        prompt.line_mut().set_value("   ");
+        assert!(prompt.give().is_none(), "порожній рядок не віддається");
+    }
+
     fn key(prompt: &mut Prompt, key: &str) -> bool {
         prompt.command_key(&gpui::Keystroke::parse(key).unwrap())
+    }
+
+    /// Клавіші `[input]` на порожньому Prompt — панелі, на набраному —
+    /// правка рядка (I-6.17, SPEC key-place KP-5.1, R-249).
+    #[test]
+    fn клавіші_input_лише_над_набраним() {
+        mc_widget::set_input_keys(vec![
+            ("ctrl-k".into(), mc_widget::InputCommand::DeleteToEnd),
+            ("alt-backspace".into(), mc_widget::InputCommand::DeleteToWordBegin),
+            ("ctrl-d".into(), mc_widget::InputCommand::Delete),
+        ]);
+        let mut prompt = Prompt::default();
+        assert!(!key(&mut prompt, "ctrl-k"));
+        assert!(!key(&mut prompt, "alt-backspace"));
+        assert!(!key(&mut prompt, "ctrl-d"));
+        prompt.line_mut().set_value("echo one");
+        assert!(key(&mut prompt, "ctrl-d"));
+        prompt.line_mut().set_value("echo one");
+        assert!(key(&mut prompt, "alt-backspace"));
+        assert_eq!(prompt.line().value(), "echo ");
+        assert!(key(&mut prompt, "ctrl-k"));
+        mc_widget::set_input_keys(Vec::new());
     }
 
     #[test]
@@ -1252,13 +1529,17 @@ mod tests {
         assert!(key(&mut prompt, "ctrl-left"));
         prompt.line_mut().insert("y");
         assert_eq!(prompt.line().value(), "xecho yone");
-        // Shift+Home — виділення панелі, не рядка.
-        assert!(!key(&mut prompt, "shift-home"));
+        // Sht-Home — позначення набраного (B-189); набране заміняє
+        // позначене.
+        assert!(key(&mut prompt, "shift-home"));
+        assert_eq!(prompt.line().marked_text().as_deref(), Some("xecho y"));
+        prompt.line_mut().insert("z");
+        assert_eq!(prompt.line().value(), "zone");
     }
 
-    /// Команда, дістана Alt+P і виконана, забирає рядок через
-    /// `take_command`: нова історія з Opsbox застає позицію в кінці, і Alt+P
-    /// дає саме цю команду, а не передостанню.
+    /// Команда, дістана Alt-p і виконана, віддається через `give`: нова
+    /// історія з Opsbox застає позицію в кінці, і Alt-p дає саме цю команду,
+    /// а не передостанню.
     #[test]
     fn alt_p_після_команди_з_історії_дає_останню() {
         let mut prompt = Prompt::default();
@@ -1267,7 +1548,9 @@ mod tests {
         prompt.history_prev();
         prompt.history_prev();
         assert_eq!(prompt.line().value(), "pwd");
-        assert_eq!(prompt.take_command().as_deref(), Some("pwd"));
+        let given = prompt.give().unwrap();
+        assert_eq!(given.line(), "pwd");
+        prompt.done(given);
         prompt.set_history(history(&["ls", "pwd", "date", "pwd"]));
         prompt.history_prev();
         assert_eq!(prompt.line().value(), "pwd");
@@ -1275,3 +1558,5 @@ mod tests {
         assert_eq!(prompt.line().value(), "date");
     }
 }
+
+

@@ -15,14 +15,15 @@ use mc_textfile::usertext::UserText as _;
 /// `mc_search__list_types`.
 const TYPES: [&str; 4] = ["No&rmal", "Re&gular expression", "He&xadecimal", "Wil&dcard search"];
 /// Прапорці `edit_search_options` у порядку діалогу; «Whole lines» — наше,
-/// для «Select all» (SPEC I-19.8a).
+/// для «Select all» (SPEC I-19.8a), з вільною в діалозі літерою `i`: Alt-h —
+/// історія поля, як у MC (SPEC key-place KP-5.2, R-128).
 const CHECKS: [&str; 6] = [
     "Cas&e sensitive",
     "&Backwards",
     "In se&lection",
     "&Whole words",
     "&All charsets",
-    "W&hole lines",
+    "Whole l&ines",
 ];
 /// `STR_E_NOTFOUND`.
 pub(crate) const NOT_FOUND: &str = "Search string not found";
@@ -58,7 +59,9 @@ pub(crate) fn replacement(re: &Regex, text: &[u8], found: &Range<usize>, repl: &
     if options.kind != 1 && options.kind != 3 {
         return repl.to_string();
     }
-    let Some(caps) = re.captures_at(text, found.start) else {
+    // Групи — того самого збігу, що замінюється: текст до його кінця, тож
+    // ні межа «In selection», ні пізніший збіг їх не підмінять (R-18).
+    let Some(caps) = text.get(..found.end).and_then(|cut| re.captures_at(cut, found.start)).filter(|caps| caps.get(0).is_some_and(|m| m.range() == *found)) else {
         return repl.to_string();
     };
     let group = |n: usize| {
@@ -249,19 +252,28 @@ impl McShell {
         cx.notify();
     }
 
-    pub(crate) fn editor_search(&mut self, _: &EditorSearch, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn editor_search(&mut self, _: &EditorSearch, window: &mut Window, cx: &mut Context<Self>) {
+        // Перший етап F4 — пошуком файла переглядача по всьому файлу (FS-4.2).
+        if self.first_stage_window() {
+            self.viewer_search(&crate::ViewerSearchDialog, window, cx);
+            return;
+        }
         if self.editor_mut().is_some() {
             self.open_search_dialog(false, cx);
         }
     }
 
-    /// Shift+F7 (`edit_search_cmd (edit, TRUE)`).
+    /// Sht-F7 (`edit_search_cmd (edit, TRUE)`).
     pub(crate) fn editor_search_continue(
         &mut self,
         _: &EditorSearchContinue,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.first_stage_window() {
+            self.viewer_search_continue(&crate::ViewerSearchContinue, window, cx);
+            return;
+        }
         if self.editor_mut().is_none() {
             return;
         }
@@ -278,7 +290,7 @@ impl McShell {
         }
     }
 
-    /// Shift+F4 (`edit_replace_cmd (edit, TRUE)`).
+    /// Sht-F4 (`edit_replace_cmd (edit, TRUE)`).
     pub(crate) fn editor_replace_continue(
         &mut self,
         _: &EditorReplaceContinue,
@@ -304,8 +316,10 @@ impl McShell {
     }
 
     /// Межі пошуку: блок з «In selection» або весь текст.
-    fn search_bounds(&mut self, len: usize, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        if !self.edit_search.options.in_selection() {
+    fn search_bounds(&mut self, len: usize, replace: bool, cx: &mut Context<Self>) -> Option<Range<usize>> {
+        // Шматки виділення («Select all») — межі заміни й без «In selection»:
+        // F4 над шматками діє лише в них (I-19.8a, R-78).
+        if !self.edit_search.options.in_selection() && !(replace && self.editor_mut().is_some_and(|e| e.pieces_marked())) {
             return Some(0..len);
         }
         let editor = self.editor_mut()?;
@@ -314,8 +328,8 @@ impl McShell {
 
     /// Шматки виділення з «In selection» (вертикальний блок, «Select all»):
     /// збіг має лежати в одному з них. Один шматок — досить меж.
-    fn search_pieces(&mut self, cx: &mut Context<Self>) -> Vec<Range<usize>> {
-        if !self.edit_search.options.in_selection() {
+    fn search_pieces(&mut self, replace: bool, cx: &mut Context<Self>) -> Vec<Range<usize>> {
+        if !self.edit_search.options.in_selection() && !(replace && self.editor_mut().is_some_and(|e| e.pieces_marked())) {
             return Vec::new();
         }
         let pieces = self.editor_mut().map(|e| e.mark_ranges(cx)).unwrap_or_default();
@@ -354,8 +368,8 @@ impl McShell {
                 start += 1;
             }
         }
-        let bounds = self.search_bounds(bytes.len(), cx);
-        let pieces = self.search_pieces(cx);
+        let bounds = self.search_bounds(bytes.len(), false, cx);
+        let pieces = self.search_pieces(false, cx);
         let hit = bounds.and_then(|b| {
             let from = if options.in_selection() && found.is_none() {
                 if options.backwards() { b.end } else { b.start }
@@ -367,7 +381,7 @@ impl McShell {
             find_in(&regex, bytes, &options, from, b, &pieces)
         });
         match hit {
-            Some(found) => self.show_hit(found, options.backwards(), window, cx),
+            Some(found) => self.show_hit(pattern, found, options.backwards(), window, cx),
             None => {
                 self.set_search_next(None);
                 self.clear_found(cx);
@@ -376,7 +390,8 @@ impl McShell {
         }
     }
 
-    fn show_hit(&mut self, found: Range<usize>, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_hit(&mut self, pattern: &str, found: Range<usize>, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.trail_search(pattern, found.start as u64, window, cx);
         let found_style = found_style(&self.theme);
         let next = if backwards {
             found.start.saturating_sub(1)
@@ -448,7 +463,7 @@ impl McShell {
         if let Some(editor) = self.editor_mut() {
             editor.set_found_bookmarks(&rows, cx);
         }
-        self.show_hit(first, false, window, cx);
+        self.show_hit(pattern, first, false, window, cx);
     }
 
     /// «Select all» (SPEC I-19.8a): усі збіги — у межах виділення,
@@ -552,8 +567,8 @@ impl McShell {
                 return;
             };
             let (start, previous) = self.search_start(cx);
-            let bounds = self.search_bounds(text.len(), cx);
-            let pieces = self.search_pieces(cx);
+            let bounds = self.search_bounds(text.len(), true, cx);
+            let pieces = self.search_pieces(true, cx);
             let Some(run) = self.screen_search().and_then(|search| search.run.as_ref()) else {
                 return;
             };
@@ -586,9 +601,9 @@ impl McShell {
                 }
                 return;
             };
-            self.show_hit(found.clone(), options.backwards(), window, cx);
+            let (from, to) = self.edit_search.saved.clone().unwrap_or_default();
+            self.show_hit(&from, found.clone(), options.backwards(), window, cx);
             if !all {
-                let (from, to) = self.edit_search.saved.clone().unwrap_or_default();
                 self.show_replace_prompt(&from, &to, window, cx);
                 return;
             }

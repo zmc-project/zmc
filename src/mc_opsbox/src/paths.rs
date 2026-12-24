@@ -48,6 +48,18 @@ pub fn log() -> std::io::Result<PathBuf> {
     Ok(dir.join("opsbox.log"))
 }
 
+/// Каталог службових файлів Runners і Shells під спільним `flock` на все
+/// життя Opsbox. systemd-tmpfiles чистить `/tmp` за віком (Debian — 10
+/// днів), а каталог під замком `flock` пропускає з усім вмістом: скрипти,
+/// які Shell пише раз на сесію, і FIFO мосту, яких тижнями ніхто не
+/// торкається, лишаються (R-32, DR-416). Замок тримає повернений файл.
+pub fn hold_shells() -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    let dir = std::fs::File::open(dir().ok()?).ok()?;
+    // SAFETY: дескриптор живий, поки живий `dir`.
+    (unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_SH) } == 0).then_some(dir)
+}
+
 /// Службові файли Runners і Shells минулого Opsbox — геть: він був один на
 /// обліковий запис, і його процесів уже нема (P-4.3).
 pub fn clear_shells() {

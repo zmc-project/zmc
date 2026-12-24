@@ -14,9 +14,24 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Каталог, як його записує Claude Code: зі розгорнутими симлінками
-/// (`/home/x` → `/home/y`). Каталогу нема (проєкт переїхав) — як є.
+/// (`/home/x` → `/home/y`). Каталогу нема (проєкт переїхав) — розгорнуто
+/// найглибшого наявного предка, решта шляху — як є: те саме правило, що
+/// `realpath -m` у `claude-move` (host-rule HR-3.1, R-110).
 pub fn real(dir: &Path) -> PathBuf {
-    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    let mut rest = Vec::new();
+    let mut head = dir;
+    loop {
+        if let Ok(found) = std::fs::canonicalize(head) {
+            return rest.iter().rev().fold(found, |path, name| path.join(name));
+        }
+        match (head.parent(), head.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                head = parent;
+            }
+            _ => return dir.to_path_buf(),
+        }
+    }
 }
 
 /// Ім'я каталогу проєкту в `projects/` — за справжнім шляхом каталогу.
@@ -41,6 +56,49 @@ pub struct Chat {
     pub session: String,
     pub title: String,
     pub updated: u64,
+}
+
+/// Скільки непорожніх chats має `dir` разом із підкаталогами: `cwd`
+/// транскрипту — `dir` чи шлях під ним, у будь-якому каталозі chats, як
+/// шукає `claude-move` (CS-7.1 п. 1).
+pub fn count_under(config: &Path, dir: &Path) -> usize {
+    let Ok(folders) = std::fs::read_dir(config.join("projects")) else { return 0 };
+    // Claude Code пише в `cwd` справжній шлях — порівнювати з ним, як
+    // `encode` і скрипт (R-110).
+    let dir = real(dir);
+    let dir = dir.to_string_lossy();
+    let dir = dir.trim_end_matches('/');
+    folders
+        .flatten()
+        .flat_map(|folder| std::fs::read_dir(folder.path()).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "jsonl"))
+        .filter(|path| {
+            let Some(cwd) = first_cwd(path) else { return false };
+            cwd == dir || cwd.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+        })
+        .filter(|path| path.file_stem().is_some_and(|session| describe(path, &session.to_string_lossy()).is_some()))
+        .count()
+}
+
+/// Чи має каталог chats директорії `dir` пам'ять проєкту (`memory/`) —
+/// вона переїжджає й без chats (CS-7.1 п. 6, R-113).
+pub fn has_memory(config: &Path, dir: &Path) -> bool {
+    config.join("projects").join(encode(dir)).join("memory").is_dir()
+}
+
+/// Перше `"cwd":"…"` транскрипту, як `grep -m1 -o` у `claude-move`.
+fn first_cwd(path: &Path) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    for line in std::io::BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        if let Some(at) = line.find("\"cwd\":\"") {
+            let rest = line.get(at + 7..)?;
+            return rest.split_once('"').map(|(cwd, _)| cwd.to_string());
+        }
+    }
+    None
 }
 
 /// Chats Claude Code каталогу `dir`, від свіжих до старих.
@@ -80,7 +138,7 @@ fn chats_in(folder: &Path) -> Vec<Chat> {
             Some(Chat { session, title, updated })
         })
         .collect();
-    chats.sort_by(|a, b| b.updated.cmp(&a.updated));
+    chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated));
     chats
 }
 
@@ -175,24 +233,62 @@ pub fn search(config: &Path, dir: &Path, text: &str) -> Vec<String> {
         .into_iter()
         .filter(|chat| {
             chat.title.to_lowercase().contains(&needle)
-                || lines(&transcript_file(config, dir, &chat.session)).is_some_and(|mut lines| lines.any(|line| line.to_lowercase().contains(&needle)))
+                || lines(&transcript_file(config, dir, &chat.session)).is_some_and(|mut lines| lines.any(|line| line_talks(&line, &needle)))
         })
         .map(|chat| chat.session)
         .collect()
+}
+
+/// Чи є `needle` (у нижньому регістрі) у словах розмови рядка транскрипту
+/// (CS-5.5): тексти повідомлень і `tool_result`, розекрановані, без імен
+/// полів, шляхів запису й base64 знімків (R-155). Рядок, де набраного нема
+/// навіть сирим, відсіюється без розбору, коли набране не має знаків, які
+/// JSON екранує.
+fn line_talks(line: &str, needle: &str) -> bool {
+    let plain = !needle.chars().any(|c| c == '"' || c == '\\' || c.is_control());
+    if plain && !line.to_lowercase().contains(needle) {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    let mut found = false;
+    if let Some(content) = value.get("message").and_then(|message| message.get("content")) {
+        talk_texts(content, &mut |text| found |= text.to_lowercase().contains(needle));
+    }
+    found
+}
+
+/// Тексти розмови у вмісті повідомлення: рядок, блоки `text`, вміст
+/// `tool_result` (рядок чи блоки); блоки `image` і решта — ні.
+fn talk_texts(content: &serde_json::Value, each: &mut dyn FnMut(&str)) {
+    use serde_json::Value;
+    match content {
+        Value::String(text) => each(text),
+        Value::Array(blocks) => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            each(text);
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(inner) = block.get("content") {
+                            talk_texts(inner, each);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Скрипт переносу chats (CS-7.2): поруч із бінарником (Opsbox на
 /// віддаленому хості, P-9.3), у пакеті — `../share/zmc/claude-move`, без
 /// пакета — у сирцях.
 pub fn move_script() -> PathBuf {
-    let exe = std::env::current_exe().ok();
-    let beside = exe.as_deref().and_then(|exe| Some(exe.parent()?.join("claude-move")));
-    let packaged = exe.as_deref().and_then(|exe| Some(exe.parent()?.parent()?.join("share/zmc/claude-move")));
-    [beside, packaged]
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/claude-move")))
+    mc_paths::install::data("claude-move", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/claude-move"))
 }
 
 /// Chats директорії `from` — до `to` скриптом `claude-move` (CS-7.1). Його
@@ -348,19 +444,69 @@ pub fn strip(config: &Path, dir: &Path, session: &str, dry_run: bool) -> std::io
 /// `strip` chat `session`, чий каталог транскриптів `folder` уже знайдено.
 pub fn strip_in(config: &Path, folder: &Path, session: &str, dry_run: bool) -> std::io::Result<(usize, u64, u64)> {
     let path = folder.join(format!("{session}.jsonl"));
-    let bytes = std::fs::read(&path)?;
-    let (stripped, removed) = crate::transcript::strip_images(&bytes);
-    if removed > 0 && !dry_run {
-        // Між пробним проходом і цим chat могли відкрити: дописане ним
-        // загубилось би при заміні файла.
-        if live(config).iter().any(|live| live.session == session) {
-            return Err(std::io::Error::other("the chat is open"));
-        }
-        // Права — від оригіналу (транскрипт 0600), тимчасовий файл — 0600 від
-        // створення й прибирається при помилці (codeReview261006 WGF #60).
-        mc_paths::atomic::write_atomic(&path, &stripped)?;
+    // Рядками, двома проходами: транскрипт буває на сотні мегабайт, а Opsbox
+    // один на обліковий запис (R-105).
+    let open = || std::fs::File::open(&path).map(std::io::BufReader::new);
+    let meta = std::fs::metadata(&path)?;
+    let Some(boundary) = crate::transcript::last_boundary(open()?)? else {
+        return Ok((0, meta.len(), meta.len()));
+    };
+    if dry_run {
+        let mut counted = Counted(std::io::sink(), 0);
+        let removed = crate::transcript::strip_lines(open()?, boundary, &mut counted)?;
+        return Ok((removed, meta.len(), counted.1));
     }
-    Ok((removed, bytes.len() as u64, stripped.len() as u64))
+    // Між пробним проходом і цим chat могли відкрити: дописане ним
+    // загубилось би при заміні файла. Відмова — `ResourceBusy`: хост
+    // повертає її тим самим видом, що й перевірку перед дією (PT-6.28).
+    if live(config).iter().any(|live| live.session == session) {
+        return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "the chat is open in Claude Code"));
+    }
+    // Тимчасовий файл — 0600 від створення поруч, прибирається при помилці
+    // (codeReview261006 WGF #60); права й час зміни — від оригіналу: chat
+    // не стрибає нагору списку й не молодшає для чистки Claude Code (R-104).
+    let tmp = folder.join(format!(".{session}.jsonl.zmc"));
+    let written = (|| {
+        // Робочий файл 0600 — через дозволений записувач (OP-1.4).
+        let file = mc_paths::scratch::create(&tmp)?;
+        let mut counted = Counted(std::io::BufWriter::new(file), 0);
+        let removed = crate::transcript::strip_lines(open()?, boundary, &mut counted)?;
+        let file = counted.0.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        file.set_permissions(meta.permissions())?;
+        if let Ok(modified) = meta.modified() {
+            file.set_modified(modified)?;
+        }
+        Ok::<_, std::io::Error>((removed, counted.1))
+    })();
+    let (removed, len) = match written {
+        Ok(done) => done,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if removed == 0 {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok((0, meta.len(), meta.len()));
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok((removed, meta.len(), len))
+}
+
+/// Запис із лічбою байтів: пробний прохід чистки рахує довжину після.
+struct Counted<W>(W, u64);
+
+impl<W: std::io::Write> std::io::Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +514,18 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
 
     use super::*;
+
+    /// R-155: пошук — у словах розмови, розекранованих, без імен полів і
+    /// base64 знімків.
+    #[test]
+    fn пошук_у_словах_розмови() {
+        let line = r#"{"type":"user","cwd":"/home/u/proj","message":{"role":"user","content":[{"type":"text","text":"call foo(\"bar\")"},{"type":"image","source":{"data":"QUJDREVGZ2hpams="}},{"type":"tool_result","content":"Deploy done"}]}}"#;
+        assert!(line_talks(line, "foo(\"bar\")"));
+        assert!(line_talks(line, "deploy"));
+        assert!(!line_talks(line, "content"), "ім'я поля");
+        assert!(!line_talks(line, "proj"), "шлях запису");
+        assert!(!line_talks(line, "fghij"), "base64 знімка");
+    }
 
     #[test]
     fn живі_сесії_за_часом_старту() {
@@ -390,6 +548,9 @@ mod tests {
             serde_json::json!({"type": "user", "isMeta": true, "cwd": dir, "message": {"role": "user", "content": "<local-command>"}}),
             serde_json::json!({"type": "user", "cwd": dir, "message": {"role": "user", "content": [{"type": "text", "text": message}]}}),
             serde_json::json!({"type": "assistant", "cwd": dir, "message": {"content": [{"type": "text", "text": format!("edited {}/a.rs", dir.display())}]}}),
+            // Вивід інструмента: шляхи на початку рядків, після `\n`, `\t` і
+            // кольорової послідовності `ls` (R-111).
+            serde_json::json!({"type": "user", "cwd": dir, "message": {"content": [{"type": "tool_result", "content": format!("{0}/a.rs\n{0}/b.rs\n\t{0}/c.rs\n\u{1b}[0m{0}/d.rs", dir.display())}]}}),
         ];
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(folder.join(format!("{session}.jsonl")), text).unwrap();
@@ -421,6 +582,24 @@ mod tests {
         let mode = std::fs::metadata(config.join("projects").join(encode(&new)).join("s1.jsonl")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "права транскрипту — від оригіналу");
         assert!(!config.join("projects").join(encode(&old)).exists(), "старий каталог chats — геть");
+    }
+
+    #[test]
+    fn пам_ять_без_chats_переїжджає() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("claude");
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        let memory = config.join("projects").join(encode(&old)).join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(memory.join("MEMORY.md"), format!("see {}/a.rs\n", old.display())).unwrap();
+        assert!(has_memory(&config, &old));
+        let out = move_chats(&config, &old, &new).unwrap();
+        assert!(out.contains("moved memory"), "{out}");
+        let moved = std::fs::read_to_string(config.join("projects").join(encode(&real(&new))).join("memory/MEMORY.md")).unwrap();
+        assert!(moved.contains(&format!("{}/a.rs", real(&new).display())), "{moved}");
+        assert!(!config.join("projects").join(encode(&old)).exists());
     }
 
     #[test]

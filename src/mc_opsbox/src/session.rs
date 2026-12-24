@@ -69,8 +69,7 @@ pub struct Shared {
     pub activity: Activity,
 }
 
-/// Скільки живе сесія без Pult, у якій нічого не працює (P-4.7); стільки ж
-/// — від'єднаний Run, що пережив сесію (TS-3.4).
+/// Скільки живе сесія без Pult, у якій нічого не працює (P-4.7).
 pub(crate) const IDLE_SESSION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Простій незайнятої сесії: накопичений до перезапуску й поточний.
@@ -290,6 +289,13 @@ impl SessionState {
     /// Такт потоку (S-2.1, S-2.4): що працює й скільки до закриття за
     /// простоєм — у спільну частину.
     pub fn tick(&self) {
+        // Кінець ходу chat без вікна — позначка S-2.4.
+        let abandoned = self.with(|shared| matches!(shared.phase, Phase::Abandoned { .. }));
+        if let Some(runner) = self.runner.borrow().as_ref() {
+            for run in runner.runs() {
+                run.watch_turn(abandoned);
+            }
+        }
         let busy = self.busy();
         let runs = self.runner.borrow().as_ref().map_or(0, |runner| runner.runs().len()) as u32;
         // «N commands running» — Run'и і зайняті Shells разом (SL-14.3).
@@ -319,9 +325,9 @@ impl SessionState {
         let closing = self.docs.closing_request().send().promise;
         let counted = list.await.ok().and_then(|reply| {
             let entries = reply.get().ok()?.get_entries().ok()?;
-            Some((entries.iter().filter(|entry| entry.get_dirty()).count() as u32, entries.len() as u32))
+            Some((entries.iter().filter(|entry| entry.get_dirty()).count() as u32, entries.len()))
         });
-        let lost = closing.await.ok().and_then(|reply| Some(reply.get().ok()?.get_entries().ok()?.len() as u32));
+        let lost = closing.await.ok().and_then(|reply| Some(reply.get().ok()?.get_entries().ok()?.len()));
         if let Some((unsaved, files)) = counted {
             self.unsaved.set(unsaved);
             self.files.set(files);
@@ -361,8 +367,19 @@ impl SessionState {
         self.filters.start(command, cwd, conn, sink, copies)
     }
 
+    /// Закрита сесія нічого не створює знову (WB-5.3, R-513): запит, що
+    /// розминувся з `close`, дістає відмову, а не новий Runner, Shells чи
+    /// сокет команд, що жили б до кінця з'єднання.
+    fn open(&self) -> std::io::Result<()> {
+        if self.with(|shared| matches!(shared.phase, Phase::Closing)) {
+            return Err(std::io::Error::other("the session is closed"));
+        }
+        Ok(())
+    }
+
     /// Runner сесії: з першого запиту (SPEC §37), зшитий із сокетом команд.
     pub fn runner(&self) -> std::io::Result<Rc<crate::runner::Runner>> {
+        self.open()?;
         let existing = self.runner.borrow().clone();
         let runner = match existing {
             Some(runner) => runner,
@@ -380,6 +397,7 @@ impl SessionState {
     /// Сокет команд сесії (P-6.7): з першого запиту; Pult з'єднання `conn`
     /// приймає її команди. Шлях сокета.
     pub fn command_sink(self: &Rc<Self>, conn: ConnId, sink: mc_proto::opsbox_capnp::command_sink::Client) -> std::io::Result<std::path::PathBuf> {
+        self.open()?;
         if self.commands.borrow().is_none() {
             let bound = crate::commands::Commands::bind(self)?;
             *self.commands.borrow_mut() = Some(bound);
@@ -399,6 +417,7 @@ impl SessionState {
     /// Shells сесії (shell-layer SL-3.11): з першого запиту, зшиті з сокетом
     /// команд.
     pub fn shells(&self) -> std::io::Result<Rc<crate::shell::Shells>> {
+        self.open()?;
         let existing = self.shells.borrow().clone();
         let shells = match existing {
             Some(shells) => shells,

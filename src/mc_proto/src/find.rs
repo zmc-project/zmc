@@ -48,7 +48,7 @@ pub fn read_query(input: find_query::Reader<'_>) -> Result<mc_find::Query> {
 
 pub fn write_hit(mut out: find_hit::Builder<'_>, hit: &mc_find::Hit) {
     write_path(out.reborrow().init_dir(), &hit.dir);
-    out.set_name(hit.name.as_str());
+    out.set_name(hit.name.as_encoded_bytes());
     if let Some(line) = hit.line {
         out.set_line(line as u64);
         out.set_has_line(true);
@@ -59,7 +59,7 @@ pub fn write_hit(mut out: find_hit::Builder<'_>, hit: &mc_find::Hit) {
 pub fn read_hit(input: find_hit::Reader<'_>) -> Result<mc_find::Hit> {
     Ok(mc_find::Hit {
         dir: read_path(input.get_dir()?)?,
-        name: text(input.get_name()?)?,
+        name: <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(input.get_name()?).to_os_string(),
         line: input.get_has_line().then_some(input.get_line() as usize),
         is_dir: input.get_is_dir(),
     })

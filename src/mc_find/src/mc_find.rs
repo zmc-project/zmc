@@ -18,7 +18,9 @@ use mc_vfs::{Space, VfsPath};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub dir: VfsPath,
-    pub name: String,
+    /// Ім'я — байтами, як на диску (SPEC path-forms PF-4.1, R-10): показ —
+    /// окремо, [`Hit::label`].
+    pub name: std::ffi::OsString,
     pub line: Option<usize>,
     /// Знахідка — каталог (F3/F4 на ній нічого не роблять).
     pub is_dir: bool,
@@ -33,8 +35,8 @@ impl Hit {
     /// `рядок:ім'я` (`insert_file`, `search_content`).
     pub fn label(&self) -> String {
         match self.line {
-            Some(line) => format!("    {line}:{}", self.name),
-            None => format!("    {}", self.name),
+            Some(line) => format!("    {line}:{}", self.name.to_string_lossy()),
+            None => format!("    {}", self.name.to_string_lossy()),
         }
     }
 }
@@ -131,8 +133,11 @@ impl Query {
                 case_sensitive: self.name_case_sensitive,
             }
         } else {
+            // `.` бере й перевід рядка в імені, як в обох граматиках решти
+            // масок (I-12.8, `G_REGEX_DOTALL` MC, R-79).
             let regex = regex::RegexBuilder::new(&self.name_mask)
                 .case_insensitive(!self.name_case_sensitive)
+                .dot_matches_new_line(true)
                 .build()
                 .map_err(|_| BadRegex::Name)?;
             NameMatch::Regex(regex)
@@ -189,17 +194,64 @@ impl Query {
 const BATCH: usize = 64;
 const BATCH_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// Порція знахідок — єдине місце правила I-14.3: 64 записи або 50 мс,
+/// що настане раніше, і межа часу діє посеред довгого кроку — читання
+/// каталогу чи великого файла (R-77), а не лише між записами.
+struct Batcher {
+    tx: UnboundedSender<Found>,
+    batch: Vec<Hit>,
+    start: Instant,
+    total: usize,
+}
+
+impl Batcher {
+    fn new(tx: UnboundedSender<Found>) -> Self {
+        Self { tx, batch: Vec::with_capacity(BATCH), start: Instant::now(), total: 0 }
+    }
+
+    fn push(&mut self, hit: Hit) {
+        self.batch.push(hit);
+        if self.batch.len() >= BATCH {
+            self.flush();
+        }
+    }
+
+    /// Минуло 50 мс — непорожня порція йде.
+    fn tick(&mut self) {
+        if self.start.elapsed() >= BATCH_TIMEOUT {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            self.total += self.batch.len();
+            let _ = self.tx.unbounded_send(Found::Batch(std::mem::take(&mut self.batch)));
+        }
+        self.start = Instant::now();
+    }
+
+    fn send(&self, found: Found) {
+        let _ = self.tx.unbounded_send(found);
+    }
+}
+
 pub fn search(query: Query, cancel: Control, tx: UnboundedSender<Found>) {
     let Ok(matcher) = query.matcher() else {
         let _ = tx.unbounded_send(Found::Finished { total: 0, ignored: 0 });
         return;
     };
     let mut visited = Visited::default();
+    // Старт — теж відвіданий: посилання на нього (`/usr/bin/X11 -> .`) не
+    // обходить його вдруге (I-14.4, R-520).
+    visited.first_time(&query.start);
     let mut stack = vec![query.start.clone()];
-    let mut batch = Vec::with_capacity(BATCH);
-    let mut batch_start = Instant::now();
-    let mut total = 0usize;
+    let mut batcher = Batcher::new(tx);
     let mut ignored = 0usize;
+    // Scanning — не частіше за порцію (I-14.3): на віддаленому таборі кожна
+    // подія — виклик до Pult, і сотні каталогів за секунду затримували б
+    // знахідки (R-150). Шле лише останній каталог.
+    let mut scanned_at: Option<Instant> = None;
 
     // Як `do_search` (`find.c:1215`): записи каталогу в порядку `readdir`,
     // підкаталоги — у стек, наступним береться останній покладений.
@@ -209,7 +261,12 @@ pub fn search(query: Query, cancel: Control, tx: UnboundedSender<Found>) {
             break;
         }
         cancel.wait_while_suspended();
-        let _ = tx.unbounded_send(Found::Scanning(dir.clone()));
+        if scanned_at.is_none_or(|at| at.elapsed() >= BATCH_TIMEOUT) {
+            scanned_at = Some(Instant::now());
+            batcher.send(Found::Scanning(dir.clone()));
+        }
+        // Повільний `read_dir` не тримає знахідок, що вже є.
+        batcher.tick();
 
         let Ok(entries) = mc_vfs::block_on(mc_vfs::read_dir(&dir)) else {
             continue;
@@ -218,6 +275,11 @@ pub fn search(query: Query, cancel: Control, tx: UnboundedSender<Found>) {
             if cancel.is_cancelled() {
                 break;
             }
+            // Suspend — і посеред каталогу (R-218); порція за часом — на
+            // кожному записі, а не лише після того, що пройшов маску (I-14.3,
+            // R-214).
+            cancel.wait_while_suspended();
+            batcher.tick();
             let name = entry.name.to_string_lossy().into_owned();
             if query.skip_hidden && name.starts_with('.') {
                 continue;
@@ -241,8 +303,11 @@ pub fn search(query: Query, cancel: Control, tx: UnboundedSender<Found>) {
             if is_dir && query.recursive {
                 if query.ignored(&path) {
                     ignored += 1;
-                } else if visited.first_time(&path) {
-                    // I-14.4: захист від циклів симлінків.
+                } else if (!query.follow_symlinks && !mc_vfs::caps(&path).inodes) || visited.first_time(&path) {
+                    // I-14.4: захист від циклів симлінків. Без «Follow
+                    // symlinks» у симлінки пошук не заходить, і циклу нема:
+                    // там, де тотожність коштує `realpath` на сервері, її не
+                    // питають, як і рушій копіювання (R-82).
                     stack.push(path.clone());
                 }
             }
@@ -252,40 +317,28 @@ pub fn search(query: Query, cancel: Control, tx: UnboundedSender<Found>) {
             match &matcher.content {
                 // Без вмісту в результати йде все, що пройшло маску, —
                 // і каталоги теж.
-                None => batch.push(Hit {
+                None => batcher.push(Hit {
                     dir: dir.clone(),
-                    name,
+                    name: entry.name.clone(),
                     line: None,
                     is_dir: is_dir || entry.link_is_dir,
                 }),
                 // Вміст шукається лише у звичайних файлах, по збігу на рядок.
-                Some(content) if is_file => {
-                    for line in matching_lines(&path, content, query.first_hit, &cancel) {
-                        batch.push(Hit {
-                            dir: dir.clone(),
-                            name: name.clone(),
-                            line: Some(line),
-                            is_dir: false,
-                        });
-                    }
-                }
+                // Кожен збіг — у порцію, щойно знайдено; межа часу — на
+                // кожному блоці читання.
+                Some(content) if is_file => matching_lines(&path, content, query.first_hit, &cancel, &mut |line| match line {
+                    Some(line) => batcher.push(Hit { dir: dir.clone(), name: entry.name.clone(), line: Some(line), is_dir: false }),
+                    None => batcher.tick(),
+                }),
                 Some(_) => {}
             }
-            if batch.len() >= BATCH || batch_start.elapsed() >= BATCH_TIMEOUT {
-                if !batch.is_empty() {
-                    total += batch.len();
-                    let _ = tx.unbounded_send(Found::Batch(std::mem::take(&mut batch)));
-                }
-                batch_start = Instant::now();
-            }
+            batcher.tick();
         }
     }
 
-    if !batch.is_empty() {
-        total += batch.len();
-        let _ = tx.unbounded_send(Found::Batch(batch));
-    }
-    let _ = tx.unbounded_send(Found::Finished { total, ignored });
+    batcher.flush();
+    let total = batcher.total;
+    batcher.send(Found::Finished { total, ignored });
 }
 
 /// Уже обійдені каталоги. Ідентичність — як у рушія копіювання (OP-7.2):
@@ -336,12 +389,12 @@ const MAX_LINE: usize = 1 << 20;
 /// Номери рядків (з 1), у яких є збіг, — порядково, як `search_content`
 /// (`find.c:957`): регулярка й межі слова працюють у межах рядка, порожні
 /// рядки пропускаються, з `first_hit` — лише перший.
-fn matching_lines(path: &VfsPath, content: &regex::bytes::Regex, first_hit: bool, cancel: &Control) -> Vec<usize> {
+/// `each(Some(рядок))` — збіг, `each(None)` — прочитано ще блок.
+fn matching_lines(path: &VfsPath, content: &regex::bytes::Regex, first_hit: bool, cancel: &Control, each: &mut dyn FnMut(Option<usize>)) {
     // Читання місця (`mc_vfs::read`): член архіву — з кешу провайдера,
     // сервер і розділ документа — шматками, без копії цілого файла.
-    match mc_vfs::block_on(mc_vfs::read(path, 0, 0)) {
-        Ok(reader) => matching_lines_in(PlaceReader(reader), content, first_hit, cancel),
-        Err(_) => Vec::new(),
+    if let Ok(reader) = mc_vfs::block_on(mc_vfs::read(path, 0, 0)) {
+        matching_lines_in(PlaceReader(reader), content, first_hit, cancel, each);
     }
 }
 
@@ -358,8 +411,7 @@ impl Read for PlaceReader {
 
 /// Скасування перевіряється на кожному блоці читання: великий файл чи
 /// повільний сервер не тримають пошук, який уже скасовано («Again»).
-fn matching_lines_in(source: impl Read, content: &regex::bytes::Regex, first_hit: bool, cancel: &Control) -> Vec<usize> {
-    let mut found = Vec::new();
+fn matching_lines_in(source: impl Read, content: &regex::bytes::Regex, first_hit: bool, cancel: &Control, each: &mut dyn FnMut(Option<usize>)) {
     let mut reader = std::io::BufReader::with_capacity(256 * 1024, source);
     let mut line = Vec::new();
     let mut number = 0usize;
@@ -375,11 +427,13 @@ fn matching_lines_in(source: impl Read, content: &regex::bytes::Regex, first_hit
         let mut done = false;
         loop {
             if cancel.is_cancelled() {
-                return found;
+                return;
             }
+            cancel.wait_while_suspended();
+            each(None);
             let buf = match reader.fill_buf() {
                 Ok(buf) => buf,
-                Err(_) => return found,
+                Err(_) => return,
             };
             if buf.is_empty() {
                 done = true;
@@ -404,13 +458,13 @@ fn matching_lines_in(source: impl Read, content: &regex::bytes::Regex, first_hit
             }
         }
         if !line.is_empty() && content.is_match(&line) {
-            found.push(number);
+            each(Some(number));
             if first_hit {
-                return found;
+                return;
             }
         }
         if done {
-            return found;
+            return;
         }
     }
 }
@@ -445,7 +499,25 @@ mod tests {
         let mut text = vec![b'x'; MAX_LINE + 10];
         text.extend_from_slice("\nціль\n".as_bytes());
         let content = regex::bytes::Regex::new("ціль").unwrap();
-        assert_eq!(matching_lines_in(&text[..], &content, false, &Control::new()), vec![2]);
+        let mut found = Vec::new();
+        matching_lines_in(&text[..], &content, false, &Control::new(), &mut |line| found.extend(line));
+        assert_eq!(found, vec![2]);
+    }
+
+    /// R-77: збіг віддається, щойно знайдено, і посеред читання файла є
+    /// нагода відправити порцію — а не лише після всього файла.
+    #[test]
+    fn збіг_до_кінця_файла() {
+        let mut text = "ціль\n".as_bytes().to_vec();
+        text.extend(std::iter::repeat_n(b'y', 4 << 20));
+        let content = regex::bytes::Regex::new("ціль").unwrap();
+        let (mut ticks_after_hit, mut hit) = (0, false);
+        matching_lines_in(&text[..], &content, false, &Control::new(), &mut |line| match line {
+            Some(_) => hit = true,
+            None if hit => ticks_after_hit += 1,
+            None => {}
+        });
+        assert!(hit && ticks_after_hit > 1, "{ticks_after_hit}");
     }
 
     #[test]

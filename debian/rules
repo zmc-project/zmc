@@ -25,7 +25,7 @@ override_dh_autoreconf:
 override_dh_auto_configure:
 
 override_dh_auto_build:
-	cargo build --release --locked --offline -p zmc -p zmc_cmd -p zmc_opsbox -p zmc_ssh_mux
+	cargo build --release --locked --offline -p zmc -p zmc_cmd -p zmc_opsbox
 	# Opsbox і zmc-cmd для хостів — статичні, під musl (SPEC pult-opsbox P-9.3).
 	script/build-opsbox.sh --release x86_64 aarch64
 
@@ -36,7 +36,6 @@ override_dh_auto_install:
 	install -Dm755 target/release/zmc debian/zmc/usr/bin/zmc
 	install -Dm755 target/release/zmc-cmd debian/zmc/usr/bin/zmc-cmd
 	install -Dm755 target/release/zmc-opsbox debian/zmc/usr/bin/zmc-opsbox
-	install -Dm755 target/release/zmc-ssh-mux debian/zmc/usr/bin/zmc-ssh-mux
 	for arch in x86_64 aarch64; do \
 		for bin in zmc-opsbox zmc-cmd; do \
 			install -Dm755 target/$$arch-unknown-linux-musl/release/$$bin debian/zmc/usr/lib/zmc/opsbox/$$arch/$$bin; \
@@ -47,6 +46,8 @@ override_dh_auto_install:
 	install -Dm755 -t debian/zmc/usr/share/zmc/commands src/mc_cmd/assets/commands/*
 	install -Dm755 -t debian/zmc/usr/share/zmc/ext.d src/mc_ext/assets/ext.d/*
 	install -Dm755 src/mc_agent/assets/claude-move debian/zmc/usr/share/zmc/claude-move
+	# Keymap — файли з назвами; робочий — symlink ~/.config/zmc/keymap на один із них (SPEC I-6.8a).
+	install -Dm644 -t debian/zmc/usr/share/zmc/keymaps src/zmc/assets/keymaps/*.keymap
 	install -Dm644 debian/zmc.desktop debian/zmc/usr/share/applications/zmc.desktop
 	# Що ZMC вимагає від оточення і що не так на застарілому (DR-295).
 	install -Dm644 doc/COMPATIBILITY.md debian/zmc/usr/share/doc/zmc/COMPATIBILITY.md
@@ -55,8 +56,9 @@ override_dh_auto_install:
 # dwz на бінарнику з усім Zed — довго і без користі.
 override_dh_dwz:
 
-# Бінарники для хостів чужої архітектури strip цієї машини не розбирає, а
-# залежностей від бібліотек у статичних нема.
+# Символи йдуть окремим пакетом zmc-dbgsym: де він стоїть, backtrace падіння в
+# журналі називає функції й рядки (SPEC P-4.4a, DR-543). Бінарники для хостів
+# уже без символів, а чужої архітектури strip цієї машини не розбирає.
 override_dh_strip:
 	dh_strip -Xusr/lib/zmc/opsbox
 

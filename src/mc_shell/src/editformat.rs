@@ -13,7 +13,7 @@ const TAB_SIZE: usize = 8;
 const STOP_FORMAT_CHARS: &str = "-+*\\,.;:&>";
 
 impl McShell {
-    /// Ctrl+Q (`edit_insert_literal_cmd`): «Insert literal» / «Press any key:».
+    /// Ctl-q (`edit_insert_literal_cmd`): «Insert literal» / «Press any key:».
     pub(crate) fn editor_insert_literal(&mut self, _: &EditorInsertLiteral, _w: &mut Window, cx: &mut Context<Self>) {
         if self.active_editor().is_none() {
             return;
@@ -30,7 +30,7 @@ impl McShell {
         }
     }
 
-    /// Alt+P (`format_paragraph (edit, TRUE)`): абзац під кареткою —
+    /// Alt-p (`format_paragraph (edit, TRUE)`): абзац під кареткою —
     /// переносами по `word_wrap_line_length`.
     pub(crate) fn editor_paragraph_format(&mut self, _: &EditorParagraphFormat, _w: &mut Window, cx: &mut Context<Self>) {
         let width = self.conf.config().editor.word_wrap_line_length as usize;
@@ -45,7 +45,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// Alt+T (`edit_sort_cmd`): блок — через `sort` з опціями людини.
+    /// Alt-t (`edit_sort_cmd`): блок — через `sort` з опціями людини.
     pub(crate) fn editor_sort(&mut self, _: &EditorSort, _w: &mut Window, cx: &mut Context<Self>) {
         let has_block = match self.active_editor() {
             Some(state) => state.block_range(cx).is_some(),
@@ -83,16 +83,23 @@ impl McShell {
                 host.launch().capture(&command, &cwd).await
             },
             move |this, result, cx| {
+                // Збій виклику — з причиною, а не лише тексом MC (CE-3.1).
+                let Some(result) = result.or(|err| {
+                    this.modals.error(format!("Cannot execute sort command\n{err}"));
+                    crate::call::Handled::Shown
+                }) else {
+                    return;
+                };
                 let error = match result {
-                    Ok((stdout, _, Some(0))) => {
+                    (stdout, _, Some(0)) => {
                         if let Some(state) = this.active_editor_mut() {
                             state.replace_output(ranges, stdout, cx);
                         }
                         return;
                     }
                     // `system` повертає 127, коли команду не знайдено.
-                    Ok((_, _, Some(127))) | Err(_) => "Cannot execute sort command".to_string(),
-                    Ok((_, _, code)) => format!("Sort returned non-zero: {} ", code.unwrap_or(-1)),
+                    (_, _, Some(127)) => "Cannot execute sort command".to_string(),
+                    (_, _, code) => format!("Sort returned non-zero: {} ", code.unwrap_or(-1)),
                 };
                 this.modals.error(error);
             },
@@ -100,7 +107,7 @@ impl McShell {
         );
     }
 
-    /// Alt+U (`edit_ext_cmd`): вивід команди — у курсор.
+    /// Alt-u (`edit_ext_cmd`): вивід команди — у курсор.
     pub(crate) fn editor_external_command(&mut self, _: &EditorExternalCommand, _w: &mut Window, cx: &mut Context<Self>) {
         if self.active_editor().is_none() {
             return;
@@ -118,16 +125,20 @@ impl McShell {
         let cwd = self.local_dir(self.active);
         self.call_result_in(self.screen_target(), crate::call::Call::action().wait(),
             move |host| async move { host.launch().capture(&command, &cwd).await },
-            move |this, result, window, cx| match result {
-                Ok((stdout, _, Some(0))) => {
+            move |this, result, window, cx| match result.or(|err| {
+                this.modals.error(format!("Cannot execute external command\n{err}"));
+                crate::call::Handled::Shown
+            }) {
+                Some((stdout, _, Some(0))) => {
                     let after = this.conf.config().editor.cursor_after_inserted_block;
                     if let Some(state) = this.active_editor_mut() {
                         state.insert_output(stdout, after, window, cx);
                     }
                 }
-                _ => {
+                Some(_) => {
                     this.modals.error("Cannot execute external command");
                 }
+                None => {}
             },
             window,
             cx,
@@ -137,17 +148,22 @@ impl McShell {
 
 /// Шлях для `sh -c`: в одинарних лапках.
 fn quote_path(path: &std::path::Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    mc_paths::shell::quote(&path.to_string_lossy())
 }
 
-/// `keycode_to_cntrl` (`lib/util.c:1158`): Ctrl+знак і Tab, Enter — як є;
+/// `keycode_to_cntrl` (`lib/util.c:1158`): Ctl-знак і Tab, Enter — як є;
 /// `@`…`_` і `a`…`z` — їхні керувальні знаки; `?` — DEL; решта — нічого.
 pub(crate) fn keycode_to_cntrl(keystroke: &gpui::Keystroke) -> Option<char> {
+    // Alt чи Win — нічого: перша перевірка MC відкидає код з бітами поза
+    // `KEY_M_CTRL | 0x7f` (`lib/util.c:1161`, R-148).
+    if keystroke.modifiers.alt || keystroke.modifiers.platform {
+        return None;
+    }
     let named = match keystroke.key.as_str() {
         "tab" => Some('\t'),
         "enter" => Some('\n'),
-        // Esc вставляє ESC, як у MC (`editcmd_dialog_raw_key_query`).
-        "escape" => Some('\u{1b}'),
+        // Esc (0x1b) `keycode_to_cntrl` MC не перекладає ні в що (`ch < 0x1b`
+        // хибне): діалог закривається без вставки; ESC — через Ctl-[ (R-192).
         _ => None,
     };
     if let Some(ch) = named {
@@ -404,5 +420,9 @@ mod tests {
         assert_eq!(k("a"), Some('\u{1}'));
         assert_eq!(k("tab"), Some('\t'));
         assert_eq!(k("1"), None);
+        assert_eq!(k("escape"), None, "Esc нічого не вставляє, як у MC");
+        assert_eq!(k("ctrl-["), Some('\u{1b}'));
+        assert_eq!(k("alt-a"), None, "Alt-літера — нічого, як у MC (R-148)");
+        assert_eq!(k("alt-h"), None);
     }
 }

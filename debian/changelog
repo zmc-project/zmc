@@ -1,3 +1,49 @@
+zmc (0.21.0) stable; urgency=medium
+
+  * new feature: Text scrolls smoothly with the wheel, PageUp and
+    PageDown and always stops on a whole line.
+  * new feature: Markdown documents of any size open rendered at once,
+    with search, Goto and selection across blocks.
+  * new feature: The command palette (Ctl-F9) lists every command by
+    groups and filters by a few letters of the name.
+  * new feature: Delete (F8) moves files to the trash of their host;
+    Alt-F8 deletes permanently.
+  * new feature: Holding Ctl+Alt shows the keys of the current screen
+    over it.
+  * new feature: While a large file is still loading in the editor (F4),
+    every action works against the whole file.
+  * new: Alt-- returns to the place you read before a jump, Alt-+ goes
+    forward again, in the viewer and the editor and across files.
+  * new: Pult and Opsbox write journals (pult.log, opsbox.log) with user
+    actions, commands and panics.
+  * new: The About dialog shows where to support ZMC.
+  * changed: Other machines are reached with the system ssh, so the
+    whole ~/.ssh/config works; the host must allow forwarding of unix
+    sockets.
+  * changed: Keymaps are named files, legacy and zmcergo;
+    ~/.config/zmc/keymap picks the working one, and the old key syntax
+    is no longer accepted.
+  * changed: Mouse selection works the same on every screen; dragging
+    with Sht copies to PRIMARY, without it Ctl-Ins copies to the
+    clipboard.
+  * changed: Valises and projects share one window on Alt-F9, and links
+    are made in one Link dialog.
+  * changed: Pasting in panels puts text and paths into the command
+    line; only files copied in another program are copied into the
+    directory.
+  * changed: Shell and Parent shell do not start on bash older than 4.4
+    and say why.
+  * changed: Debug symbols are in the separate package zmc-dbgsym.
+  * removed: Quick cd (Alt-c) and the swap of Ctl and Alt are gone.
+  * fix: The Opsbox no longer keeps a processor core busy while it has
+    nothing to do.
+  * fix: Many defects from three full code reviews are fixed in panels,
+    dialogs, the editor, the viewer, Find, Shell, Runs, file operations
+    and sessions.
+  * Full list in the changelog file of the source tree.
+
+ -- ZMC Project <zmc@svami.in.ua>  Thu, 24 Dec 2026 20:26:47 +0200
+
 zmc (0.19.0) stable; urgency=medium
 
   * new feature: Runs (Shift+F12) replaces Main log: each command runs

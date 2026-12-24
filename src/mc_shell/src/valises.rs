@@ -1,5 +1,5 @@
-//! Діалог валіз (doc/SPEC-zmc.md §30 P-13.2), Move camp (P-13.5),
-//! переїзд вікна в інший табір (P-13.3) і закриття сесії (P-13.4).
+//! Вікно валіз і проєктів (doc/SPEC-zmc.md §30 P-13.2, §31 A-7.2), Move camp
+//! (P-13.5), переїзд вікна в інший табір (P-13.3) і закриття сесії (P-13.4).
 
 use mc_valise::NewValise;
 use mc_widget::Input;
@@ -8,17 +8,63 @@ use super::*;
 use crate::dialog::DialogKey;
 use crate::dialog_base::{Widget, WidgetId};
 
-/// Рядків списку.
+/// Рядків списків.
 const LIST_ROWS: usize = 12;
 /// Ширина діалогу разом із рамкою й відступами.
 pub(crate) const COLS: usize = 60;
+/// Ширина колонки валіз; решта — колонка проєктів (P-13.2).
+const VALISE_COLS: usize = 27;
+/// Номер рядка проєкту для кліку: рядки валіз — з нуля, проєктів — звідси.
+const PROJECT_ROW: usize = 1 << 20;
 
-/// Кнопки діалогу: Alt+літера, бо літери йдуть у поле Filter/New.
-const BUTTONS: [&str; 4] = ["Set &default", "&Rename", "Re&move", "&Sessions"];
-/// Віджети: список, поле Filter/New, кнопки `BUTTONS` з `V_BUTTON`.
-const V_LIST: WidgetId = 0;
-const V_FILTER: WidgetId = 1;
-const V_BUTTON: WidgetId = 2;
+/// Колонка вікна, у якій фокус: від неї — клавіші списку й рядок кнопок.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Column {
+    Valises,
+    Projects,
+}
+
+/// Кнопки колонки валіз двома рядками; перша — типова (P-13.2).
+const VALISE_BUTTONS: [[&str; 3]; 2] = [["S&witch", "&New", "Set &default"], ["&Rename", "Re&move", "&Sessions"]];
+/// Кнопки колонки проєктів (A-7.2): Chats — типова, як Enter на проєкті.
+const PROJECT_BUTTONS: [[&str; 3]; 2] = [["&Chats", "&New", "&Edit"], ["Re&move", "Code &index", "Rein&dex"]];
+/// Віджети — лише кнопки колонки у фокусі: списки фокуса не беруть, їхні
+/// клавіші діють завжди, як у hotlist (I-11.11a). Номери колонок різні, тож
+/// кнопка іншої колонки, натиснута старим кліком, не плутається з цією.
+const V_BUTTON: WidgetId = 1;
+const P_BUTTON: WidgetId = 21;
+
+impl Column {
+    fn buttons(self) -> &'static [[&'static str; 3]; 2] {
+        match self {
+            Column::Valises => &VALISE_BUTTONS,
+            Column::Projects => &PROJECT_BUTTONS,
+        }
+    }
+
+    /// Номер кнопки з підписом `label` у цій колонці.
+    fn button_id(self, label: &str) -> WidgetId {
+        let first = if self == Column::Valises { V_BUTTON } else { P_BUTTON };
+        first + self.buttons().iter().flatten().position(|known| *known == label).unwrap_or(0)
+    }
+
+    /// Типова кнопка — перша.
+    fn default_id(self) -> WidgetId {
+        self.button_id(self.buttons()[0][0])
+    }
+
+    fn label(self, id: WidgetId) -> Option<&'static str> {
+        self.buttons().iter().flatten().copied().find(|label| self.button_id(label) == id)
+    }
+}
+
+/// Що показати, відкриваючи вікно.
+pub(crate) enum Show {
+    /// Колонка проєктів з курсором на рядку; `None` — на поточному проєкті.
+    Projects(Option<usize>),
+    /// Колонка валіз з курсором на валізі; `None` — на попередній (P-13.2).
+    Valise(Option<String>),
+}
 
 pub(crate) struct ValiseRow {
     name: String,
@@ -33,7 +79,6 @@ pub(crate) struct ValiseRow {
 
 pub(crate) struct ValisesDialog {
     rows: Vec<ValiseRow>,
-    filter: Input,
     selected: usize,
     top: usize,
     default: Option<String>,
@@ -41,62 +86,64 @@ pub(crate) struct ValisesDialog {
     live: Vec<String>,
     /// Валізи з покинутими сесіями в локальному таборі (S-4.3).
     abandoned: Vec<String>,
-    /// Фільтр, за яким стоїть вибір: змінився — вибір на перший рядок.
-    filter_seen: String,
+    /// Проєкти валізи вікна — назви, як їх побачила людина: рядок — проєкт за
+    /// назвою, а не за номером, який інше вікно могло змінити (R-40). `None` —
+    /// валізи у вікні нема, і проєктів теж (O-8.2a). Проєкти інших валіз не
+    /// читаються: поінтер — це SSH на кожен рух курсора.
+    projects: Option<std::rc::Rc<Vec<String>>>,
+    p_selected: usize,
+    p_top: usize,
+    column: Column,
     end: ValisesEnd,
 }
 
-/// Чим скінчився діалог валіз.
-#[derive(Clone, Copy)]
+/// Чим скінчилось вікно валіз і проєктів.
+#[derive(Clone)]
 enum ValisesEnd {
-    /// Enter — switch valise; Shift+Enter — нове вікно.
+    /// Enter — switch valise; Sht-Enter — нове вікно.
     Choose(bool),
+    New,
     Rename,
     Remove,
+    /// Проєкт стає поточним, далі його chats (PJ-1.3).
+    Chats(String),
+    ProjectNew,
+    ProjectEdit(String),
+    ProjectRemove(String),
+}
+
+/// Курсор `selected` списку з `len` рядків, `top` — перший видимий.
+fn clamp_list(selected: &mut usize, top: &mut usize, len: usize) {
+    *selected = (*selected).min(len.saturating_sub(1));
+    if *selected < *top {
+        *top = *selected;
+    }
+    if *selected >= *top + LIST_ROWS {
+        *top = *selected + 1 - LIST_ROWS;
+    }
 }
 
 impl ValisesDialog {
-    /// Рядки, що проходять фільтр: підрядок без урахування регістру.
-    fn visible(&self) -> Vec<&ValiseRow> {
-        let filter = self.filter.value().to_lowercase();
-        self.rows.iter().filter(|row| row.name.to_lowercase().contains(&filter)).collect()
-    }
-
-    /// Що створити, коли збігів нема.
-    fn create(&self) -> Option<String> {
-        let text = self.filter.value().trim();
-        (!text.is_empty() && self.visible().is_empty()).then(|| text.to_string())
-    }
-
-    fn len(&self) -> usize {
-        self.visible().len().max(usize::from(self.create().is_some()))
-    }
-
     fn clamp(&mut self) {
-        let len = self.len();
-        self.selected = self.selected.min(len.saturating_sub(1));
-        if self.selected < self.top {
-            self.top = self.selected;
-        }
-        if self.selected >= self.top + LIST_ROWS {
-            self.top = self.selected + 1 - LIST_ROWS;
-        }
+        clamp_list(&mut self.selected, &mut self.top, self.rows.len());
+        let len = self.projects.as_ref().map_or(0, |names| names.len());
+        clamp_list(&mut self.p_selected, &mut self.p_top, len);
     }
 
     fn current(&self) -> Option<&ValiseRow> {
-        self.visible().get(self.selected).copied()
+        self.rows.get(self.selected)
     }
 
-    /// Фільтр змінився (набір у поле) — вибір на перший рядок.
-    fn sync(&mut self) {
-        if self.filter.value() != self.filter_seen {
-            self.filter_seen = self.filter.value().to_string();
-            self.selected = 0;
-            self.top = 0;
-        }
-        self.clamp();
+    /// Проєкт під курсором колонки проєктів.
+    fn current_project(&self) -> Option<String> {
+        self.projects.as_ref()?.get(self.p_selected).cloned()
     }
 
+    /// Фокус — у колонку `column`, на її типову кнопку.
+    fn focus(&mut self, column: Column, cx: &mut crate::dialog::DialogCx) {
+        self.column = column;
+        cx.set_focus(column.default_id());
+    }
 }
 
 /// Куди переїжджає вікно (P-13.3): з готовим місцем призначення
@@ -120,13 +167,13 @@ impl Relocation {
 }
 
 /// Нове вікно з валізою `name`: окремий процес Pult, від'єднаний (P-4.1).
-/// Бінарник — цей самий, `/proc/self/exe`: після оновлення пакета файл за
-/// шляхом уже іншої збірки чи `… (deleted)`, а вікно старої збірки має
-/// відкрити вікно своєї — нова не пройде рукостискання зі старим Opsbox
-/// (P-5.5).
+/// Бінарник — той, що стоїть на диску за шляхом цього: після оновлення пакета
+/// там уже нова збірка, і її ж збірки `ensure`, який вона запустить (P-5.5,
+/// DR-389). Свій бінарник уже `… (deleted)` — шлях без цього суфікса.
 fn spawn_window(name: &str) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt as _;
-    let mut command = std::process::Command::new("/proc/self/exe");
+    let exe = mc_paths::install::exe().ok_or_else(|| std::io::Error::other("cannot find the zmc binary"))?;
+    let mut command = std::process::Command::new(exe);
     if let Some(arg0) = std::env::args_os().next() {
         command.arg0(arg0);
     }
@@ -135,15 +182,24 @@ fn spawn_window(name: &str) -> std::io::Result<()> {
 }
 
 impl McShell {
-    /// `ValiseList` (Alt+Shift+V): поточна валіза першою, курсор — на
-    /// попередній.
-    pub(crate) fn valise_list(&mut self, _: &ValiseList, _w: &mut Window, cx: &mut Context<Self>) {
+    /// `ValiseList` (Alt-F9): вікно валіз і проєктів, фокус — на поточному
+    /// проєкті, а без проєктів — на валізах (P-13.2).
+    pub(crate) fn valise_list(&mut self, _: &ValiseList, window: &mut Window, cx: &mut Context<Self>) {
+        self.valise_list_at(Show::Projects(None), window, cx);
+    }
+
+    /// Вікно валіз і проєктів: валізи ліворуч — поточна першою, проєкти
+    /// поточної праворуч; `show` — колонка у фокусі й рядок у ній.
+    pub(crate) fn valise_list_at(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
         let list = mc_valise::ValiseList::load();
         let dir = mc_valise::valises_dir().fs_path().to_path_buf();
         let entries = mc_valise::list_in(&dir);
         let mut names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
         list.order(&mut names);
-        if let Some(current) = self.valise_name().map(str::to_string)
+        // Поточна — валіза, з якою вікно тримає сесію (R-168): після
+        // невдалого переходу валіза вікна без сесії поточною не є, і Enter
+        // на ній повторює Switch.
+        if let Some(current) = self.held_valise_name().map(str::to_string)
             && let Some(at) = names.iter().position(|name| *name == current)
         {
             let name = names.remove(at);
@@ -164,29 +220,53 @@ impl McShell {
                 }
             })
             .collect();
-        let selected = usize::from(rows.len() > 1 && self.valise.is_some());
-        // Valises — діалог вікна: переживає зміну сесії (TS-2.2).
-        let dialog = self.show_window_dialog(ValisesDialog {
+        let select = match &show {
+            Show::Valise(select) => select.clone(),
+            Show::Projects(_) => None,
+        };
+        let selected = select
+            .and_then(|name| rows.iter().position(|row| row.name == name))
+            .unwrap_or_else(|| usize::from(rows.len() > 1 && self.held_valise_name().is_some()));
+        let projects = self.binding.valise().is_some().then(|| std::rc::Rc::new(self.projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>()));
+        // Проєктів нема (без валізи — теж, O-8.2a) — фокус на валізах: у
+        // порожній колонці стрілкам нема по чому ходити (DR-518).
+        let (column, p_selected) = match show {
+            Show::Projects(at) if projects.as_ref().is_some_and(|names| !names.is_empty()) => {
+                let current = self.current_project().and_then(|current| self.projects.iter().position(|p| p.name == current.name));
+                (Column::Projects, at.or(current).unwrap_or(0))
+            }
+            _ => (Column::Valises, 0),
+        };
+        let mut dialog = ValisesDialog {
             rows,
-            filter: Input::new("", COLS - 18),
             selected,
             top: 0,
             default: list.default_valise().map(str::to_string),
             live: Vec::new(),
             abandoned: Vec::new(),
-            filter_seen: String::new(),
+            projects,
+            p_selected,
+            p_top: 0,
+            column,
             end: ValisesEnd::Choose(false),
-        });
+        };
+        dialog.clamp();
+        // Valises — діалог вікна: переживає зміну сесії (TS-2.2).
+        let dialog = self.show_window_dialog(dialog);
         cx.notify();
+        // Стан lscode проєктів — у рядку під списками (LC-4.4).
+        self.projects_lscode_states(window, cx);
         // ● — з локального табору, без мережі (P-13.2).
         cx.spawn(async move |this, cx| {
             // Сесії табору (S-4.3); старий Opsbox — лише розпаковані валізи.
+            // Позначки — підказка: збій дає ту саму підказку, що й старий
+            // Opsbox (R-219).
             let (live, abandoned) = match crate::pickup::local_camp_sessions().await {
-                Some(rows) => (
+                Ok(Some(rows)) => (
                     rows.iter().map(|row| row.valise.clone()).collect(),
                     rows.iter().filter(|row| !row.held).map(|row| row.valise.clone()).collect(),
                 ),
-                None => (mc_session::valise::local_unpacked().await, Vec::new()),
+                Ok(None) | Err(_) => (mc_session::valise::local_unpacked().await, Vec::new()),
             };
             this.update(cx, |this, cx| {
                 this.modals.with::<ValisesDialog, _>(dialog, |dialog| {
@@ -200,16 +280,9 @@ impl McShell {
         .detach();
     }
 
-    /// Enter — switch valise у цьому вікні, Shift+Enter — нове вікно; рядок
-    /// `Create` — спершу нова валіза чи поінтер (P-13.2).
-    fn valises_choose(&mut self, mut dialog: ValisesDialog, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Enter у полі закінчує діалог повз `action`: вибір — за фільтром,
-        // який бачить людина (codeReview261017 R-05).
-        dialog.sync();
-        if let Some(text) = dialog.create() {
-            self.valise_create(&text, new_window, window, cx);
-            return;
-        }
+    /// Switch (Enter) — switch valise у цьому вікні, Sht-Enter — нове
+    /// вікно (P-13.2).
+    fn valises_choose(&mut self, dialog: ValisesDialog, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = dialog.current().map(|row| row.name.clone()) else {
             return;
         };
@@ -222,7 +295,7 @@ impl McShell {
         }
         if new_window {
             self.open_valise_window(&name, cx);
-        } else if self.valise_name() != Some(name.as_str()) {
+        } else if self.held_valise_name() != Some(name.as_str()) {
             self.switch_valise(name, cx);
         }
         let _ = window;
@@ -242,11 +315,37 @@ impl McShell {
         }, |_, _| {}, cx);
     }
 
-    /// Нова валіза з рядка Filter/New: `valise`, `host:valise` — тут;
+    /// `&New`: назва нової валізи в піддіалозі; Esc і порожня назва —
+    /// назад до списку (P-13.2).
+    fn valise_new_start(&mut self, cx: &mut Context<Self>) {
+        let dialog = crate::input_dialog::InputDialog::new("New valise", "Name (valise, host:valise or ptr->host:valise):".into(), Input::new(String::new(), 40), |this, text, window, cx| {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                this.valise_list_at(Show::Valise(None), window, cx);
+            } else {
+                this.valise_create(&text, window, cx);
+            }
+        })
+        .on_cancel(|this, window, cx| this.valise_list_at(Show::Valise(None), window, cx));
+        self.modals.show(dialog.boxed());
+        cx.notify();
+    }
+
+    /// Нова валіза з піддіалогу New: `valise`, `host:valise` — тут;
     /// `ptr->host:valise` — поінтер, а на `host` валіза створюється, якщо її
-    /// там нема.
-    fn valise_create(&mut self, text: &str, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let new = match NewValise::parse(text) {
+    /// там нема. Створено — список валіз з курсором на ній: Enter — switch,
+    /// Sht-Enter — нове вікно, як для будь-якої іншої.
+    fn valise_create(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Адресу табору розбирає той самий `Camp::of`, що й Switch: валіза з
+        // адресою, яка ніколи не розбереться, не створюється (R-106).
+        let new = NewValise::parse(text).and_then(|new| {
+            match &new {
+                NewValise::Local { camp, .. } => crate::camp::Camp::of(None, camp),
+                NewValise::Pointer { machine, .. } => crate::camp::Camp::of(Some(machine), ""),
+            }?;
+            Ok(new)
+        });
+        let new = match new {
             Ok(new) => new,
             Err(err) => {
                 self.modals.error(err);
@@ -261,16 +360,15 @@ impl McShell {
                 let mut seed = Vec::new();
                 if self.camp.same_as(camp) {
                     let mut point = mc_valise::ReturnPoint { right_active: self.active == Side::Right, ..Default::default() };
-                    for (panel, side) in point.panels.iter_mut().zip([Side::Left, Side::Right]) {
-                        panel.dir = self.list(side).cwd.display();
-                    }
+                    point.panels = [Side::Left, Side::Right].map(|side| self.panel_point(side));
                     seed.push((mc_valise::files::LEFTOFF, point.render().into_bytes()));
                 }
                 mc_valise::create_in(&dir, name, camp, &seed).map(|_| ()).map_err(|err| format!("Cannot create valise {name}\n{err}"))
             }
-            NewValise::Pointer { ptr, machine, name } => {
-                mc_valise::create_pointer_in(&dir, ptr, machine, name).map_err(|err| format!("Cannot create pointer {ptr}\n{err}"))
-            }
+            // Поінтер — лише після того, як валіза на тій машині є (R-238):
+            // невдача там не лишає мертвого запису, і Create можна повторити.
+            NewValise::Pointer { ptr, .. } if dir.join(ptr).symlink_metadata().is_ok() => Err(format!("Cannot create pointer {ptr}\n{}", std::io::Error::from(std::io::ErrorKind::AlreadyExists))),
+            NewValise::Pointer { .. } => Ok(()),
         };
         if let Err(err) = created {
             self.modals.error(err);
@@ -280,19 +378,13 @@ impl McShell {
         let entry = new.entry().to_string();
         match new {
             // Валізи на тій машині ще нема — створити, а потім відкривати.
-            NewValise::Pointer { machine, name, .. } => {
-                let asker = self.asker_client(cx);
-                // Переїзд — із сесії, з якої його просили: якщо вікно вже в
-                // іншій, валіза лише створена, і людині про це сказано.
-                let link = self.link_target();
+            NewValise::Pointer { ptr, machine, name } => {
+                let questions = self.ssh_questions(cx);
                 cx.spawn_in(window, async move |this, cx| {
-                    let made = crate::valise_origin::Origin::open(&machine, &name, true, asker).await;
+                    let made = crate::valise_origin::Origin::open(&machine, &name, true, &questions).await;
+                    let made = made.and_then(|_| mc_valise::create_pointer_in(&dir, &ptr, &machine, &name).map_err(|err| format!("Cannot create pointer {ptr}\n{err}")));
                     this.update_in(cx, |this, window, cx| match made {
-                        Ok(_) if new_window || this.still(&link) => this.open_created(entry, new_window, window, cx),
-                        Ok(_) => {
-                            this.modals.message("Valises", format!("Valise {name} is created on {machine}"));
-                            cx.notify();
-                        }
+                        Ok(_) => this.valise_list_at(Show::Valise(Some(entry)), window, cx),
                         Err(err) => {
                             this.modals.error(format!("Cannot create valise {name} on {machine}\n{err}"));
                             cx.notify();
@@ -302,15 +394,7 @@ impl McShell {
                 })
                 .detach();
             }
-            NewValise::Local { .. } => self.open_created(entry, new_window, window, cx),
-        }
-    }
-
-    fn open_created(&mut self, name: String, new_window: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        if new_window {
-            self.open_valise_window(&name, cx);
-        } else {
-            self.switch_valise(name, cx);
+            NewValise::Local { .. } => self.valise_list_at(Show::Valise(Some(entry)), window, cx),
         }
     }
 
@@ -336,10 +420,18 @@ impl McShell {
         // Своя сесія вікна в локальному таборі — позначена як поточна.
         let own = self.camp.own_local_session(self.link.id());
         cx.spawn(async move |this, cx| {
-            let rows = crate::pickup::local_camp_sessions().await.unwrap_or_default();
-            let rows: Vec<_> = rows
+            // Табору нема — сесій нема; табір відповів помилкою — не «нема»
+            // (SO-1.10, CE-4.6).
+            let listed = crate::pickup::local_camp_sessions().await;
+            let failed = listed.as_ref().err().cloned();
+            let rows: Vec<_> = listed
+                .ok()
+                .flatten()
+                .unwrap_or_default()
                 .into_iter()
-                .filter(|row| row.valise == id)
+                // Без ідентифікатора (поінтер, якого ще не відкривали) сесій
+                // валізи нема: порожнє поле в сесій без валізи — не збіг (R-116).
+                .filter(|row| !id.is_empty() && row.valise == id)
                 .map(|mut row| {
                     row.current = Some(row.id) == own;
                     row
@@ -353,7 +445,9 @@ impl McShell {
                         return;
                     };
                     this.dismiss(valises, cx);
-                    if rows.is_empty() {
+                    if let Some(err) = failed {
+                        this.notice(format!("Cannot list the sessions of the camp: {err}"), cx);
+                    } else if rows.is_empty() {
                         this.modals.message("Sessions", "No sessions of this valise on this computer");
                         cx.notify();
                     } else {
@@ -370,7 +464,9 @@ impl McShell {
     /// Чи можна перейменувати чи видалити валізу: не поточну й не ту, що
     /// розпакована в локальному таборі.
     fn valise_busy(&self, row: &ValiseRow, live: &[String]) -> Option<String> {
-        if self.valise_name() == Some(row.name.as_str()) {
+        // Поточна — валіза сесії вікна, а не валіза вікна без сесії (P-13.2,
+        // R-485).
+        if self.held_valise_name() == Some(row.name.as_str()) {
             return Some(format!("Valise \"{}\" is open in this window", row.name));
         }
         row.id
@@ -401,7 +497,7 @@ impl McShell {
     pub(crate) fn valise_rename(&mut self, old: String, new: String, window: &mut Window, cx: &mut Context<Self>) {
         let new = new.trim().to_string();
         if new == old || new.is_empty() {
-            self.valise_list(&ValiseList, window, cx);
+            self.valise_list_at(Show::Valise(Some(old)), window, cx);
             return;
         }
         if let Err(error) = mc_valise::rename(mc_valise::valises_dir().fs_path(), &old, &new) {
@@ -412,7 +508,7 @@ impl McShell {
         let mut list = mc_valise::ValiseList::load();
         list.rename(&old, &new);
         self.save_valise_list(&list, cx);
-        self.valise_list(&ValiseList, window, cx);
+        self.valise_list_at(Show::Valise(Some(new)), window, cx);
     }
 
     fn valise_remove_start(&mut self, dialog: ValisesDialog, cx: &mut Context<Self>) {
@@ -448,10 +544,10 @@ impl McShell {
             list.remove(&name);
             self.save_valise_list(&list, cx);
         }
-        self.valise_list(&ValiseList, window, cx);
+        self.valise_list_at(Show::Valise(None), window, cx);
     }
 
-    /// `MoveCamp` (Alt+Shift+M): рядок хоста з попереднім значенням
+    /// `MoveCamp` (Alt-F6): рядок хоста з попереднім значенням
     /// історії (P-13.5).
     pub(crate) fn move_camp(&mut self, _: &MoveCamp, _w: &mut Window, cx: &mut Context<Self>) {
         let last = self.camp_history.last().cloned().unwrap_or_default();
@@ -464,12 +560,7 @@ impl McShell {
     pub(crate) fn move_camp_to(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         let host = host.trim().to_string();
         // Адреса, що не розбирається, — Move не починається (EN-6.2).
-        let machine = self.valise.as_ref().and_then(|valise| valise.machine.clone());
-        if let Err(err) = crate::camp::Camp::of(machine.as_deref(), &host) {
-            self.modals.error(err);
-            cx.notify();
-            return;
-        }
+        let machine = self.binding.valise().and_then(|valise| valise.machine.clone());
         let camp = match crate::camp::Camp::of(machine.as_deref(), &host) {
             Ok(camp) => camp,
             Err(err) => {
@@ -480,37 +571,41 @@ impl McShell {
         };
         self.camp_history.retain(|h| *h != host);
         self.camp_history.push(host.clone());
-        // Move несе каталоги панелей у новий табір; валіза та сама.
-        let pending = crate::link::Pending::dirs([Side::Left, Side::Right].map(|side| self.list(side).cwd.clone()));
+        // Move несе каталоги панелей у новий табір, але сам нікуди, крім
+        // нього, не підключається; валіза та сама. Валіза,
+        // що ще не стартувала, приносить своє місце точкою повернення
+        // (WB-1.3, R-30).
+        let pending = self.carry_panels().moved_to(&camp);
         let destination = crate::link::Destination { camp, valise: crate::link::NewValise::Same, take: mc_session::Take::New, pending };
         // У валізу її пише OK діалогу, як історію будь-якого поля (B-019).
         self.relocate_start(Relocation::Move { host, destination }, window, cx);
     }
 
-    /// Переїзд починається із закриття сесії (P-13.4): Code screens,
-    /// «Still running», потім сам переїзд (`relocate`).
+    /// Переїзд починається із закриття сесії (P-13.4): те саме питання,
+    /// що й вихід (PRD §36.3.3), потім сам переїзд (`relocate`).
     pub(crate) fn relocate_start(&mut self, relocation: Relocation, window: &mut Window, cx: &mut Context<Self>) {
-        self.quit = Some(crate::dialogs::Quitting::relocate(relocation));
-        self.quit_now(window, cx);
+        self.quit = Some(crate::dialogs::Quitting::relocate(relocation, self.debts.mark()));
+        self.quit_assess(true, window, cx);
     }
 
     /// Сесію закрито (чи лишено через Keep): вікно — в новий табір (P-13.3)
     /// одним входом (TS-10.2).
     pub(crate) fn relocate(&mut self, relocation: Relocation, keep: bool, _window: &mut Window, cx: &mut Context<Self>) {
         // Точка повернення — у стару валізу.
+        // Справа, яку вікно доводить до кінця (quit-debts QD-1.3).
         if let Some(point) = self.write_return_point() {
-            cx.spawn(async move |_, _| point.await).detach();
+            self.debts.owe(point, cx);
         }
         let leave = if keep { crate::link::Leave::Keep } else { crate::link::Leave::Close };
         self.enter_camp(relocation.destination(), leave, cx);
     }
 
     /// Усе, що жило в старій сесії, — геть: shells, стеження, Code screens,
-    /// розпакування. Повертає відкриті файли (шлях, чи в редакторі).
-    pub(crate) fn reset_session_state(&mut self, cx: &mut Context<Self>) -> Vec<(mc_vfs::VfsPath, bool)> {
+    /// розпакування.
+    pub(crate) fn reset_session_state(&mut self, cx: &mut Context<Self>) {
         // Вихід, розпочатий у старому світі, у новому не доводиться
         // (SPEC transitions TS-2.1), як і в `quit_cmd`.
-        self.quit = None;
+        self.quit_cancel();
         // Новий світ: діалоги старого — геть, і в стеку, і відкладені; кінець
         // `Dismissed`, продовження нічого не робить із сесією (TS-2.2).
         // Діалоги вікна (з'єднання, валізи, повідомлення) лишаються.
@@ -523,6 +618,8 @@ impl McShell {
         for ticket in self.session.reset() {
             self.dismiss(ticket, cx);
         }
+        // Поточна валіза пішла разом із сесією (WB-1.2).
+        self.binding.session_gone();
         // Prompt — вікна: доповнення й питання знімаються, рядок і історія
         // лишаються (EN-11.4).
         self.prompt.session_reset();
@@ -533,28 +630,17 @@ impl McShell {
             self.content_mut(side).session_reset();
         }
         self.lsp_reset(cx);
-        let files = self.open_files();
+        self.trail = Default::default();
         // Екрани — лише з локальними наслідками (OP-6.4): репліки документів
         // лишаються в сесії для підхоплення (`relocate` з Keep), тож
         // `Document.close` не кличеться. Позначки відновлених чернеток
         // (codeReview261002 #46) — поле екрана, зникають разом з ним.
         self.drop_all_screens(cx);
         cx.notify();
-        files
-    }
-
-    /// Відкриті файли екранів: шлях і чи в редакторі.
-    pub(crate) fn open_files(&self) -> Vec<(mc_vfs::VfsPath, bool)> {
-        self.all_screens()
-            .filter_map(|screen| match screen {
-                crate::screens::Screen::File(file) => file.named().map(|path| (path.clone(), file.mode() == crate::views::FileMode::Edit)),
-                _ => None,
-            })
-            .collect()
     }
 
     /// Що працює в сесії (P-13.4, SH-14.5): Runs і файлові операції.
-    fn running_shells(&self, _cx: &Context<Self>) -> Vec<String> {
+    pub(crate) fn running_shells(&self) -> Vec<String> {
         let mut running = self.running_runs(COLS);
         if self.link.gone() {
             return running;
@@ -567,74 +653,105 @@ impl McShell {
         }
         running
     }
-
-    /// Перший крок закриття сесії (P-13.4, bigjob screen-cache EK-4.2): якщо
-    /// в shells щось працює — питання. `false` — закриття чекає відповіді.
-    pub(crate) fn session_close_confirmed(&mut self, cx: &mut Context<Self>) -> bool {
-        let running = self.running_shells(cx);
-        if running.is_empty() {
-            return true;
-        }
-        let title = match self.quit.as_ref().and_then(|quit| quit.relocation.as_ref()) {
-            Some(Relocation::Switch { name, .. }) => format!("Switch to \"{name}\""),
-            Some(Relocation::Move { host, .. }) => format!("Move camp to {}", if host.is_empty() { "localhost" } else { host }),
-            Some(Relocation::Pickup { label, .. }) => format!("Pick up \"{label}\""),
-            None => "Close window".to_string(),
-        };
-        let mut text = String::from("Still running in this window:");
-        for line in running {
-            text.push_str("\n  ");
-            text.push_str(&line);
-        }
-        // Keep — і на хрестику: лишену сесію можна підхопити (S-6.1).
-        let buttons: &'static [&'static str] = &["&Close", "&Keep", "C&ancel"];
-        self.modals.show(crate::query::QueryDialog::new(Box::leak(title.into_boxed_str()), text, buttons, 2, false, move |this, answer, window, cx| {
-            this.answer_close_session(answer, window, cx);
-        }).boxed());
-        cx.notify();
-        false
-    }
-
-    /// Відповідь на «Still running»: Close — закрити й перейти, Keep — стара
-    /// сесія працює далі без вікна, а вікно переходить, Cancel — лишитися.
-    pub(crate) fn answer_close_session(&mut self, answer: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let keep = answer == Some(1);
-        match answer {
-            Some(0) => self.quit_answered(Some(false), window, cx),
-            _ if keep => self.quit_answered(Some(true), window, cx),
-            _ => self.quit = None,
-        }
-    }
 }
 
 impl ValisesDialog {
-    /// Кнопка за номером у [`BUTTONS`].
-    fn button(&mut self, button: usize, cx: &mut crate::dialog::DialogCx) -> DialogKey {
-        self.sync();
-        match button {
-            0 => {
+    /// Кнопка з підписом `label` колонки у фокусі (P-13.2, A-7.2).
+    fn button(&mut self, label: &str, cx: &mut crate::dialog::DialogCx) -> DialogKey {
+        if self.column == Column::Projects {
+            return self.project_button(label, cx);
+        }
+        match label {
+            "S&witch" if self.current().is_some() => {
+                self.end = ValisesEnd::Choose(false);
+                DialogKey::Done
+            }
+            "&New" => {
+                self.end = ValisesEnd::New;
+                DialogKey::Done
+            }
+            "Set &default" => {
                 let Some(name) = self.current().map(|row| row.name.clone()) else { return DialogKey::Taken };
                 let new = if self.default.as_deref() == Some(name.as_str()) { None } else { Some(name) };
                 self.default = new.clone();
                 cx.after(move |shell, _, cx| shell.valise_set_default(new, cx));
                 DialogKey::Taken
             }
-            1 if self.current().is_some() => {
+            "&Rename" if self.current().is_some() => {
                 self.end = ValisesEnd::Rename;
                 DialogKey::Done
             }
-            2 if self.current().is_some() => {
+            "Re&move" if self.current().is_some() => {
                 self.end = ValisesEnd::Remove;
                 DialogKey::Done
             }
-            3 => {
-                if let Some(id) = self.visible().get(self.selected).and_then(|row| row.id.clone()) {
+            "&Sessions" => {
+                if let Some(row) = self.current() {
+                    // Без ідентифікатора (поінтер, якого ще не відкривали) —
+                    // сесій цієї валізи тут нема (S-4.3, R-239).
+                    let id = row.id.clone().unwrap_or_default();
                     let ticket = cx.ticket;
                     cx.after(move |shell, window, cx| shell.valise_sessions(ticket, id, window, cx));
                 }
                 DialogKey::Taken
             }
             _ => DialogKey::Taken,
+        }
+    }
+
+    /// Кнопки колонки проєктів: Chats — проєкт стає поточним, далі його chats;
+    /// New, Edit і Remove закривають вікно і повертають до нього після
+    /// відповіді (PJ-3.2); Code index і Reindex — поверх вікна (LC-3.1, LC-4.1).
+    fn project_button(&mut self, label: &str, cx: &mut crate::dialog::DialogCx) -> DialogKey {
+        if self.projects.is_none() {
+            return DialogKey::Taken;
+        }
+        if label == "&New" {
+            self.end = ValisesEnd::ProjectNew;
+            return DialogKey::Done;
+        }
+        let Some(name) = self.current_project() else { return DialogKey::Taken };
+        match label {
+            "&Chats" => self.end = ValisesEnd::Chats(name),
+            "&Edit" => self.end = ValisesEnd::ProjectEdit(name),
+            "Re&move" => self.end = ValisesEnd::ProjectRemove(name),
+            "Code &index" | "Rein&dex" => {
+                let reindex = label == "Rein&dex";
+                cx.after(move |shell, window, cx| shell.project_index(&name, reindex, window, cx));
+                return DialogKey::Taken;
+            }
+            _ => return DialogKey::Taken,
+        }
+        DialogKey::Done
+    }
+
+    /// Рядок під списками: про валізу під курсором — куди веде поінтер і
+    /// default camp; про проєкт — каталог і стан lscode (LC-4.4).
+    fn status(&self, shell: &McShell) -> String {
+        match self.column {
+            Column::Valises => {
+                let Some(row) = self.current() else { return String::new() };
+                let mut text = row.name.clone();
+                if let Some(target) = &row.pointer {
+                    text.push_str(&format!(" -> {target}"));
+                }
+                if !row.camp.is_empty() {
+                    text.push_str(&format!(" @{}", row.camp));
+                }
+                if row.dead {
+                    text.push_str(" (unreachable)");
+                }
+                text
+            }
+            Column::Projects => {
+                let Some(names) = &self.projects else { return "There is no valise in this window: projects live in a valise".into() };
+                let Some(name) = names.get(self.p_selected) else { return "No projects: New makes one".into() };
+                match shell.projects.iter().find(|p| &p.name == name) {
+                    Some(p) if p.dir.is_empty() => format!("(no directory)  {}", shell.project_lscode_state(&p.dir)),
+                    Some(p) => format!("{}  {}", shell.host_facts().tilde(&std::path::Path::new(&p.dir).into()).display(), shell.project_lscode_state(&p.dir)),
+                    None => format!("Project \"{name}\" is not in the valise any more"),
+                }
+            }
         }
     }
 }
@@ -644,76 +761,117 @@ impl crate::dialog::Dialog for ValisesDialog {
         "valises"
     }
 
-    /// Кнопок скасування нема: Esc — `Cancelled`. Set default і Sessions
-    /// лишають діалог.
+    /// Лише кнопки колонки у фокусі (I-11.11a): вліво-вправо ходять по них,
+    /// Enter натискає виділену; типова — перша. Кнопки скасування нема: Esc —
+    /// `Cancelled`. Set default, Sessions, Code index і Reindex лишають вікно.
     fn widgets(&self) -> Vec<Widget> {
-        let mut widgets = vec![Widget::list(V_LIST), Widget::labeled_field(V_FILTER, "")];
-        widgets.extend(BUTTONS.iter().enumerate().map(|(i, label)| {
-            let button = Widget::button(V_BUTTON + i, *label);
-            if i == 0 || i == 3 { button.stays() } else { button }
-        }));
-        widgets
-    }
-
-    fn field(&mut self, id: WidgetId) -> Option<&mut Input> {
-        (id == V_FILTER).then_some(&mut self.filter)
-    }
-
-    /// Список: стрілки, Enter (Shift+Enter — нове вікно), а набір іде в
-    /// поле Filter/New — і зі списку. Alt+літера — кнопкам, базі.
-    fn key(&mut self, keystroke: &gpui::Keystroke, _: &mut crate::dialog::DialogCx) -> DialogKey {
-        self.sync();
-        let m = &keystroke.modifiers;
-        match keystroke.key.as_str() {
-            _ if m.alt => return DialogKey::Pass,
-            "up" => self.selected = self.selected.saturating_sub(1),
-            "down" => self.selected += 1,
-            "pageup" => self.selected = self.selected.saturating_sub(LIST_ROWS - 1),
-            "pagedown" => self.selected += LIST_ROWS - 1,
-            "enter" => {
-                self.end = ValisesEnd::Choose(m.shift);
-                return DialogKey::Done;
-            }
-            _ => {
-                if !self.filter.handle_key(keystroke) {
-                    return DialogKey::Pass;
+        let column = self.column;
+        column
+            .buttons()
+            .iter()
+            .flatten()
+            .map(|label| {
+                let button = Widget::button(column.button_id(label), *label);
+                match *label {
+                    "S&witch" | "&Chats" => button.default(),
+                    "Set &default" | "&Sessions" | "Code &index" | "Rein&dex" => button.stays(),
+                    _ => button,
                 }
-                self.sync();
+            })
+            .collect()
+    }
+
+    fn initial_focus(&self) -> Option<WidgetId> {
+        Some(self.column.default_id())
+    }
+
+    /// Tab і Sht-Tab — між колонками; без валізи колонка одна.
+    fn action(&mut self, action: &dyn gpui::Action, cx: &mut crate::dialog::DialogCx) -> DialogKey {
+        let any = action.as_any();
+        if !(any.is::<crate::DialogNext>() || any.is::<crate::DialogPrev>()) || self.projects.is_none() {
+            return DialogKey::Pass;
+        }
+        let other = if self.column == Column::Valises { Column::Projects } else { Column::Valises };
+        self.focus(other, cx);
+        DialogKey::Taken
+    }
+
+    /// Клавіші списку колонки у фокусі — за будь-якої виділеної кнопки:
+    /// вгору-вниз по рядках; у валіз Sht-Enter — валіза в новому вікні, у
+    /// проєктів F4 — правити, F8 і Del — прибрати, F5 — опис lscode, F6 —
+    /// індексація.
+    fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut crate::dialog::DialogCx) -> DialogKey {
+        let m = &keystroke.modifiers;
+        if m.alt || m.control || m.platform {
+            return DialogKey::Pass;
+        }
+        let key = keystroke.key.as_str();
+        if self.column == Column::Projects && !m.shift {
+            let label = match key {
+                "f4" => Some("&Edit"),
+                "f8" | "delete" => Some("Re&move"),
+                "f5" => Some("Code &index"),
+                "f6" => Some("Rein&dex"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                return self.project_button(label, cx);
             }
         }
+        if key == "enter" && m.shift && self.column == Column::Valises {
+            if self.current().is_none() {
+                return DialogKey::Taken;
+            }
+            self.end = ValisesEnd::Choose(true);
+            return DialogKey::Done;
+        }
+        if m.shift {
+            return DialogKey::Pass;
+        }
+        let (selected, len) = match self.column {
+            Column::Valises => (&mut self.selected, self.rows.len()),
+            Column::Projects => (&mut self.p_selected, self.projects.as_ref().map_or(0, |names| names.len())),
+        };
+        match key {
+            "up" => *selected = selected.saturating_sub(1),
+            "down" => *selected += 1,
+            "pageup" => *selected = selected.saturating_sub(LIST_ROWS - 1),
+            "pagedown" => *selected += LIST_ROWS - 1,
+            "home" => *selected = 0,
+            "end" => *selected = len.saturating_sub(1),
+            _ => return DialogKey::Pass,
+        }
         self.clamp();
         DialogKey::Taken
     }
 
-    /// Enter на списку чи в полі — switch valise.
-    fn action(&mut self, action: &dyn gpui::Action, _: &mut crate::dialog::DialogCx) -> DialogKey {
-        self.sync();
-        if action.as_any().is::<DialogOk>() {
-            self.end = ValisesEnd::Choose(false);
-            return DialogKey::Done;
-        }
-        DialogKey::Pass
-    }
-
+    /// Кнопка — Enter на виділеній, літера чи клік; після дії виділення
+    /// вертається на типову кнопку колонки (I-11.11a).
     fn pressed(&mut self, id: WidgetId, cx: &mut crate::dialog::DialogCx) -> DialogKey {
-        self.button(id - V_BUTTON, cx)
+        let Some(label) = self.column.label(id) else { return DialogKey::Pass };
+        let result = self.button(label, cx);
+        cx.set_focus(self.column.default_id());
+        result
     }
 
+    /// Клік на рядку переводить фокус у його колонку; подвійний — типова дія.
     fn click_row(&mut self, index: usize, clicks: usize, cx: &mut crate::dialog::DialogCx) -> DialogKey {
-        cx.set_focus(V_LIST);
-        self.sync();
-        self.selected = index;
-        self.clamp();
-        if clicks >= 2 {
-            self.end = ValisesEnd::Choose(false);
-            return DialogKey::Done;
+        let column = if index >= PROJECT_ROW { Column::Projects } else { Column::Valises };
+        match column {
+            Column::Valises => self.selected = index,
+            Column::Projects => self.p_selected = index - PROJECT_ROW,
         }
-        DialogKey::Taken
+        self.clamp();
+        self.focus(column, cx);
+        if clicks < 2 {
+            return DialogKey::Taken;
+        }
+        self.button(column.buttons()[0][0], cx)
     }
 
-    fn wheel(&mut self, _: usize, up: bool, _: &mut crate::dialog::DialogCx) -> DialogKey {
-        self.sync();
-        self.selected = if up { self.selected.saturating_sub(1) } else { self.selected + 1 };
+    fn wheel(&mut self, part: usize, up: bool, _: &mut crate::dialog::DialogCx) -> DialogKey {
+        let selected = if part == 0 { &mut self.selected } else { &mut self.p_selected };
+        *selected = if up { selected.saturating_sub(1) } else { *selected + 1 };
         self.clamp();
         DialogKey::Taken
     }
@@ -721,19 +879,15 @@ impl crate::dialog::Dialog for ValisesDialog {
     fn render(&self, rcx: &crate::dialog::RenderCx) -> crate::dialog::DialogView {
         let theme = rcx.theme(false);
         let m = rcx.metrics();
-        let width = (COLS - 6).min(rcx.columns.saturating_sub(6)).max(20);
-        let list_cols = width + 2;
-        let mut texts: Vec<String> = self
-            .visible()
+        let width = (COLS - 6).min(rcx.columns.saturating_sub(6)).max(30);
+        // Обидві колонки разом із вертикальною рискою — на ширину списку
+        // старого діалогу (`width + 2`, лівий край — під рамкою відступу).
+        let left = VALISE_COLS.min(width / 2);
+        let right = (width + 2).saturating_sub(left + 1);
+        let texts: Vec<String> = self
+            .rows
             .iter()
             .map(|row| {
-                let mut name = match &row.pointer {
-                    Some(target) => format!("{} -> {target}", row.name),
-                    None => row.name.clone(),
-                };
-                if !row.camp.is_empty() {
-                    name.push_str(&format!(" @{}", row.camp));
-                }
                 let default = if self.default.as_deref() == Some(row.name.as_str()) { "✓" } else { " " };
                 // ○ — є покинуті сесії (S-4.3), ● — сесії з вікном.
                 let live = if row.id.as_ref().is_some_and(|id| self.abandoned.contains(id)) {
@@ -745,30 +899,52 @@ impl crate::dialog::Dialog for ValisesDialog {
                 } else {
                     " "
                 };
-                let name = mc_text::truncate_middle(&name, list_cols.saturating_sub(8));
-                format!(" {}{default} {live}", pad_right(&name, list_cols.saturating_sub(7)))
+                // Поінтер — `->` за назвою; куди саме, видно в рядку під списками.
+                let name = if row.pointer.is_some() { format!("{} ->", row.name) } else { row.name.clone() };
+                let name = mc_text::truncate_middle(&name, left.saturating_sub(7));
+                format!(" {}{default} {live}", pad_right(&name, left.saturating_sub(6)))
             })
             .collect();
-        if let Some(text) = self.create() {
-            texts.push(format!(" Create \"{text}\""));
+        // Курсор колонки у фокусі — у кольорі фокуса списку, іншої — тихіший.
+        let style = |column: Column| if self.column == column { theme.listbox_focus } else { theme.dialog_focus };
+        let valises = mc_widget::listbox_rows(&texts, self.top, self.selected, LIST_ROWS, left, theme.dialog, style(Column::Valises), m);
+        // Рядки проєктів — свої, щоб клік знав колонку (`PROJECT_ROW`).
+        let names: &[String] = self.projects.as_deref().map_or(&[], |names| names.as_slice());
+        let mut projects = div().flex().flex_col().flex_none();
+        for i in 0..LIST_ROWS {
+            let index = self.p_top + i;
+            let row_style = if index == self.p_selected && index < names.len() { style(Column::Projects) } else { theme.dialog };
+            let text = names.get(index).map(|name| mc_text::truncate_middle(name, right.saturating_sub(2))).unwrap_or_default();
+            let line = div().flex().flex_none().child(div().flex_none().w(m.cell_width)).child(rcx.text(pad_right(&text, right.saturating_sub(1)), row_style, None));
+            projects = projects.child(if index < names.len() { rcx.row(line, PROJECT_ROW + index) } else { line.into_any_element() });
         }
-        let on_list = rcx.focused(V_LIST);
-        let list_style = if on_list { theme.listbox_focus } else { theme.dialog_focus };
-        // Фільтр щойно змінився — вибір уже на першому рядку.
-        let (top, selected) = if self.filter.value() != self.filter_seen { (0, 0) } else { (self.top, self.selected) };
-        let list = mc_widget::listbox_rows(&texts, top, selected, LIST_ROWS, list_cols, theme.dialog, list_style, m);
-        // Літери зі списку теж ідуть у поле: курсор у ньому — і з фокусом на списку.
-        let typing = on_list || rcx.focused(V_FILTER);
-        let filter = rcx.input(self.filter.render_field(self.filter.style(&theme), m, width.saturating_sub(12), typing), V_FILTER);
-        let buttons: Vec<WidgetId> = (0..BUTTONS.len()).map(|i| V_BUTTON + i).collect();
+        let mut bar = div().flex().flex_col().flex_none();
+        for _ in 0..=LIST_ROWS {
+            bar = bar.child(rcx.text("│".into(), theme.dialog, None));
+        }
+        let header = |title: &str, cols: usize| rcx.text(pad_right(&format!(" {title}"), cols), theme.dialog_title, None);
+        let column = |head: AnyElement, list: AnyElement| div().flex().flex_col().flex_none().child(head).child(list);
+        let lists = div()
+            .flex()
+            .ml(-m.cell_width)
+            .child(column(header("Valises", left), rcx.wheel(valises, 0)))
+            .child(bar)
+            .child(column(header("Projects", right), rcx.wheel(projects, 1)));
+        let status = mc_text::truncate_middle(&self.status(rcx.shell), width);
+        // Два рядки кнопок колонки у фокусі з одного краю, по центру ширшого.
+        let col = self.column;
+        let rows = col.buttons().map(|labels| labels.iter().map(|label| col.button_id(label)).collect::<Vec<_>>());
+        let widest = rows.iter().map(|ids| rcx.buttons_width(ids)).max().unwrap_or(0);
+        let x = ((width + 6).saturating_sub(widest) / 2).saturating_sub(3);
         let body = div()
             .flex()
             .flex_col()
-            .child(rcx.wheel(div().ml(-m.cell_width).child(list), 0))
+            .child(lists)
             .child(mc_widget::separator(width, theme.dialog, m))
-            .child(div().flex().child(rcx.text("Filter/New: ".into(), theme.dialog, None)).child(filter))
+            .child(rcx.text(pad_right(&status, width), theme.dialog, None))
             .child(mc_widget::separator(width, theme.dialog, m))
-            .child(rcx.button_row(&buttons, width, &theme))
+            .child(rcx.button_row_at(&rows[0], x, &theme))
+            .child(rcx.button_row_at(&rows[1], x, &theme))
             .into_any_element();
         crate::dialog::DialogView::new("Valises", width, body).at(crate::dialog::Place::Center)
     }
@@ -777,10 +953,15 @@ impl crate::dialog::Dialog for ValisesDialog {
         if end != crate::dialog::DialogEnd::Done {
             return;
         }
-        match self.end {
+        match self.end.clone() {
             ValisesEnd::Choose(new_window) => shell.valises_choose(*self, new_window, window, cx),
+            ValisesEnd::New => shell.valise_new_start(cx),
             ValisesEnd::Rename => shell.valise_rename_start(*self, cx),
             ValisesEnd::Remove => shell.valise_remove_start(*self, cx),
+            ValisesEnd::Chats(name) => shell.project_chosen(Some(name), window, cx),
+            ValisesEnd::ProjectNew => shell.project_edit(None, window, cx),
+            ValisesEnd::ProjectEdit(name) => shell.project_edit_named(&name, window, cx),
+            ValisesEnd::ProjectRemove(name) => shell.project_remove_ask(&name, window, cx),
         }
     }
 

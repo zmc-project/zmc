@@ -32,6 +32,9 @@ pub enum RunKind {
     Wide,
     /// Одна клітинка, складена з `len` знаків (базовий і комбінувальні).
     Combined,
+    /// Широкий знак з комбінувальними: дві клітинки, складені з `len` знаків
+    /// (японська кана в NFD, склади з чамо; SH-10.2, R-42).
+    WideCombined,
 }
 
 /// Відрізок рядка кадру (OP-8.12): стиль, вид і довжина в одному `u32` —
@@ -49,6 +52,7 @@ impl Run {
             RunKind::Normal => 0,
             RunKind::Wide => 1,
             RunKind::Combined => 2,
+            RunKind::WideCombined => 3,
         };
         (u32::from(self.style) << 16) | (kind << 14) | self.len.min(MAX_LEN)
     }
@@ -57,6 +61,7 @@ impl Run {
         let kind = match (run >> 14) & 3 {
             1 => RunKind::Wide,
             2 => RunKind::Combined,
+            3 => RunKind::WideCombined,
             _ => RunKind::Normal,
         };
         Self { style: (run >> 16) as u16, kind, len: run & MAX_LEN }
@@ -71,7 +76,8 @@ pub struct FrameLine {
     pub text: String,
     pub runs: Vec<u32>,
     /// Місце в документі: логічний рядок і знак, з якого рядок починається.
-    pub line: u32,
+    /// Номер наскрізний (TM-3.6, DR-431).
+    pub line: u64,
     pub offset: u32,
 }
 
@@ -108,7 +114,7 @@ mod tests {
 
     #[test]
     fn відрізок_туди_й_назад() {
-        for kind in [RunKind::Normal, RunKind::Wide, RunKind::Combined] {
+        for kind in [RunKind::Normal, RunKind::Wide, RunKind::Combined, RunKind::WideCombined] {
             let run = Run { style: 0xabcd, kind, len: 77 };
             assert_eq!(Run::unpack(run.pack()), run);
         }

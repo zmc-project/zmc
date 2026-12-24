@@ -11,13 +11,6 @@ struct Record {
     subtype: Option<String>,
 }
 
-fn records(bytes: &[u8]) -> impl Iterator<Item = (usize, Record)> + '_ {
-    bytes
-        .split(|&b| b == b'\n')
-        .enumerate()
-        .filter_map(|(ix, line)| serde_json::from_slice::<Record>(line).ok().map(|record| (ix, record)))
-}
-
 /// Текст, яким заміняється прибраний знімок.
 pub const IMAGE_REMOVED: &str = "[image removed by ZMC]";
 
@@ -26,22 +19,43 @@ pub const IMAGE_REMOVED: &str = "[image removed by ZMC]";
 /// [`IMAGE_REMOVED`], `toolUseResult.file.base64` — порожнім рядком.
 /// Ланцюжок `uuid` не змінюється. Друге — скільки знімків прибрано.
 pub fn strip_images(bytes: &[u8]) -> (Vec<u8>, usize) {
-    let Some(boundary) = records(bytes)
-        .filter(|(_, r)| r.kind.as_deref() == Some("system") && r.subtype.as_deref() == Some("compact_boundary"))
-        .map(|(ix, _)| ix)
-        .last()
-    else {
+    let Ok(Some(boundary)) = last_boundary(bytes) else {
         return (bytes.to_vec(), 0);
     };
-    let mut removed = 0;
     let mut out = Vec::with_capacity(bytes.len());
-    for (ix, line) in bytes.split(|&b| b == b'\n').enumerate() {
-        if ix > 0 {
-            out.push(b'\n');
+    let removed = strip_lines(bytes, boundary, &mut out).unwrap_or_default();
+    (out, removed)
+}
+
+/// Рядок останньої межі стиснення контексту — проходом рядками, без
+/// транскрипту в пам'яті (R-105).
+pub fn last_boundary(read: impl std::io::BufRead) -> std::io::Result<Option<usize>> {
+    let mut last = None;
+    for (ix, line) in read.split(b'\n').enumerate() {
+        let line = line?;
+        if contains(&line, b"compact_boundary")
+            && let Ok(record) = serde_json::from_slice::<Record>(&line)
+            && record.kind.as_deref() == Some("system")
+            && record.subtype.as_deref() == Some("compact_boundary")
+        {
+            last = Some(ix);
         }
-        let has_image = ix < boundary && (contains(line, b"\"image\"") || contains(line, b"\"base64\""));
+    }
+    Ok(last)
+}
+
+/// Рядки `read` у `out`, зі знімками до рядка `boundary` прибраними
+/// (`strip_images`); переводи рядків — як були. Скільки знімків прибрано.
+pub fn strip_lines(read: impl std::io::BufRead, boundary: usize, out: &mut dyn std::io::Write) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for (ix, line) in read.split(b'\n').enumerate() {
+        let line = line?;
+        if ix > 0 {
+            out.write_all(b"\n")?;
+        }
+        let has_image = ix < boundary && (contains(&line, b"\"image\"") || contains(&line, b"\"base64\""));
         let stripped = has_image
-            .then(|| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .then(|| serde_json::from_slice::<serde_json::Value>(&line).ok())
             .flatten()
             .and_then(|mut value| {
                 let count = strip_value(&mut value);
@@ -50,12 +64,12 @@ pub fn strip_images(bytes: &[u8]) -> (Vec<u8>, usize) {
         match stripped {
             Some((Some(line), count)) => {
                 removed += count;
-                out.extend_from_slice(&line);
+                out.write_all(&line)?;
             }
-            _ => out.extend_from_slice(line),
+            _ => out.write_all(&line)?,
         }
     }
-    (out, removed)
+    Ok(removed)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

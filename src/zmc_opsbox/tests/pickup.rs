@@ -5,6 +5,8 @@
 // Тест готує файли прямим записом (bigjob place-io OP-1.4).
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::rc::Rc;
 
 use futures::StreamExt as _;
@@ -57,30 +59,26 @@ impl Opsbox {
         Self { id }
     }
 
-    /// `attach` (з номером сесії — у її потік) і рукостискання від машини
+    /// З'єднання (з номером сесії — у її потік) і рукостискання від машини
     /// `machine`.
-    async fn connect(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, machine: &str) -> (CampLink, std::process::Child) {
+    async fn connect(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, machine: &str) -> (CampLink, common::Wire) {
         let (camp, child, _) = self.connect_watched(ex, resume, machine, mc_proto::BUILD).await;
         (camp, child)
     }
 
     /// Те саме, ще й зі збіркою, яку клієнт називає, і сигналом кінця з'єднання.
-    async fn connect_watched(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, machine: &str, build: &str) -> (CampLink, std::process::Child, futures::channel::oneshot::Receiver<()>) {
+    async fn connect_watched(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, machine: &str, build: &str) -> (CampLink, common::Wire, futures::channel::oneshot::Receiver<()>) {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        if let Some(resume) = resume {
-            command.arg(resume.to_string());
+        command.arg("ensure");
+        // Нова сесія — зі збіркою Pult, як у `mc_session` (P-5.5, WB-4.1).
+        if resume.is_none() {
+            command.args(["--build", build]);
         }
-        let mut child = command
+        command
             .env("ZMC_TMPDIR", std::env::temp_dir().join(format!("zmc-run-{}", self.id)))
-            .env("XDG_STATE_HOME", std::env::temp_dir().join(format!("zmc-state-{}", self.id)))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = smol::Unblock::new(child.stdin.take().unwrap());
-        let stdout = smol::Unblock::new(child.stdout.take().unwrap());
-        let (connection, driver) = mc_session::connect_stream(stdout, stdin);
+            .env("XDG_STATE_HOME", std::env::temp_dir().join(format!("zmc-state-{}", self.id)));
+        let mut child = common::enter(&mut command, resume);
+        let (connection, driver) = child.connection();
         let (ended, end) = futures::channel::oneshot::channel();
         ex.spawn(async move {
             driver.await;
@@ -100,7 +98,7 @@ async fn sleep(ms: u64) {
 }
 
 async fn take(camp: &CampLink, how: Take, window: u64) -> Result<(Host, u64, Vec<u8>), TakeError> {
-    let taken = camp.take(how, window, Rc::new(mc_session::NoAsker)).await?;
+    let taken = camp.take(how, window).await?;
     Ok((taken.host, taken.id, taken.return_point.into_bytes()))
 }
 
@@ -136,7 +134,7 @@ fn сесію_підхоплює_нове_вікно() {
     smol::block_on(ex.run(async {
         // Вікно A: сесія з валізою, точкою повернення й копіюванням, що
         // питає про перезапис; вікно зникає посеред питання.
-        let (a, mut a_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (a, a_child) = opsbox.connect(&ex, None, "laptop").await;
         let (session, id, _) = take(&a, Take::New, 1).await.unwrap();
         let (unpacked, _events) = session.valise().unpack("uuid-1", b"", None, "servers");
         unpacked.await.unwrap();
@@ -156,12 +154,11 @@ fn сесію_підхоплює_нове_вікно() {
         ex.spawn(copy).detach();
         // Питання лишається без відповіді: вікно зникає посеред нього.
         let _unanswered = conflict(&mut asked).await;
-        a_child.kill().unwrap();
-        a_child.wait().unwrap();
+        a_child.cut();
         drop((a, session, _unanswered));
 
         // Вікно B бачить покинуту сесію в списку.
-        let (b, mut b_child) = opsbox.connect(&ex, None, "desktop").await;
+        let (b, b_child) = opsbox.connect(&ex, None, "desktop").await;
         let mut listed = Vec::new();
         for _ in 0..40 {
             sleep(100).await;
@@ -173,8 +170,7 @@ fn сесію_підхоплює_нове_вікно() {
         let found = listed.iter().find(|s| s.0 == id).unwrap_or_else(|| panic!("{listed:?}"));
         assert_eq!((found.1.as_str(), found.2.as_str(), found.3, found.4), ("servers", "laptop", false, 1), "{listed:?}");
         assert!(found.5 > 0, "відколи без вікна");
-        b_child.kill().unwrap();
-        b_child.wait().unwrap();
+        b_child.cut();
         drop(b);
 
         // Вікно C підхоплює: точка повернення, операція з тим самим питанням.
@@ -221,7 +217,7 @@ fn покинуту_сесію_закриває_список() {
     let opsbox = Opsbox::new();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (a, mut a_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (a, a_child) = opsbox.connect(&ex, None, "laptop").await;
         let (session, id, _) = take(&a, Take::New, 1).await.unwrap();
         // Сесію з вікном закрити зі списку не можна: відповідь — не закрито
         // (SPEC transitions TS-10.2).
@@ -229,8 +225,7 @@ fn покинуту_сесію_закриває_список() {
         assert_eq!(b.close_session(id).await.unwrap(), mc_session::SessionClosed::Held { machine: "laptop".into() }, "чужа сесія з вікном — held");
         sleep(700).await;
         assert!(sessions(&b).await.iter().any(|s| s.0 == id), "сесію з вікном не закрито");
-        a_child.kill().unwrap();
-        a_child.wait().unwrap();
+        a_child.cut();
         drop((a, session));
         sleep(700).await;
         assert_eq!(b.close_session(id).await.unwrap(), mc_session::SessionClosed::Closed, "покинута — closed");
@@ -310,7 +305,7 @@ fn знятий_діалог_не_перериває_операцію() {
     std::fs::write(dir.join("to/a.txt"), b"old").unwrap();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (a, mut a_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (a, a_child) = opsbox.connect(&ex, None, "laptop").await;
         let (session, id, _) = take(&a, Take::New, 1).await.unwrap();
         let (progress, _progress) = futures::channel::mpsc::unbounded();
         let (requests, mut asked) = futures::channel::mpsc::unbounded();
@@ -330,8 +325,7 @@ fn знятий_діалог_не_перериває_операцію() {
         drop(reply);
         sleep(300).await;
         assert_eq!(std::fs::read(dir.join("to/a.txt")).unwrap(), b"old", "операція чекає, а не перервана");
-        a_child.kill().unwrap();
-        a_child.wait().unwrap();
+        a_child.cut();
         drop((a, session, asked));
 
         let (b, _b_child) = opsbox.connect(&ex, Some(id), "desktop").await;
@@ -380,14 +374,13 @@ fn два_документи_після_обриву_беруть_кожен_с�
     let (a, b) = (mc_vfs::VfsPath::Local(dir.join("a.txt")), mc_vfs::VfsPath::Local(dir.join("b.txt")));
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let (opened_a, _) = open_doc(&host, &a).await;
         let (opened_b, _) = open_doc(&host, &b).await;
         // Номер репліки — у межах документа: у двох файлів він однаковий.
         assert_eq!(opened_a.replica, opened_b.replica);
-        first_child.kill().unwrap();
-        first_child.wait().unwrap();
+        first_child.cut();
         drop((first, host, opened_a.document, opened_b.document));
         sleep(500).await;
         // Те саме вікно після обриву: кожна репліка — за пунктом списку
@@ -424,7 +417,7 @@ fn після_обриву_ознака_запису_поточна() {
     let path = mc_vfs::VfsPath::Local(ro);
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let (opened, _events) = open_doc(&host, &path).await;
         // root пише й у файл 0444 — ознака й так «так», перевіряти нічого.
@@ -434,8 +427,7 @@ fn після_обриву_ознака_запису_поточна() {
         let copy = mc_vfs::VfsPath::Local(dir.join("copy.txt"));
         let saved = opened.document.save_as(&copy, 0, &SaveOptions { check_modified: true }).await.unwrap();
         assert!(matches!(saved, Saved::Saved(_)));
-        first_child.kill().unwrap();
-        first_child.wait().unwrap();
+        first_child.cut();
         drop((first, host, opened.document));
         sleep(500).await;
         let (again, _child) = opsbox.connect(&ex, Some(id), "laptop").await;
@@ -487,7 +479,7 @@ fn питання_пароля_run_приходить_вікну_що_відіб
         assert!(matches!(asked, RunEvent::Waiting { ref question, secret: true, .. } if question == "Password: "), "{asked:?}");
         run_b.input(b"secret\r").await;
         assert!(event_where(&mut events_b, 5000, |e| matches!(e, RunEvent::Finished(_))).await.is_some(), "Run не скінчився");
-        let (lines, _) = run_b.lines(0, 10).await.unwrap();
+        let lines = run_b.lines(0, 10).await.unwrap().lines;
         assert!(lines.iter().any(|line| mc_text_strip(line).ends_with(b"got secret")), "{:?}", lines.iter().map(|l| String::from_utf8_lossy(l)).collect::<Vec<_>>());
         drop((a, b, host_a, host_b, runner_a, runner_b));
     }));
@@ -573,7 +565,7 @@ fn новий_приймач_run_отримує_знімок_стану() {
         sleep(1500).await;
         let (_run, mut events_d) = runner_b.get(ended_id).await.unwrap();
         let finished = event_where(&mut events_d, 3000, |e| matches!(e, RunEvent::Finished(_))).await;
-        assert!(matches!(finished, Some(RunEvent::Finished(ref f)) if f.exit == 0), "скінчений приходить скінченим");
+        assert!(matches!(finished, Some(RunEvent::Finished(ref f)) if f.exit.code() == Some(0)), "скінчений приходить скінченим");
         drop((a, b, host_a, host_b, runner_a, runner_b));
     }));
 }
@@ -632,14 +624,13 @@ fn підхоплена_сесія_бачить_останній_екран_ск
     let opsbox = Opsbox::new();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (a, mut a_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (a, a_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host_a, id, _) = take(&a, Take::New, 1).await.unwrap();
         let (runner_a, _) = host_a.runner(0);
         let spec = spec("sleep 1; printf 'PICKED-SCREEN\\n'");
         let (_run, run_id, _, _events) = runner_a.run(&spec).await.unwrap();
         // Вікно A зникло, Run скінчився без нього.
-        a_child.kill().unwrap();
-        a_child.wait().unwrap();
+        a_child.cut();
         drop((a, host_a, runner_a));
         sleep(7000).await;
         let (b, _b_child) = opsbox.connect(&ex, Some(id), "desktop").await;
@@ -723,11 +714,10 @@ fn після_обриву_нечитна_зміна_у_знімку() {
     let path = mc_vfs::VfsPath::Local(file.clone());
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let (opened, _events) = open_doc(&host, &path).await;
-        first_child.kill().unwrap();
-        first_child.wait().unwrap();
+        first_child.cut();
         drop((first, host, opened.document));
         // Під час обриву файл став не UTF-8: стеження Opsbox це бачить.
         std::fs::write(&file, b"bad\xff\n").unwrap();
@@ -895,7 +885,7 @@ fn сесія_переживає_обрив() {
     std::fs::write(dir.join("kept.txt"), b"kept\n").unwrap();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let session = mc_session::Session::new();
         session.bind(host, id);
@@ -927,8 +917,7 @@ fn сесія_переживає_обрив() {
         let saved = kept.save_as(&moved, 0, &mc_session::document::SaveOptions { check_modified: true }).await.unwrap();
         assert!(matches!(saved, mc_session::document::Saved::Saved(_)));
         // Обрив.
-        first_child.kill().unwrap();
-        first_child.wait().unwrap();
+        first_child.cut();
         drop(first);
         session.unbind();
         started.mirror.abort();
@@ -993,7 +982,7 @@ fn правка_під_час_обриву_доходить() {
     std::fs::write(dir.join("doc.txt"), b"doc\n").unwrap();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let session = mc_session::Session::new();
         session.bind(host, id);
@@ -1011,8 +1000,7 @@ fn правка_під_час_обриву_доходить() {
         let buffer = std::rc::Rc::new(std::cell::RefCell::new(buffer));
         mirror.set_source(std::rc::Rc::new(TestBuffer(buffer.clone())));
         // Обрив; правка — лише в буфері Pult: дзеркало її не шле.
-        first_child.kill().unwrap();
-        first_child.wait().unwrap();
+        first_child.cut();
         drop(first);
         session.unbind();
         let op = buffer.borrow_mut().edit([(0..0, "offline ")]);
@@ -1085,7 +1073,7 @@ fn копії_й_фільтр_переживають_обрив() {
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
         use futures::StreamExt as _;
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let session = mc_session::Session::new();
         session.bind(host, id);
@@ -1101,8 +1089,7 @@ fn копії_й_фільтр_переживають_обрив() {
         let dropped_path = dropped.path().to_path_buf();
         assert!(matches!(filtered.next().await, Some(mc_session::launch::FilterEvent::Grew(_))));
         // Обрив.
-        first_child.kill().unwrap();
-        first_child.wait().unwrap();
+        first_child.cut();
         drop(first);
         session.unbind();
         drop(dropped);
@@ -1173,7 +1160,7 @@ fn сесія_переживає_перезапуск_opsbox() {
     let (a, b) = (mc_vfs::VfsPath::Local(dir.join("a.txt")), mc_vfs::VfsPath::Local(dir.join("b.txt")));
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         host.set_return_point("active=left\nscreen=file:1\n").await;
         let (opened_a, _) = open_doc(&host, &a).await;
@@ -1196,15 +1183,18 @@ fn сесія_переживає_перезапуск_opsbox() {
         for pid in opsbox.serve_pids() {
             let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
         }
-        first_child.kill().ok();
-        first_child.wait().ok();
+        first_child.cut();
         drop((first, second, host, host2, opened_a.document, opened_b.document, other_a.document));
         sleep(500).await;
-        // Те саме вікно повертається: `attach` піднімає новий Opsbox.
+        // Те саме вікно повертається: `ensure` піднімає новий Opsbox.
         let (again, _child) = opsbox.connect(&ex, Some(id), "laptop").await;
-        let taken = again.take(Take::Resume(id), 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = again.take(Take::Resume(id), 1).await.unwrap();
         assert_eq!(taken.kind, mc_session::TakeKind::Restored, "процесів сесії вже нема");
         assert_eq!(taken.return_point, "active=left\nscreen=file:1\n");
+        // Shells загинули разом зі старим Opsbox: перший відкриє вікно (SL-14.1).
+        let session = mc_session::Session::new();
+        session.bind(taken.host.clone(), id);
+        assert!(session.adopt().await, "Shells у піднятій сесії нема");
         let entries = taken.host.documents().list().await.unwrap();
         let places: Vec<_> = entries.iter().map(|entry| (entry.entry, entry.place.clone(), entry.dirty)).collect();
         assert_eq!(places, vec![(opened_a.entry, a.clone().into(), true), (opened_b.entry, b.clone().into(), false)]);
@@ -1241,26 +1231,25 @@ fn новий_opsbox_вбиває_попередника_без_сокета() {
     let pid_file = || std::fs::read_to_string(state.join("opsbox.pid")).unwrap().trim().parse::<u32>().unwrap();
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         host.set_return_point("active=left\n").await;
         // Записи на диск — чергою, без fsync: дати їй дійти.
         sleep(500).await;
         // Вікно зникає: сесія живе без нього (P-4.7).
-        first_child.kill().ok();
-        first_child.wait().ok();
+        first_child.cut();
         drop((first, host));
         let old = opsbox.serve_pids();
         assert_eq!(old.len(), 1, "{old:?}");
         assert_eq!(pid_file(), old[0]);
         std::fs::remove_file(state.join("opsbox.sock")).unwrap();
-        // Сокет не відповідає — `attach` запускає новий Opsbox.
+        // Сокет не відповідає — `ensure` запускає новий Opsbox.
         let (again, _child) = opsbox.connect(&ex, Some(id), "laptop").await;
         let now = opsbox.serve_pids();
         assert_eq!(now.len(), 1, "один Opsbox: {old:?} → {now:?}");
         assert_ne!(now, old, "попередника вбито");
         assert_eq!(pid_file(), now[0]);
-        let taken = again.take(Take::Resume(id), 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = again.take(Take::Resume(id), 1).await.unwrap();
         assert_eq!(taken.kind, mc_session::TakeKind::Restored, "сесію піднято з диска");
         assert_eq!(taken.return_point, "active=left\n");
         let listed = sessions(&again).await;
@@ -1271,8 +1260,31 @@ fn новий_opsbox_вбиває_попередника_без_сокета() {
     }));
 }
 
+/// R-12 (261124), P-4.6: pid-файл пережив перезавантаження, і його номер
+/// дістався процесу людини. Новий Opsbox попередником його не вважає: процес
+/// живий після старту, а pid-файл називає вже новий Opsbox.
+#[test]
+fn застарілий_pid_файл_не_вбиває_чужий_процес() {
+    let opsbox = Opsbox::new();
+    let state = std::env::temp_dir().join(format!("zmc-state-{}", opsbox.id)).join("zmc");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut stranger = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(state.join("opsbox.pid"), format!("{}\n", stranger.id())).unwrap();
+    let ex = smol::LocalExecutor::new();
+    smol::block_on(ex.run(async {
+        let (link, _child) = opsbox.connect(&ex, None, "laptop").await;
+        take(&link, Take::New, 1).await.unwrap();
+    }));
+    assert!(stranger.try_wait().unwrap().is_none(), "процес людини живий");
+    let now = opsbox.serve_pids();
+    let named = std::fs::read_to_string(state.join("opsbox.pid")).unwrap().trim().parse::<u32>().unwrap();
+    assert_eq!(now, vec![named]);
+    stranger.kill().ok();
+    stranger.wait().ok();
+}
+
 /// R-15, P-5.5: на сокеті Opsbox іншої збірки, у ньому сесія без вікна. Для
-/// нового вікна це те саме, що Opsbox нема: `attach` запускає `serve` своєї
+/// нового вікна це те саме, що Opsbox нема: `ensure` запускає `serve` своєї
 /// збірки, той зупиняє попередника за pid-файлом і піднімає сесії з диска, і
 /// вікно отримує нову сесію. Іншу збірку називає підставний сокет перед
 /// справжнім Opsbox: сам Opsbox збірку не підробляє.
@@ -1282,12 +1294,11 @@ fn opsbox_іншої_збірки_заміщає_нове_вікно() {
     let state = std::env::temp_dir().join(format!("zmc-state-{}", opsbox.id)).join("zmc");
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         host.set_return_point("active=left\n").await;
         sleep(500).await;
-        first_child.kill().ok();
-        first_child.wait().ok();
+        first_child.cut();
         drop((first, host));
         let old = opsbox.serve_pids();
         assert_eq!(old.len(), 1, "{old:?}");
@@ -1311,9 +1322,44 @@ fn opsbox_іншої_збірки_заміщає_нове_вікно() {
         assert!(listed.iter().any(|s| s.0 == id), "сесію старого піднято з диска: {listed:?}");
         // Своя сесія після обриву — у тому Opsbox, що є: тепер це новий.
         let (again, _child) = opsbox.connect(&ex, Some(id), "laptop").await;
-        let taken = again.take(Take::Resume(id), 1, Rc::new(mc_session::NoAsker)).await.unwrap();
+        let taken = again.take(Take::Resume(id), 1).await.unwrap();
         assert_eq!(taken.kind, mc_session::TakeKind::Restored);
         assert_eq!(taken.return_point, "active=left\n");
+    }));
+}
+
+/// R-28, P-5.5, WB-4.1: вікно, що пережило оновлення пакета, іде по нову
+/// сесію, а бінарник Opsbox на диску вже новий. Такий `ensure` Opsbox іншої
+/// збірки не заміщає: вікно під'єднується до нього, і процес Opsbox (зі Shells і Runs інших
+/// вікон) живе далі. Збірку Pult і старого Opsbox називає підставний сокет.
+#[test]
+fn вікно_іншої_збірки_не_заміщає_opsbox() {
+    let opsbox = Opsbox::new();
+    let state = std::env::temp_dir().join(format!("zmc-state-{}", opsbox.id)).join("zmc");
+    let ex = smol::LocalExecutor::new();
+    smol::block_on(ex.run(async {
+        let (first, _first_child) = opsbox.connect(&ex, None, "laptop").await;
+        take(&first, Take::New, 1).await.unwrap();
+        let old = opsbox.serve_pids();
+        assert_eq!(old.len(), 1, "{old:?}");
+        std::fs::remove_file(state.join("opsbox.sock")).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(state.join("opsbox.sock")).unwrap();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            for mut stream in other.incoming().flatten() {
+                let _ = stream.write_all(b"zmc-opsbox 0.0.0-other\n");
+            }
+        });
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"))
+            .args(["ensure", "--build", "0.0.0-other"])
+            .env("ZMC_TMPDIR", std::env::temp_dir().join(format!("zmc-run-{}", opsbox.id)))
+            .env("XDG_STATE_HOME", std::env::temp_dir().join(format!("zmc-state-{}", opsbox.id)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(opsbox.serve_pids(), old, "Opsbox не заміщено");
+        drop(first);
     }));
 }
 
@@ -1360,13 +1406,13 @@ fn сесія_з_диска_закривається(idle: bool) {
     };
     let ex = smol::LocalExecutor::new();
     smol::block_on(ex.run(async {
-        let (first, mut first_child) = opsbox.connect(&ex, None, "laptop").await;
+        let (first, first_child) = opsbox.connect(&ex, None, "laptop").await;
         let (host, id, _) = take(&first, Take::New, 1).await.unwrap();
         let (opened_a, _) = open_doc(&host, &a).await;
         let (opened_b, _) = open_doc(&host, &b).await;
         opened_a.document.edit(&[edit(&opened_a)], &[0]).await;
         opened_b.document.edit(&[edit(&opened_b)], &[0]).await;
-        let (second, mut second_child) = opsbox.connect(&ex, None, "desktop").await;
+        let (second, second_child) = opsbox.connect(&ex, None, "desktop").await;
         let (host2, id2, _) = take(&second, Take::New, 2).await.unwrap();
         let (other_b, _) = open_doc(&host2, &b).await;
         sleep(1500).await;
@@ -1374,10 +1420,8 @@ fn сесія_з_диска_закривається(idle: bool) {
         for pid in opsbox.serve_pids() {
             let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
         }
-        first_child.kill().ok();
-        first_child.wait().ok();
-        second_child.kill().ok();
-        second_child.wait().ok();
+        first_child.cut();
+        second_child.cut();
         drop((first, second, host, host2, opened_a.document, opened_b.document, other_b.document));
         sleep(500).await;
         let sessions_dir = std::env::temp_dir().join(format!("zmc-state-{}", opsbox.id)).join("zmc/sessions");
@@ -1425,7 +1469,7 @@ fn сесія_з_диска_закривається(idle: bool) {
 /// Заглушка з'єднання для тестів обриву (PT-10.1, `link`): `on` — байти в
 /// цей бік не доходять. Читання відкидає прочитане (відповідь Opsbox
 /// «загубилась»), запис ковтає написане (запит «не дійшов»); кінець потоку —
-/// як був, тож смерть `attach` клієнт бачить.
+/// як був, тож обрив клієнт бачить.
 struct Muted<T> {
     inner: T,
     on: Rc<std::cell::Cell<bool>>,
@@ -1461,20 +1505,19 @@ impl<T: futures::AsyncWrite + Unpin> futures::AsyncWrite for Muted<T> {
     }
 }
 
-/// З'єднання тесту обриву: `attach` з домівкою `home`, заглушки відповідей
+/// З'єднання тесту обриву: Opsbox з домівкою `home`, заглушки відповідей
 /// (`deaf`) і запитів (`mute`).
 struct Link {
     camp: CampLink,
-    child: std::process::Child,
+    child: common::Wire,
     deaf: Rc<std::cell::Cell<bool>>,
     mute: Rc<std::cell::Cell<bool>>,
 }
 
 impl Link {
-    /// Обрив: `attach` помер, клієнт це бачить.
-    async fn cut(mut self, session: &mc_session::Session) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+    /// Обрив: клієнт це бачить.
+    async fn cut(self, session: &mc_session::Session) {
+        self.child.cut();
         drop(self.camp);
         sleep(300).await;
         session.unbind();
@@ -1484,25 +1527,27 @@ impl Link {
 impl Opsbox {
     async fn link(&self, ex: &smol::LocalExecutor<'_>, resume: Option<u64>, home: &std::path::Path) -> Link {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zmc-opsbox"));
-        command.arg("attach");
-        if let Some(resume) = resume {
-            command.arg(resume.to_string());
+        command.arg("ensure");
+        if resume.is_none() {
+            command.args(["--build", mc_proto::BUILD]);
         }
-        let mut child = command
+        command
             .env("HOME", home)
             .env_remove("PROMPT_COMMAND")
             .env_remove("HISTFILE")
             .env("ZMC_TMPDIR", std::env::temp_dir().join(format!("zmc-run-{}", self.id)))
-            .env("XDG_STATE_HOME", std::env::temp_dir().join(format!("zmc-state-{}", self.id)))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .env("XDG_STATE_HOME", std::env::temp_dir().join(format!("zmc-state-{}", self.id)));
+        let mut child = common::enter(&mut command, resume);
+        let (reader, writer, raw) = child.halves();
         let (deaf, mute) = (Rc::new(std::cell::Cell::new(false)), Rc::new(std::cell::Cell::new(false)));
-        let stdin = Muted { inner: smol::Unblock::new(child.stdin.take().unwrap()), on: mute.clone() };
-        let stdout = Muted { inner: smol::Unblock::new(child.stdout.take().unwrap()), on: deaf.clone() };
+        let stdin = Muted { inner: writer, on: mute.clone() };
+        let stdout = Muted { inner: reader, on: deaf.clone() };
         let (connection, driver) = mc_session::connect_stream(stdout, stdin);
-        ex.spawn(driver).detach();
+        ex.spawn(async move {
+            driver.await;
+            drop(raw);
+        })
+        .detach();
         let camp = CampLink::hello_as(connection, "laptop", mc_proto::BUILD).await.unwrap();
         Link { camp, child, deaf, mute }
     }
@@ -1643,11 +1688,12 @@ fn операції_після_обриву_звіряються_ключем() 
         link.cut(&session).await;
         a.mirror.cancel().set_suspended(true);
         let _link = resume(&opsbox, &ex, &session, id, &home).await;
-        // C: «не дійшло» — питанням помилки, далі кінець з помилкою.
+        // C: «не дійшло» — питанням помилки без Retry (Skip, Abort), далі
+        // кінець з помилкою.
         let failed = async {
             while let Some(ask) = c.requests.next().await {
-                if let mc_session::OpAsk::Ask { ask: mc_fileops::Request::Error { text, reply }, .. } = ask {
-                    let _ = reply.send(mc_fileops::OnError::Abort);
+                if let mc_session::OpAsk::Ask { ask: mc_fileops::Request::Query { kind: mc_fileops::QueryKind::Failed, text, reply }, .. } = ask {
+                    let _ = reply.send(1);
                     return Some(text);
                 }
             }
@@ -1864,7 +1910,77 @@ fn правки_двох_обривів_не_зливаються() {
     std::fs::remove_dir_all(&home).ok();
 }
 
-/// R-121, PT-5.3: F2, Alt+E (сторінка), правка й F2 одним пакетом, без
+/// call-order CO-5.2, DJ-3.4: запит іде в мить виклику, а не на першому
+/// опитуванні відповіді. Дві правки, яких ніхто не чекає, і Undo за ними:
+/// Undo, дочеканий першим, бачить обидві правки й скасовує другу.
+#[test]
+fn undo_за_правками_без_очікування_по_порядку() {
+    let opsbox = Opsbox::new();
+    let home = opsbox.home();
+    std::fs::write(home.join("doc.txt"), b"doc\n").unwrap();
+    let ex = smol::LocalExecutor::new();
+    smol::block_on(ex.run(async {
+        let link = opsbox.link(&ex, None, &home).await;
+        let (session, _id) = bound_session(&ex, &link).await;
+        let path = mc_vfs::VfsPath::Local(home.join("doc.txt"));
+        let mc_session::document::Added::Fresh(key) = session.add_entry(&path.clone().into(), mc_session::document::EntryHow::Edit).reply.await.unwrap() else { panic!("новий пункт") };
+        let (mirror, opened, _events) = session.open_document(&key, "", 0).await.unwrap();
+        let mut buffer = text::Buffer::new_normalized(
+            clock::ReplicaId::new(opened.replica),
+            text::BufferId::new(opened.buffer_id).unwrap(),
+            text::LineEnding::Unix,
+            text::Rope::from(opened.text.as_str()),
+        );
+        buffer.apply_ops(opened.ops.iter().cloned());
+        let buffer = std::rc::Rc::new(std::cell::RefCell::new(buffer));
+        mirror.set_source(std::rc::Rc::new(TestBuffer(buffer.clone())));
+        let one = buffer.borrow_mut().edit([(0..0, "one ")]);
+        let first = mirror.edit(&[one], 1);
+        let two = buffer.borrow_mut().edit([(0..0, "two ")]);
+        let second = mirror.edit(&[two], 2);
+        let undo = mirror.undo(false);
+        let undone = undo.await.unwrap().expect("правки дійшли раніше за Undo");
+        first.await;
+        second.await;
+        buffer.borrow_mut().apply_ops(undone.ops);
+        let options = mc_session::document::SaveOptions { check_modified: true };
+        assert!(matches!(mirror.save(&options).await.unwrap(), mc_session::document::Saved::Saved(_)));
+        assert_eq!(std::fs::read(home.join("doc.txt")).unwrap(), b"one doc\n", "Undo скасував другу правку");
+    }));
+    std::fs::remove_dir_all(&home).ok();
+}
+
+/// call-order CO-2.1, CO-5.2: ввід дзеркала Shell нічого не повертає й іде
+/// в мить виклику — шматки, послані поспіль без жодного очікування, і Ctl-d
+/// за ними доходять до `cat` рівно в порядку посилання.
+#[test]
+fn ввід_дзеркала_shell_по_порядку() {
+    use mc_session::shell::{CommandOutcome, ShellEvent, ShellSpec};
+    let opsbox = Opsbox::new();
+    let home = opsbox.home();
+    let ex = smol::LocalExecutor::new();
+    smol::block_on(ex.run(async {
+        let link = opsbox.link(&ex, None, &home).await;
+        let (session, _id) = bound_session(&ex, &link).await;
+        let spec = ShellSpec { dir: home.clone(), cols: 80, rows: 24, palette: None };
+        let (shell, _, mut events) = session.open_shell(&spec).await.unwrap();
+        assert!(next_where(&mut events, 20_000, |e| matches!(e, ShellEvent::Prompt { .. })).await.is_some(), "запрошення");
+        let chunks: Vec<Vec<u8>> = (0..300).map(|n| format!("{n:04}\n").into_bytes()).collect();
+        let want = chunks.concat();
+        assert!(matches!(shell.command("cat > ~/mirror.out", false).await, CommandOutcome::Started(_)));
+        for chunk in &chunks {
+            shell.input(chunk);
+        }
+        shell.eof();
+        let finished = next_where(&mut events, 10_000, |e| matches!(e, ShellEvent::Finished { .. })).await;
+        assert!(matches!(finished, Some(ShellEvent::Finished { code: 0, .. })), "cat скінчився на Ctl-d: {finished:?}");
+        let got = std::fs::read(home.join("mirror.out")).unwrap();
+        assert!(got == want, "порядок вводу: дійшло {} байтів із {}", got.len(), want.len());
+    }));
+    std::fs::remove_dir_all(&home).ok();
+}
+
+/// R-121, PT-5.3: F2, Alt-e (сторінка), правка й F2 одним пакетом, без
 /// очікування відповідей, — записи по одному в порядку надходження: другий
 /// не каже «modified in the meantime» і пише нову сторінку з правкою;
 /// сторінка, змінена під час першого запису, ним не відкочується.
@@ -1885,13 +2001,13 @@ fn записи_документа_йдуть_по_одному() {
         buffer.apply_ops(doc.ops.iter().cloned());
         let options = SaveOptions { check_modified: true };
         let op = buffer.edit([(0..0, "ї ")]);
-        // Виклики йдуть у порядку першого опитування.
-        let (first, (), (), second) = futures::join!(
-            doc.document.save(&options),
-            doc.document.set_charset("CP1251"),
-            async { doc.document.edit(&[op], &[1]).await },
-            doc.document.save(&options),
-        );
+        // Запит іде в мить виклику (O-1.4a): порядок викликів — порядок запитів.
+        let first = doc.document.save(&options);
+        let charset = doc.document.set_charset("CP1251");
+        let edited = doc.document.edit(&[op], &[1]);
+        let second = doc.document.save(&options);
+        let (first, charset, _, second) = futures::join!(first, charset, edited, second);
+        charset.expect("CP1251 — відома кодова сторінка");
         assert!(matches!(first, Ok(Saved::Saved(_))), "{first:?}");
         assert!(matches!(second, Ok(Saved::Saved(_))), "другий запис — після першого: {second:?}");
         assert_eq!(std::fs::read(dir.join("doc.txt")).unwrap(), b"\xbf doc\n", "другий запис — нова сторінка з правкою");
@@ -1999,7 +2115,7 @@ fn виклик_zmc_cmd_переживає_обрив_вікна() {
             }
         })
         .detach();
-        let first = ex.spawn(zmc_cmd(socket.clone(), "CdQuick", &["/tmp"]));
+        let first = ex.spawn(zmc_cmd(socket.clone(), "Cd", &["/tmp"]));
         assert!(until(5000, || received.borrow().len() == 1).await, "виклик дійшов до вікна");
         link.cut(&session).await;
         let (status, message) = zmc_cmd(socket.clone(), "Reread", &[]).await;
@@ -2008,7 +2124,7 @@ fn виклик_zmc_cmd_переживає_обрив_вікна() {
         sleep(500).await;
         assert_eq!(received.borrow().len(), 1, "повтор номера вдруге не виконується");
         let call = received.borrow_mut().pop().unwrap();
-        assert_eq!((call.command.as_str(), call.args.as_slice()), ("CdQuick", ["/tmp".to_string()].as_slice()));
+        assert_eq!((call.command.as_str(), call.args.as_slice()), ("Cd", ["/tmp".to_string()].as_slice()));
         call.reply.send(CallReply { message: "done".into(), ..CallReply::default() });
         let answered = futures::future::select(first, Box::pin(sleep(5000))).await;
         let futures::future::Either::Left((answer, _)) = answered else { panic!("відповіді нема") };

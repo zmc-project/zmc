@@ -80,12 +80,44 @@ pub struct FileEntry {
     /// Позиція в файлі для панелізованого рядка `файл:рядок:текст`
     /// (CX-5.1): Enter і F4 відкривають редактор на ній.
     pub position: Option<Position>,
-    /// Ім'я в нижньому регістрі, пораховане один раз при читанні каталогу.
+    /// Ключ локалі імені в нижньому регістрі (`g_utf8_collate_key` над
+    /// `g_utf8_casefold` MC), пораховане один раз при читанні каталогу.
     /// Без цього кожне порівняння під час сортування виділяло б два рядки,
     /// і сортування 100 000 записів коштувало б сотні мілісекунд.
-    sort_key: String,
-    /// Розширення в нижньому регістрі, теж пораховане один раз.
-    extension_key: String,
+    sort_key: Vec<u8>,
+    /// Те саме для розширення.
+    extension_key: Vec<u8>,
+}
+
+/// Ключ порівняння `text` без урахування регістру за правилами локалі
+/// (`LC_COLLATE` людини), як `str_utf8_create_key` MC: розділові знаки
+/// на першому рівні локаль пропускає, кирилиця йде абеткою, а не байтами
+/// (R-151). Локаль — окрема (`newlocale`), без глобального `setlocale`.
+pub fn collate_key(text: &str) -> Vec<u8> {
+    use std::sync::OnceLock;
+    unsafe extern "C" {
+        fn strxfrm_l(dest: *mut libc::c_char, src: *const libc::c_char, n: libc::size_t, locale: libc::locale_t) -> libc::size_t;
+    }
+    static LOCALE: OnceLock<usize> = OnceLock::new();
+    // SAFETY: `newlocale` з порожнім іменем бере локаль з оточення; нуль —
+    // не вдалося, тоді ключ — сам текст у нижньому регістрі.
+    let locale = *LOCALE.get_or_init(|| unsafe { libc::newlocale(libc::LC_COLLATE_MASK, c"".as_ptr(), std::ptr::null_mut()) as usize });
+    let folded = text.to_lowercase();
+    let Ok(source) = std::ffi::CString::new(folded.as_bytes()) else { return folded.into_bytes() };
+    if locale == 0 {
+        return folded.into_bytes();
+    }
+    let mut out = vec![0u8; folded.len() * 4 + 16];
+    loop {
+        // SAFETY: `out` — буфер довжини `out.len()`, `source` — рядок з нулем
+        // у кінці, `locale` — дійсна локаль з `newlocale`.
+        let need = unsafe { strxfrm_l(out.as_mut_ptr().cast(), source.as_ptr(), out.len(), locale as libc::locale_t) };
+        if need < out.len() {
+            out.truncate(need);
+            return out;
+        }
+        out.resize(need + 1, 0);
+    }
 }
 
 impl FileEntry {
@@ -106,8 +138,11 @@ impl FileEntry {
 
     /// Ім'я в колонці панелі: для запису з позицією — ще й
     /// `:рядок[:колонка]: текст`, як у виводі, з якого він узявся.
+    /// Керівні знаки імені (перевід рядка, табуляція, ESC) — `.`, як
+    /// показує ім'я MC (`str_printable`, R-110): лише для показу, операції
+    /// беруть справжнє ім'я.
     pub fn listed_name(&self) -> String {
-        let name = self.display_name();
+        let name: String = self.display_name().chars().map(|c| if c.is_control() { '.' } else { c }).collect();
         match &self.position {
             Some(position) => position.suffixed(&name),
             None => name,
@@ -157,8 +192,8 @@ impl FileEntry {
     #[cfg(test)]
     pub(crate) fn for_test(name: &str, kind: EntryKind) -> Self {
         Self {
-            sort_key: name.to_lowercase(),
-            extension_key: String::new(),
+            sort_key: collate_key(name),
+            extension_key: Vec::new(),
             name: OsString::from(name),
             parent: Arc::new(VfsPath::Local(PathBuf::new())),
             kind,
@@ -200,11 +235,8 @@ fn entry_of(parent: Arc<VfsPath>, entry: mc_vfs::DirEntry) -> FileEntry {
     let meta = entry.meta;
     FileEntry {
         parent,
-        sort_key: display.to_lowercase(),
-        extension_key: display
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_lowercase())
-            .unwrap_or_default(),
+        sort_key: collate_key(&display),
+        extension_key: display.rsplit_once('.').map(|(_, ext)| collate_key(ext)).unwrap_or_default(),
         name: entry.name,
         kind,
         size: meta.size,
@@ -241,7 +273,7 @@ pub enum ListFormat {
 }
 
 impl ListFormat {
-    /// Порядок `Alt+T` — `(list_format + 1) % LIST_FORMATS` (`panel.c:2948`).
+    /// Порядок `Alt-t` — `(list_format + 1) % LIST_FORMATS` (`panel.c:2948`).
     pub fn next(self) -> Self {
         match self {
             ListFormat::Full => ListFormat::Brief,
@@ -324,7 +356,7 @@ impl Default for SortSpec {
 pub struct FileList {
     /// Каталог панелі: на диску, в архіві чи на сервері (I-21.2).
     pub cwd: VfsPath,
-    /// Зсув довгих імен у колонці (`content_shift`, Alt+( і Alt+)):
+    /// Зсув довгих імен у колонці (`content_shift`, Alt-( і Alt-)):
     /// скільки знакомісць сховано ліворуч. Новий каталог — з нуля.
     pub content_shift: usize,
     /// Найбільший надлишок імені над колонкою серед показаних рядків
@@ -370,7 +402,7 @@ pub struct FileList {
     /// від `cwd`.
     pub panelized: bool,
     /// Останній панелізований список (`panelized_descr`) — для «Panelize».
-    panelize_saved: Option<(VfsPath, Vec<String>)>,
+    panelize_saved: Option<(VfsPath, Vec<OsString>)>,
     /// stat `..` прочитаного каталогу (колонка дати).
     parent_meta: Option<mc_vfs::Meta>,
 }
@@ -379,14 +411,15 @@ pub struct FileList {
 /// й записи (`lstat` кожного).
 pub struct Panelized {
     root: VfsPath,
-    names: Vec<String>,
+    /// Імена — байтами (SPEC path-forms PF-4.2).
+    names: Vec<OsString>,
     entries: Vec<Arc<FileEntry>>,
 }
 
 impl Panelized {
     /// Список, який підготував Opsbox (`panelize`): корінь, імена, як їх
     /// дали, і записи з позиціями.
-    pub fn new(root: VfsPath, names: Vec<String>, items: Vec<(mc_vfs::DirEntry, Option<Position>)>) -> Self {
+    pub fn new(root: VfsPath, names: Vec<OsString>, items: Vec<(mc_vfs::DirEntry, Option<Position>)>) -> Self {
         let entries = panel_entries(&root, items);
         Self { root, names, entries }
     }
@@ -482,10 +515,7 @@ impl FileList {
     /// Шлях для заголовка панелі: локальний — з `~`, решта — синтаксис MC
     /// (F-11.10).
     pub fn display_path(&self, host: &Host) -> String {
-        match &self.cwd {
-            VfsPath::Local(path) => host.tilde(&path.to_string_lossy()),
-            other => other.display(),
-        }
+        host.tilde(&self.cwd).display()
     }
 
     pub fn in_archive(&self) -> bool {
@@ -576,7 +606,7 @@ impl FileList {
     /// «Panelize» (`panel_panelize_restore`): корінь і імена останнього
     /// панелізованого списку. Готує їх `prepare_panelize` — у фоні, бо на
     /// сервері кожне ім'я — запит по мережі (I-21.8a).
-    pub fn panelize_saved(&self) -> Option<(VfsPath, Vec<String>)> {
+    pub fn panelize_saved(&self) -> Option<(VfsPath, Vec<OsString>)> {
         self.panelize_saved.clone()
     }
 
@@ -591,6 +621,18 @@ impl FileList {
         let marked = self.marked_names();
         let selected = self.selected().map(|e| e.name.clone());
         let (cursor, top) = (self.cursor, self.top);
+        // Пораховані Ctl-Space розміри каталогів переживають перечитування,
+        // як позначки (I-9.5): той самий каталог — те саме ім'я, inode і час
+        // зміни (R-148).
+        let sizes: Vec<(std::ffi::OsString, u64, i64, u64)> = self.all.iter().filter_map(|e| e.dir_size.map(|size| (e.name.clone(), e.inode, e.mtime, size))).collect();
+        let mut listing = listing;
+        if !sizes.is_empty() {
+            for entry in listing.entries.iter_mut() {
+                if let Some((_, _, _, size)) = sizes.iter().find(|(name, inode, mtime, _)| *name == entry.name && *inode == entry.inode && *mtime == entry.mtime) {
+                    Arc::make_mut(entry).dir_size = Some(*size);
+                }
+            }
+        }
         self.apply(listing, Applied::Refresh);
         self.remark(&marked);
         match selected.and_then(|name| self.entries.iter().position(|e| e.name == name)) {
@@ -673,18 +715,22 @@ impl FileList {
         // I-10.10: фільтр застосовується до повного списку, а не до видимого,
         // інакше приховане зникає назавжди.
         let filter = self.filter.clone();
+        // Панелізований список — рівно те, що знайдено: ім'я там — шлях,
+        // і MC правил прихованих, резервних і маски до нього не застосовує
+        // (`handle_path`, `dir.c:588-596`).
+        let raw = self.panelized;
         let mut visible: Vec<Arc<FileEntry>> = self
             .all
             .iter()
-            .filter(|e| show_hidden || !e.name.as_encoded_bytes().starts_with(b"."))
+            .filter(|e| raw || show_hidden || !e.name.as_encoded_bytes().starts_with(b"."))
             // `handle_dirent` (`dir.c:162`): без `show_backups` імена на `~`
             // не показуються.
-            .filter(|e| show_backup || !e.name.as_encoded_bytes().ends_with(b"~"))
+            .filter(|e| raw || show_backup || !e.name.as_encoded_bytes().ends_with(b"~"))
             // `handle_dirent`: з `Files only` каталоги й симлінки на них
             // лишаються видимими (`dir.c:188`, `link_to_dir`), інакше фільтр
             // діє й на них.
             .filter(|e| {
-                filter.as_ref().is_none_or(|mask| {
+                raw || filter.as_ref().is_none_or(|mask| {
                     (mask.flags.files_only && e.sorts_as_dir()) || mask.matches(&e.display_name())
                 })
             })
@@ -708,8 +754,8 @@ impl FileList {
             // У панелізованому списку `..` — від `dir_list_init`, з нульовим stat.
             let meta = self.parent_meta.as_ref().filter(|_| !self.panelized);
             result.push(Arc::new(FileEntry {
-                sort_key: "..".into(),
-                extension_key: String::new(),
+                sort_key: b"..".to_vec(),
+                extension_key: Vec::new(),
                 name: OsString::from(".."),
                 parent: Arc::new(self.cwd.clone()),
                 kind: EntryKind::Dir,
@@ -745,12 +791,12 @@ impl FileList {
         {
             self.cursor = i;
         }
-        // Запис під курсором міг зникнути (Alt+., фільтр): курсор не за
+        // Запис під курсором міг зникнути (Alt-., фільтр): курсор не за
         // кінцем списку (`panel.c:4664`).
         self.fit();
     }
 
-    /// Ctrl+U MC у звичайній гілці (`panelswap`, `layout.c:1266–1279`):
+    /// Ctl-u MC у звичайній гілці (`panelswap`, `layout.c:1266–1279`):
     /// списки міняються вмістом — каталогом, записами, позначками, курсором
     /// і верхом, `lwd` і панелізацією. Сортування, формат, фільтр,
     /// `show_hidden` і історія каталогів лишаються на своєму боці, тож вміст
@@ -954,14 +1000,19 @@ impl FileList {
 
     /// Байтів і файлів у позначених (F-1.13). Каталог додає розмір лише
     /// тоді, коли його пораховано (`dir_size_computed` у `do_file_mark`).
+    /// Записи з позицією одного файла (`grep -n`) — один файл, як джерела
+    /// операції (I-9.5, R-73).
     pub fn marked_totals(&self) -> (u64, usize) {
-        let bytes = self
-            .marked
-            .iter()
-            .filter_map(|i| self.entries.get(*i))
-            .map(|e| if e.is_dir() { e.dir_size.unwrap_or(0) } else { e.size })
-            .sum();
-        (bytes, self.marked.len())
+        let mut seen = std::collections::HashSet::new();
+        let (mut bytes, mut files) = (0, 0);
+        for entry in self.marked.iter().filter_map(|i| self.entries.get(*i)) {
+            if entry.position.is_some() && !seen.insert(entry.path()) {
+                continue;
+            }
+            bytes += if entry.is_dir() { entry.dir_size.unwrap_or(0) } else { entry.size };
+            files += 1;
+        }
+        (bytes, files)
     }
 
     /// Позначити або зняти позначення за маскою (F-2.7,
@@ -1096,6 +1147,18 @@ impl FileList {
         self.resort();
     }
 
+    /// Ctl-F3…F6 (`panel_set_sort_type_by_id`, `panel.c:3287`): те саме
+    /// поле перемикає напрям, нове — бере напрям, що був (R-64). Скидання
+    /// напряму — лише клік по заголовку (`set_sort_field`).
+    pub fn set_sort_field_key(&mut self, field: SortField) {
+        if self.sort.field == field {
+            self.sort.reverse = !self.sort.reverse;
+        } else {
+            self.sort.field = field;
+        }
+        self.resort();
+    }
+
     pub fn set_sort_field(&mut self, field: SortField) {
         // Повторний вибір того самого поля перемикає напрям, як у MC.
         if self.sort.field == field {
@@ -1161,6 +1224,12 @@ fn compare(a: &Arc<FileEntry>, b: &Arc<FileEntry>, sort: &SortSpec) -> std::cmp:
         // `sort_inode` без імен.
         SortField::Inode => return rev(a.inode.cmp(&b.inode)),
         SortField::Version => filevercmp(&a.name.to_string_lossy(), &b.name.to_string_lossy()),
+        // Ключ розширення — з урахуванням `case_sensitive`, як `str_create_key
+        // (extension, case_sensitive)` MC (`dir.c:382`, R-151).
+        SortField::Extension if sort.case_sensitive => {
+            let ext = |e: &FileEntry| e.name.to_string_lossy().rsplit_once('.').map(|(_, ext)| ext.to_string()).unwrap_or_default();
+            ext(a).cmp(&ext(b))
+        }
         SortField::Extension => a.extension_key.cmp(&b.extension_key),
         // Порахований розмір каталогу — його розмір (`st_size` у
         // `single_dirsize_cmd`, `cmd.c:1243`, R-32).
@@ -1596,22 +1665,16 @@ impl Host {
         }
     }
 
-    /// Скорочує домашній каталог до `~`, як показує шлях MC. Домівка — як є
-    /// і, якщо вона за симлінком, справжня: шлях панелі канонізований, а
-    /// `$HOME` — ні.
-    pub fn tilde(&self, path: &str) -> String {
-        for home in &self.facts.homes {
-            let home = home.to_string_lossy();
-            if home.is_empty() || home == "/" {
-                continue;
-            }
-            match path.strip_prefix(home.as_ref()) {
-                Some("") => return "~".to_string(),
-                Some(rest) if rest.starts_with('/') => return format!("~{rest}"),
-                _ => {}
-            }
-        }
-        path.to_string()
+    /// Форма з тильдою (SPEC path-forms PF-2.3): домашній каталог хоста — `~`,
+    /// як показує шлях MC. Домівка — як є і, якщо вона за симлінком, справжня:
+    /// шлях панелі канонізований, а `$HOME` — ні.
+    pub fn tilde(&self, path: &VfsPath) -> mc_vfs::Tilde {
+        mc_vfs::Tilde::collapse(path, &self.facts.homes)
+    }
+
+    /// Обернене до [`Host::tilde`]: `None` — домівки хоста ще не знаємо.
+    pub fn untilde(&self, tilde: &mc_vfs::Tilde) -> Option<VfsPath> {
+        tilde.expand(self.home().as_deref())
     }
 
     /// Чия тріада прав стосується людини (`get_user_permissions`,
@@ -1827,7 +1890,7 @@ pub fn glob_to_regex(glob: &str) -> String {
     // Знак екранований, якщо перед ним непарна кількість `\`.
     let mut backslashes = 0usize;
     for ch in glob.chars() {
-        let not_escaped = backslashes % 2 == 0;
+        let not_escaped = backslashes.is_multiple_of(2);
         match ch {
             '*' if not_escaped => out.push_str(if inside_group { ".*" } else { "(.*)" }),
             '?' if not_escaped => out.push_str(if inside_group { "." } else { "(.)" }),
@@ -1857,6 +1920,16 @@ pub use mc_vfs::glob_match;
 /// (`file_date`, `lib/timefmt.c`).
 pub fn file_date(mtime: i64) -> String {
     file_date_at(mtime, chrono::Local::now().timestamp())
+}
+
+/// Час події для рядка стану: сьогодні — `18:40`, інакше `2026-11-17 18:40`
+/// (стан індексу lscode, LC-4.3).
+pub fn clock_or_date(when: i64) -> String {
+    use chrono::{Local, TimeZone};
+    let (Some(at), Some(now)) = (Local.timestamp_opt(when, 0).single(), Local.timestamp_opt(Local::now().timestamp(), 0).single()) else {
+        return String::new();
+    };
+    if at.date_naive() == now.date_naive() { at.format("%H:%M").to_string() } else { at.format("%Y-%m-%d %H:%M").to_string() }
 }
 
 /// Старший за шість місяців (6 × 30 діб) чи понад годину в майбутньому —
@@ -1987,7 +2060,7 @@ mod tests {
         assert!(left.contains(&OsString::from("diff")) || right.contains(&OsString::from("diff")));
     }
 
-    /// Ctrl+U: вміст іде на інший бік, сортування, фільтр і історія
+    /// Ctl-u: вміст іде на інший бік, сортування, фільтр і історія
     /// лишаються; курсор і позначки — на тих самих файлах.
     #[test]
     fn обмін_вмістом_лишає_правила_боку() {
@@ -2358,8 +2431,10 @@ mod host_tests {
         let host = Host::default();
         assert_eq!(host.user_name(1000), "1000");
         assert_eq!(host.permission_class(0, 0), 2);
-        assert_eq!(host.tilde("/home/u/x"), "/home/u/x");
+        let x = VfsPath::Local(PathBuf::from("/home/u/x"));
+        assert_eq!(host.tilde(&x).display(), "/home/u/x");
         assert!(host.home().is_none());
+        assert_eq!(host.untilde(&mc_vfs::Tilde::Home("x".into())), None);
     }
 
     #[test]
@@ -2374,7 +2449,9 @@ mod host_tests {
             group_names: vec![(100, "users".into())],
             env: vec![("X".into(), "1".into())],
         });
-        assert_eq!(host.tilde("/home/u/x"), "~/x");
+        let x = VfsPath::Local(PathBuf::from("/home/u/x"));
+        assert_eq!(host.tilde(&x).display(), "~/x");
+        assert_eq!(host.untilde(&host.tilde(&x)), Some(x));
         assert_eq!(host.user_name(1000), "u");
         assert_eq!(host.group_name(100), "users");
         assert_eq!(host.permission_class(1000, 5), 0);
@@ -2388,7 +2465,7 @@ mod host_tests {
 mod window_tests {
     #![allow(clippy::disallowed_methods)]
 
-    /// codeReview261006 #14: запис під курсором зник (Alt+.) — курсор на
+    /// codeReview261006 #14: запис під курсором зник (Alt-.) — курсор на
     /// останньому записі, а не за кінцем.
     #[test]
     fn курсор_не_за_кінцем_після_приховання() {
@@ -2404,6 +2481,48 @@ mod window_tests {
         list.resort();
         assert!(list.cursor < list.entries().len(), "курсор за кінцем: {} з {}", list.cursor, list.entries().len());
         assert!(list.selected().is_some());
+    }
+
+    /// R-19: панелізований список показує все знайдене — ні прихованих, ні
+    /// резервних, ні маски фільтра, як `handle_path` у MC.
+    #[test]
+    fn панелізований_список_без_фільтрів() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", ".z", "b~"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let mut list = crate::testing::opened(dir.path());
+        list.show_hidden = false;
+        list.show_backup = false;
+        list.resort();
+        let names = |list: &crate::FileList| list.entries().iter().filter(|e| !e.is_parent).count();
+        assert_eq!(names(&list), 1);
+        list.panelized = true;
+        list.resort();
+        assert_eq!(names(&list), 3);
+    }
+
+    /// R-73: записи з позицією одного файла — у підсумку позначених один
+    /// файл і один його розмір.
+    #[test]
+    fn підсумок_позначених_за_файлами() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"12345").unwrap();
+        std::fs::write(dir.path().join("b"), b"123").unwrap();
+        let mut list = crate::testing::opened(dir.path());
+        let at = |line| Some(mc_textfile::position::Position { line, column: None, text: String::new() });
+        let entries: Vec<_> = [("a", at(1)), ("a", at(7)), ("b", at(2))]
+            .into_iter()
+            .map(|(name, position)| {
+                let mut entry = (*list.entries().iter().find(|e| e.name == name).unwrap().clone()).clone();
+                entry.position = position;
+                std::sync::Arc::new(entry)
+            })
+            .collect();
+        list.panelized = true;
+        list.set_panelized_entries(entries);
+        list.invert_marks(true);
+        assert_eq!(list.marked_totals(), (8, 2));
     }
 
     /// 261006 #41: `lwd` — каталог, з якого панель перейшла; перечитування

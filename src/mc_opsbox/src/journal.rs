@@ -58,28 +58,49 @@ pub struct Replay {
 /// документі — черга чернеток, у тестах — одразу.
 pub enum Disk {
     /// Файл заново, атомарно (перезапис).
-    Write { path: PathBuf, bytes: Vec<u8> },
+    Write { path: PathBuf, bytes: Vec<u8>, broken: Broken },
     /// Дописати в кінець.
-    Append { path: PathBuf, bytes: Vec<u8> },
+    Append { path: PathBuf, bytes: Vec<u8>, broken: Broken },
     Remove { path: PathBuf },
 }
+
+/// Файл чернетки зламаний: запис чи дописування не вдались (R-11). Ставить
+/// виконавець, знімає вдалий перезапис; поки стоїть, дописування не
+/// пишуться — запис після пропуску лягав би не на той текст, — а журнал
+/// на наступній правці пише чернетку цілком.
+pub type Broken = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 impl Disk {
     /// Виконати тут і зараз.
     pub fn run(self) {
-        let result = match self {
-            Disk::Write { path, bytes } => ensure_dir(&path).and_then(|()| mc_paths::atomic::write_private(&path, &bytes)),
+        use std::sync::atomic::Ordering::SeqCst;
+        let (result, broken) = match self {
+            Disk::Write { path, bytes, broken } => {
+                let written = ensure_dir(&path).and_then(|()| mc_paths::atomic::write_private(&path, &bytes));
+                // Перезапис — цілий файл: зламане позаду.
+                if written.is_ok() {
+                    broken.store(false, SeqCst);
+                }
+                (written, Some(broken))
+            }
+            Disk::Append { path, broken, .. } if broken.load(SeqCst) => (Err(std::io::Error::other(format!("{} is broken: waiting for a rewrite", path.display()))), None),
             // Файла нема (перезапис не вдався) — записи без стану на початку
             // були б сміттям: не дописуємо.
-            Disk::Append { path, bytes } if path.exists() => mc_paths::append::open(&path).and_then(|mut file| file.write_all(&bytes)),
-            Disk::Append { path, .. } => Err(std::io::Error::other(format!("{} is gone", path.display()))),
-            Disk::Remove { path } => match std::fs::remove_file(&path) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
+            Disk::Append { path, bytes, broken } if path.exists() => (mc_paths::append::open(&path).and_then(|mut file| file.write_all(&bytes)), Some(broken)),
+            Disk::Append { path, broken, .. } => (Err(std::io::Error::other(format!("{} is gone", path.display()))), Some(broken)),
+            Disk::Remove { path } => (
+                match std::fs::remove_file(&path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+                None,
+            ),
         };
         if let Err(err) = result {
             log::warn!("draft: {err}");
+            if let Some(broken) = broken {
+                broken.store(true, SeqCst);
+            }
         }
     }
 }
@@ -112,6 +133,9 @@ struct Step {
     /// Мітка Pult; після відновлення з чернетки її нема (DJ-4.2).
     tag: Option<Tag>,
     changes: Vec<Change>,
+    /// Довжина тексту до кроку: межа історії рахується від найдовшого
+    /// тексту, який історія ще може повернути (DJ-1.9, R-03).
+    before: usize,
 }
 
 /// Запис журналу: те, що змінює історію. Живі дієслова й відновлення
@@ -201,7 +225,7 @@ impl History {
                 // збереження, якщо вона була на обірваному кроці.
                 self.steps.truncate(self.applied);
                 self.saved_at = self.reachable(self.saved_at);
-                self.steps.push(Step { number: *number, tag: None, changes: Vec::new() });
+                self.steps.push(Step { number: *number, tag: None, changes: Vec::new(), before: text_len });
                 self.applied = self.steps.len();
                 self.next_number = self.next_number.max(number + 1);
                 self.size = self.steps.iter().map(|step| step.changes.iter().map(Change::size).sum::<usize>()).sum();
@@ -240,10 +264,12 @@ impl History {
     }
 
     /// Найстаріші кроки — геть, доки історія не вкладеться в межу; верхній
-    /// лишається завжди.
+    /// лишається завжди. Межа — від найдовшого тексту, який історія може
+    /// повернути: крок, що видалив майже весь текст, не викидається тому,
+    /// що текст тепер короткий (R-03).
     fn trim(&mut self, text_len: usize) {
-        let cap = text_len.saturating_mul(10).min(HISTORY_CAP);
-        while self.size > cap && self.steps.len() > 1 {
+        let cap = |steps: &[Step]| steps.iter().map(|step| step.before).fold(text_len, usize::max).saturating_mul(10).min(HISTORY_CAP);
+        while self.size > cap(&self.steps) && self.steps.len() > 1 {
             let step = self.steps.remove(0);
             self.size -= step.changes.iter().map(Change::size).sum::<usize>();
             self.applied -= 1;
@@ -280,7 +306,7 @@ pub struct Journal {
     id: Uuid,
     dir: PathBuf,
     /// Місце документа (`DocPlace::display`); порожньо — без імені.
-    place: String,
+    place: mc_vfs::Stored,
     format: Format,
     /// Відбиток файла на момент читання чи запису; `None` — файла нема.
     stamp: Option<Stamp>,
@@ -290,6 +316,8 @@ pub struct Journal {
     /// Байтів записів після стану у файлі.
     appended: usize,
     disk: DiskSink,
+    /// Виконавець не зміг записати чи дописати (R-11).
+    broken: Broken,
     /// Знято мітку запису: наступна правка відкриває новий крок, щоб
     /// набране під час запису не лягло в знятий крок.
     sealed: bool,
@@ -300,16 +328,16 @@ pub struct Journal {
 impl Journal {
     /// Журнал документа, прочитаного з файла: історія порожня, текст
     /// збережений.
-    pub fn new(id: Uuid, place: String, format: Format, stamp: Option<Stamp>, dir: PathBuf, disk: DiskSink) -> Self {
+    pub fn new(id: Uuid, place: mc_vfs::Stored, format: Format, stamp: Option<Stamp>, dir: PathBuf, disk: DiskSink) -> Self {
         let history = History { saved_at: Some(Saved::Base), ..History::default() };
-        Self { id, dir, place, format, stamp, history, file: false, appended: 0, disk, sealed: false, resets: 0 }
+        Self { id, dir, place, format, stamp, history, file: false, appended: 0, disk, broken: Broken::default(), sealed: false, resets: 0 }
     }
 
     pub fn id(&self) -> Uuid {
         self.id
     }
 
-    pub fn place(&self) -> &str {
+    pub fn place(&self) -> &mc_vfs::Stored {
         &self.place
     }
 
@@ -447,7 +475,7 @@ impl Journal {
     /// знімка `mark`, місце — `place`. Незбереженого нема — чернетку геть;
     /// є (набране під час запису) — чернетка цілком з новим станом.
     /// `text` — поточний текст.
-    pub fn saved(&mut self, place: String, stamp: Option<Stamp>, mark: SaveMark, text: impl FnOnce() -> String) {
+    pub fn saved(&mut self, place: mc_vfs::Stored, stamp: Option<Stamp>, mark: SaveMark, text: impl FnOnce() -> String) {
         self.place = place;
         self.stamp = stamp;
         self.history.saved_at = self.position(&mark);
@@ -469,6 +497,19 @@ impl Journal {
             self.rewrite(text());
         } else {
             self.persist(&[], 0, String::new);
+        }
+    }
+
+    /// Файл на диску переписано тим самим текстом (DJ-1.8): історія й
+    /// позиція збереження лишаються, міняється лише відбиток — і в чернетці,
+    /// бо відновлення бере його звідти. `text` — поточний текст.
+    pub fn restamped(&mut self, stamp: Option<Stamp>, text: impl FnOnce() -> String) {
+        if stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        if self.history.dirty() {
+            self.rewrite(text());
         }
     }
 
@@ -505,6 +546,7 @@ impl Journal {
             file: false,
             appended: 0,
             disk: self.disk.clone(),
+            broken: Broken::default(),
             sealed: self.sealed,
             resets: self.resets,
         }
@@ -519,6 +561,11 @@ impl Journal {
                 self.file = false;
             }
             return;
+        }
+        // Запис чи дописування не вдались (повний диск): файл чернетки вже не
+        // той, що в журналі, — наступна дія пише його цілком (DJ-1.10, R-11).
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.file = false;
         }
         if !self.file {
             self.rewrite(text());
@@ -539,21 +586,21 @@ impl Journal {
             encode_record(&mut bytes, record);
         }
         self.appended += bytes.len();
-        (self.disk)(Disk::Append { path: self.path(), bytes });
+        (self.disk)(Disk::Append { path: self.path(), bytes, broken: self.broken.clone() });
     }
 
     /// Перезапис: файл зі станом документа без записів.
     fn rewrite(&mut self, text: String) {
         let mut bytes = MAGIC.to_vec();
         frame(&mut bytes, KIND_STATE, &self.encode_state(&text));
-        (self.disk)(Disk::Write { path: self.path(), bytes });
+        (self.disk)(Disk::Write { path: self.path(), bytes, broken: self.broken.clone() });
         self.file = true;
         self.appended = 0;
     }
 
     fn encode_state(&self, text: &str) -> Vec<u8> {
         let mut out = Vec::new();
-        put_str(&mut out, &self.place);
+        put_str(&mut out, self.place.as_str());
         put_str(&mut out, &self.format.charset);
         out.push(self.format.breaks);
         match self.stamp {
@@ -596,7 +643,7 @@ impl Journal {
         if kind != KIND_STATE {
             return None;
         }
-        let mut journal = Journal::new(id, String::new(), Format::default(), None, dir, disk);
+        let mut journal = Journal::new(id, mc_vfs::Stored::default(), Format::default(), None, dir, disk);
         let mut text = journal.decode_state(state)?;
         let mut clean = true;
         while !reader.bytes.is_empty() {
@@ -655,7 +702,7 @@ impl Journal {
 
     fn decode_state(&mut self, data: &[u8]) -> Option<String> {
         let mut r = Reader(data);
-        self.place = r.str()?;
+        self.place = mc_vfs::Stored::read(r.str()?);
         self.format = Format { charset: r.str()?, breaks: r.u8()? };
         self.stamp = match r.u8()? {
             0 => None,
@@ -671,7 +718,7 @@ impl Journal {
         for _ in 0..count {
             let number = r.u64()?;
             let changes = r.u32()?;
-            let mut step = Step { number, tag: None, changes: Vec::new() };
+            let mut step = Step { number, tag: None, changes: Vec::new(), before: 0 };
             for _ in 0..changes {
                 let change = r.change()?;
                 size += change.size();
@@ -681,6 +728,19 @@ impl Journal {
         }
         if applied > steps.len() {
             return None;
+        }
+        // Довжини до кроків чернетка не пише: їх дає текст на позиції
+        // `applied` і зміни кроків — назад до початку й уперед до верху.
+        let delta = |step: &Step| step.changes.iter().map(|c| c.new.len() as isize - c.old.len() as isize).sum::<isize>();
+        let mut len = text.len();
+        for step in steps[..applied].iter_mut().rev() {
+            len = len.saturating_add_signed(-delta(step));
+            step.before = len;
+        }
+        let mut len = text.len();
+        for step in steps[applied..].iter_mut() {
+            step.before = len;
+            len = len.saturating_add_signed(delta(step));
         }
         let mut history = History { steps, applied, saved_at: None, next_number, size, trimmed: None };
         history.saved_at = usize::try_from(saved_at).ok().filter(|index| *index <= history.steps.len()).map(|index| history.position_at(index));
@@ -870,7 +930,7 @@ mod tests {
 
     impl Doc {
         fn new(dir: &Path, text: &str) -> Self {
-            let journal = Journal::new(Uuid::new_v4(), "/tmp/a.txt".into(), Format::default(), None, dir.to_path_buf(), sink());
+            let journal = Journal::new(Uuid::new_v4(), mc_vfs::Stored::read("/tmp/a.txt"), Format::default(), None, dir.to_path_buf(), sink());
             Doc { text: text.into(), journal }
         }
 
@@ -910,7 +970,7 @@ mod tests {
         }
 
         /// F2: знімок і одразу кінець запису.
-        fn save(&mut self, place: String, stamp: Option<Stamp>) {
+        fn save(&mut self, place: mc_vfs::Stored, stamp: Option<Stamp>) {
             let mark = self.journal.mark();
             let text = self.text.clone();
             self.journal.saved(place, stamp, mark, || text);
@@ -1006,7 +1066,7 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         let mut doc = Doc::new(&dir, "");
         doc.type_at((8, 1), 0, "a");
-        doc.save("/tmp/a.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
         assert!(!doc.journal.dirty());
         assert!(!doc.file().exists());
         doc.undo();
@@ -1025,7 +1085,7 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         let mut doc = Doc::new(&dir, "");
         doc.type_at((8, 1), 0, "a");
-        doc.save("/tmp/a.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
         doc.type_at((8, 1), 1, "b");
         assert!(doc.journal.dirty());
         doc.undo();
@@ -1033,7 +1093,7 @@ mod tests {
         assert!(!doc.journal.dirty());
         // Злиття заднім числом теж не зачіпає збереженого кроку.
         doc.type_at((8, 2), 1, "c");
-        doc.save("/tmp/a.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
         doc.type_at((8, 1), 2, "d");
         assert!(doc.journal.dirty());
         doc.undo();
@@ -1065,7 +1125,7 @@ mod tests {
         let tmp = temp();
         let dir = tmp.path().to_path_buf();
         let mut doc = Doc::new(&dir, "");
-        doc.save("/tmp/a.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
         for n in 0..50u32 {
             // Кожна правка замінює весь текст: історія росте швидше за текст.
             let old = doc.text.clone();
@@ -1076,6 +1136,27 @@ mod tests {
         assert!(doc.journal.dirty());
     }
 
+    /// Крок, що видалив майже весь текст, лишається в історії після
+    /// наступної правки: межа — від найдовшого тексту історії (R-03).
+    #[test]
+    fn trim_keeps_step_that_deleted_text() {
+        let tmp = temp();
+        let dir = tmp.path().to_path_buf();
+        let big = "x".repeat(4096);
+        let mut doc = Doc::new(&dir, &big);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
+        doc.edit((8, 1), &[(0, &big, "")]);
+        doc.type_at((8, 2), 0, "y");
+        // І з чернетки: довжини кроків виводяться з тексту.
+        let recovered = doc.recover();
+        let mut back = Doc { text: recovered.text, journal: recovered.journal };
+        back.type_at((8, 3), 1, "z");
+        for d in [&mut doc, &mut back] {
+            while d.undo().is_some() {}
+            assert_eq!(d.text, big);
+        }
+    }
+
     /// SO-6.4: після обрізання Undo до початку історії лишає документ
     /// зміненим — `Base` недосяжна; збережене на кроці, що лишився в
     /// історії, досяжне й після обрізання старших.
@@ -1084,7 +1165,7 @@ mod tests {
         let tmp = temp();
         let dir = tmp.path().to_path_buf();
         let mut doc = Doc::new(&dir, "");
-        doc.save("/tmp/a.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
         for n in 0..50u32 {
             let old = doc.text.clone();
             doc.edit((8, n + 1), &[(0, &old, "0123456789")]);
@@ -1092,10 +1173,10 @@ mod tests {
         assert!(doc.journal.history.trimmed.is_some());
         while doc.undo().is_some() {}
         assert!(doc.journal.dirty(), "початок обрізаної історії — не збережений текст");
-        while doc.journal.redo(doc.text.len(), || String::new()).is_some() {}
+        while doc.journal.redo(doc.text.len(), String::new).is_some() {}
         let old = doc.text.clone();
         doc.edit((8, 100), &[(0, &old, "abc")]);
-        doc.save("/tmp/a.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), None);
         assert!(!doc.journal.dirty());
         let old = doc.text.clone();
         doc.edit((8, 101), &[(0, &old, "0123456789")]);
@@ -1109,7 +1190,7 @@ mod tests {
         let tmp = temp();
         let dir = tmp.path().to_path_buf();
         let mut doc = Doc::new(&dir, "hello");
-        doc.save("/tmp/a.txt".into(), Some(Stamp { size: 5, mtime: 7, nsec: 9 }));
+        doc.save(mc_vfs::Stored::read("/tmp/a.txt"), Some(Stamp { size: 5, mtime: 7, nsec: 9 }));
         doc.type_at((8, 1), 5, " world");
         doc.type_at((8, 2), 0, ">");
         // Zed злив крок 2 у 1: запис Join.
@@ -1123,7 +1204,7 @@ mod tests {
         let mut back = Doc { text: recovered.text, journal: recovered.journal };
         assert_eq!(back.journal.format(), &Format { charset: "CP1251".into(), breaks: 2 });
         assert_eq!(back.journal.stamp(), Some(Stamp { size: 5, mtime: 7, nsec: 9 }));
-        assert_eq!(back.journal.place(), "/tmp/a.txt");
+        assert_eq!(back.journal.place().as_str(), "/tmp/a.txt");
         back.redo();
         assert_eq!(back.text, "?>!hello world");
         back.undo();
@@ -1131,6 +1212,22 @@ mod tests {
         back.undo();
         assert_eq!(back.text, "hello");
         assert!(!back.journal.dirty());
+    }
+
+    /// Дописування не вдалось (файл чернетки зник, як на повному диску):
+    /// наступна правка пише чернетку цілком, і з неї встає весь текст (R-11).
+    #[test]
+    fn failed_append_rewrites_draft() {
+        let tmp = temp();
+        let dir = tmp.path().to_path_buf();
+        let mut doc = Doc::new(&dir, "hello");
+        doc.type_at((8, 1), 5, " world");
+        let path = doc.journal.path();
+        std::fs::remove_file(&path).unwrap();
+        doc.type_at((8, 2), 0, ">");
+        assert!(!path.exists());
+        doc.type_at((8, 3), 0, "!");
+        assert_eq!(doc.recover().text, "!>hello world");
     }
 
     #[test]
@@ -1196,9 +1293,9 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         let mut doc = Doc::new(&dir, "");
         doc.type_at((8, 1), 0, "a");
-        doc.save("/tmp/b.txt".into(), None);
+        doc.save(mc_vfs::Stored::read("/tmp/b.txt"), None);
         doc.type_at((8, 2), 1, "b");
-        assert_eq!(doc.recover().journal.place(), "/tmp/b.txt");
+        assert_eq!(doc.recover().journal.place().as_str(), "/tmp/b.txt");
     }
 
     #[test]
@@ -1209,7 +1306,7 @@ mod tests {
         doc.type_at((8, 1), 0, "a");
         doc.type_at((8, 2), 1, "b");
         let mut other = Doc { text: doc.text.clone(), journal: doc.journal.fork(Uuid::new_v4(), dir.clone()) };
-        other.save("/tmp/c.txt".into(), None);
+        other.save(mc_vfs::Stored::read("/tmp/c.txt"), None);
         other.undo();
         assert_eq!(other.text, "a");
         assert!(other.file().exists());

@@ -2,6 +2,8 @@
 //! сокета, реєстр команд із аргументами, користувацькі команди й меню з них.
 //! Без GPUI: сторону ZMC (сервер, виконання) веде `mc_shell`.
 
+mod address;
+pub use address::is_address;
 pub mod menu;
 pub mod protocol;
 pub mod registry;

@@ -1,21 +1,8 @@
 //! Помилки VFS — типізований перелік, не рядок (I-21.8): діалог помилки
-//! вирішує за типом, а `Ignore all` запам'ятовує саме тип.
+//! вирішує за типом; `Ignore all` діє на всі помилки операції, як MC
+//! (SPEC §26.1 «Файлові операції: відхилення від §12», R-165).
 
 use std::fmt;
-
-/// Чому не вдалося підключитися до сервера. Частину вирішує людина:
-/// довіряти новому ключу, ввести пароль.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConnectError {
-    /// Ключа машини нема в `known_hosts`: відбитки для питання.
-    UnknownHost { fingerprints: Vec<String> },
-    /// Ключ машини не той, що в `known_hosts`, — можлива підміна.
-    HostKeyChanged,
-    /// Ключі й агент не підійшли; пароль не дано або хибний.
-    AuthFailed,
-    /// Мережа, DNS, протокол.
-    Network(String),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VfsError {
@@ -28,12 +15,15 @@ pub enum VfsError {
     Unsupported,
     /// Операцію скасовано (I-21.7).
     Cancelled,
-    /// Сервер не підключено або з'єднання не встановилося.
-    Connect(ConnectError),
+    /// Підключитися не вдалось; текст — слова `ssh`, ZMC їх не розбирає.
+    Connect(String),
+    /// Підключенню потрібна людина (`ssh` питав пароль чи довіру до ключа
+    /// машини), а питати було нікого: Pult підключається сам, з діалогами.
+    ConnectAsks,
     /// Помилка протоколу віддаленої ФС.
     Protocol(String),
     Io(String),
-    /// З'єднання з хостом скінчилось (SPEC transitions TS-9.2): один вид
+    /// З'єднання з хостом скінчилось (SPEC transitions TS-9.4): один вид
     /// для обриву зв'язку з Opsbox — і вікна, і табору з хостом `ops://`.
     Lost(String),
     /// Службовий процес сесії (Parent shell, Runner) не стартував; текст —
@@ -51,17 +41,6 @@ pub enum VfsError {
 
 pub type VfsResult<T> = Result<T, VfsError>;
 
-impl fmt::Display for ConnectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ConnectError::UnknownHost { .. } => write!(f, "Unknown host key"),
-            ConnectError::HostKeyChanged => write!(f, "Host key has changed"),
-            ConnectError::AuthFailed => write!(f, "Authentication failed"),
-            ConnectError::Network(message) => write!(f, "{message}"),
-        }
-    }
-}
-
 impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Тексти — як `unix_error_string` MC для тих самих errno.
@@ -73,9 +52,9 @@ impl fmt::Display for VfsError {
             VfsError::CrossDevice => write!(f, "Invalid cross-device link (18)"),
             VfsError::Unsupported => write!(f, "Operation not supported (95)"),
             VfsError::Cancelled => write!(f, "Operation cancelled"),
-            VfsError::Connect(err) => write!(f, "{err}"),
+            VfsError::ConnectAsks => write!(f, "cannot log in without asking; open the host in a panel to log in"),
             VfsError::TooLarge(size) => write!(f, "File is too large ({size} bytes)"),
-            VfsError::Protocol(message) | VfsError::Io(message) | VfsError::Lost(message) | VfsError::NotStarted(message) | VfsError::Changed(message) | VfsError::Live(message) => write!(f, "{message}"),
+            VfsError::Connect(message) | VfsError::Protocol(message) | VfsError::Io(message) | VfsError::Lost(message) | VfsError::NotStarted(message) | VfsError::Changed(message) | VfsError::Live(message) => write!(f, "{message}"),
         }
     }
 }
@@ -85,6 +64,11 @@ impl std::error::Error for VfsError {}
 impl From<std::io::Error> for VfsError {
     fn from(err: std::io::Error) -> Self {
         use std::io::ErrorKind as K;
+        // EPERM std теж зводить до `PermissionDenied`, а MC пише «Operation not
+        // permitted (1)»: вид — лише для EACCES, решта — текстом errno (R-231).
+        if err.raw_os_error() == Some(libc::EPERM) {
+            return VfsError::Io(unix_error_string(&err));
+        }
         match err.kind() {
             K::NotFound => VfsError::NotFound,
             K::PermissionDenied => VfsError::PermissionDenied,
@@ -207,3 +191,21 @@ pub struct Written {
     /// порожньо — усі задані стали.
     pub attributes: Vec<crate::AttributeFailure>,
 }
+
+/// «Нема — це значення» (archReview261124 Н6): `NotFound` — `None`, решта
+/// збоїв лишається помилкою, яку викликач мусить показати, а не звести до
+/// «нема». Дія з іменем, яку видно в рев'ю, замість `.ok()` чи `is_ok_and`.
+pub trait Found<T> {
+    fn found(self) -> Result<Option<T>, VfsError>;
+}
+
+impl<T> Found<T> for Result<T, VfsError> {
+    fn found(self) -> Result<Option<T>, VfsError> {
+        match self {
+            Ok(value) => Ok(Some(value)),
+            Err(VfsError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+

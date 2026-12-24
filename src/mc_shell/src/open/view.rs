@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use mc_vfs::VfsPath;
 
+use mc_markdown::{Answer, At as DocAt};
 use mc_session::document::EntryHow;
 use mc_session::{Found, ViewFile};
 
 use super::*;
-use crate::markdown_view::{MarkdownView, is_markdown};
-use crate::views::{IMAGE_MAX, MARKDOWN_RENDER_MAX, image_format, is_image, is_text, name_of};
+use crate::markdown::{AROUND, MarkdownView, is_markdown};
+use crate::views::{IMAGE_MAX, image_format, is_image, is_text, name_of};
 
 /// Куди стає новий вигляд файла: новий екран чи замість вигляду активного.
 /// `false` — вигляд нікуди не став (екран, що його просив, уже не згори).
@@ -18,12 +19,13 @@ use crate::views::{IMAGE_MAX, MARKDOWN_RENDER_MAX, image_format, is_image, is_te
 /// разом із файлом, відкритим для нього в Opsbox (`ViewFile`, PT-6.23).
 pub(super) type Place = Box<dyn FnOnce(&mut McShell, FileView, Option<ViewFile>, &mut Window, &mut Context<McShell>) -> Option<u64>>;
 
-/// Файл переглядача — у джерело екрана, якщо вигляд — простий переглядач.
-fn source_of(this: &mut McShell, view: &FileView, file: Option<ViewFile>) -> Option<crate::viewerlink::ViewSource> {
-    match (view, file) {
-        (FileView::Text(viewer), Some(file)) => Some(this.view_source(viewer.id, file)),
-        _ => None,
+/// Файл переглядача — у джерело простого переглядача: воно живе в ньому
+/// й зникає з ним (SB-1.1).
+fn with_source(this: &mut McShell, mut view: FileView, file: Option<ViewFile>) -> FileView {
+    if let (FileView::Text { viewer, source, .. }, Some(file)) = (&mut view, file) {
+        *source = Some(this.view_source(viewer.id, file));
     }
+    view
 }
 
 /// Продовження й пункт списку сесії запиту, що їдуть до екрана, якого ще
@@ -37,6 +39,13 @@ pub(super) struct After {
     pub(super) pos: Option<mc_textfile::FilePos>,
     /// Набір наперед відкриття: їде до екрана разом із пунктом.
     pub(super) typeahead: Option<TypeaheadHold>,
+    /// Рядок із запиту (з нуля) — важить більше за позицію пункту: F3 у
+    /// результатах Find стає на рядок збігу, як `view_file_at_line` MC
+    /// (R-157).
+    pub(super) line: Option<u64>,
+    /// Позицію вже взяв показ (вікно стає на зміщення саме, FO-4.7):
+    /// екранові лишаються закладки (screen-state SS-1.1, R-08).
+    pub(super) placed: bool,
 }
 
 /// Текст сирого показу: вигляд не текст, сирці з буфера редактора чи
@@ -51,18 +60,21 @@ enum RawSource {
 fn push_place(path: &VfsPath, after: After) -> Place {
     let path = mc_vfs::DocPlace::Path(path.clone());
     Box::new(move |this, view, file, window, cx| {
-        let After { then, claim, reply, pos, typeahead } = after;
+        let After { then, claim, reply, pos, typeahead, placed, .. } = after;
         // Esc до першого кадру скасував відкриття (FO-6.2).
         if !typeahead.is_none_or(|hold| hold.place(window)) {
             return None;
         }
-        let source = source_of(this, &view, file);
+        let view = with_source(this, view, file);
         let mut screen = FileScreen::viewing(&path, view);
-        screen.source = source;
         // Екран — кеш пункту (EK-3.2): і вигляд без буфера (Markdown,
         // картинка, двійковий файл) теж.
         screen.key = claim.and_then(EntryClaim::take);
-        let id = this.push_file(screen, pos, window, cx);
+        // Закладки `filepos` — екрану за будь-якого показу (SS-1.1, R-08).
+        if let Some(pos) = &pos {
+            screen.saved_bookmarks = pos.bookmarks.clone();
+        }
+        let id = this.push_file(screen, pos.filter(|_| !placed), window, cx);
         this.opened(id, then, reply, window, cx);
         Some(id)
     })
@@ -77,10 +89,7 @@ pub(super) fn set_place(target: crate::targets::Target) -> Place {
         if !this.still(&target) {
             return None;
         }
-        let source = source_of(this, &view, file);
-        if let Some(screen) = this.file_mut() {
-            screen.source = source;
-        }
+        let view = with_source(this, view, file);
         this.set_view(view, window, cx);
         Some(this.active_screen())
     })
@@ -89,13 +98,18 @@ pub(super) fn set_place(target: crate::targets::Target) -> Place {
 impl McShell {
     /// View (F3) з панелей, пошуку, історії: файл у режимі перегляду. Уже
     /// відкритий — його екран у перегляд. Raw — завжди текстом (ViewRaw,
-    /// Shift+F3): без Markdown, картинок і `mc.ext.ini`.
+    /// Sht-F3): без Markdown, картинок і `mc.ext.ini`.
     pub(super) fn open_view(&mut self, request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         let screen = self.target_screen(&request);
         if let Some(id) = screen {
-            let OpenRequest { then, reply, .. } = request;
+            let OpenRequest { then, reply, at, .. } = request;
+            let line = line_of(at);
+            let then = match line {
+                Some(line) => Some(view_line_then(then, line)),
+                None => then,
+            };
             self.activate_screen(id);
-            self.switch_to_view(window, cx);
+            self.switch_to_view(line, window, cx);
             self.opened(id, then, reply, window, cx);
             return;
         }
@@ -109,11 +123,11 @@ impl McShell {
             move |host| async move {
                 let Found { object, reply } = found.unwrap_or_else(|| {
                     let Found { object, reply } = host.viewer().open(&path);
-                    Found { object, reply: Box::pin(async move { reply.await.map(|probe| mc_session::document::Viewed { probe, pos: None, buffered: false, modified: false }) }) }
+                    Found { object, reply: reply.map(|reply| reply.map(|probe| mc_session::document::Viewed { probe, pos: None, buffered: false, modified: false, codepage: String::new() })) }
                 });
                 reply.await.map(|viewed| (object, viewed))
             },
-            move |this, opened, window, cx| this.view_opened(request, opened, window, cx),
+            move |this, opened, window, cx| this.view_opened(request, opened.passed_on(), window, cx),
             window,
             cx,
         );
@@ -129,13 +143,19 @@ impl McShell {
             if !request.typeahead_placed(window) {
                 return;
             }
-            let OpenRequest { then, reply, .. } = request;
+            let OpenRequest { then, reply, at, .. } = request;
+            let line = line_of(at);
+            let then = match line {
+                Some(line) => Some(view_line_then(then, line)),
+                None => then,
+            };
             self.activate_screen(id);
-            self.switch_to_view(window, cx);
+            self.switch_to_view(line, window, cx);
             self.opened(id, then, reply, window, cx);
             return;
         }
-        let OpenRequest { path, then, claim, reply, typeahead, .. } = request;
+        let OpenRequest { path, then, claim, reply, typeahead, at, .. } = request;
+        let line = line_of(at);
         let mc_vfs::DocPlace::Path(path) = path else { return };
         match opened {
             // Файла нема: показувати нічого (F4 на ньому — новий файл).
@@ -143,9 +163,20 @@ impl McShell {
             Ok((file, viewed)) => {
                 // Файл має буфер у таборі: перший кадр — над знімком, а вигляд
                 // над реплікою стає на місце на дію людини (FO-8.3).
-                let then = if viewed.buffered { Some(view_replica_then(then, viewed.modified)) } else { then };
-                let after = After { then, claim, reply, pos: viewed.pos, typeahead };
-                self.open_view_probed(path, raw, file, viewed.probe, after, window, cx);
+                let then = if viewed.buffered { Some(view_replica_then(then)) } else { then };
+                // Рядок із запиту — після показу, переходом вікна.
+                let then = match line {
+                    Some(line) => Some(view_line_then(then, line)),
+                    None => then,
+                };
+                // Знімок буфера — зі сторінкою документа, файл з диска — зі
+                // знаходженням наново (FO-2.3, PT-6.24).
+                let page = self.fallback_codepage();
+                let entry = claim.as_ref().and_then(EntryClaim::key).map(mc_session::document::EntryKey::viewer);
+                let text = WinText::viewed(file.clone(), &path, &viewed, &page).of_entry(entry, &path, &page);
+                let pos = if line.is_some() { None } else { viewed.pos };
+                let after = After { then, claim, reply, pos, typeahead, line, placed: false };
+                self.open_view_probed(path, raw, file, text, viewed.probe, after, window, cx);
             }
             // `mcview_load`: не звичайний файл не показується.
             Err(err) => self.view_open_error(&path, err, cx),
@@ -153,15 +184,26 @@ impl McShell {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_view_probed(&mut self, path: VfsPath, raw: bool, file: ViewFile, probe: mc_session::Probe, mut after: After, window: &mut Window, cx: &mut Context<Self>) {
-        if !raw {
-            if is_markdown(&name_of(&path)) && probe.size <= MARKDOWN_RENDER_MAX && !probe.whole {
-                // Тема — з файла: змінений файл теми видно з наступного F3.
-                self.reload_markdown_theme(cx);
-                let place = push_place(&path, after);
-                self.open_markdown(path, file, probe, 0, place, window, cx);
-                return;
-            }
+    fn open_view_probed(&mut self, path: VfsPath, raw: bool, file: ViewFile, text: WinText, probe: mc_session::Probe, mut after: After, window: &mut Window, cx: &mut Context<Self>) {
+        if !raw && is_markdown(&name_of(&path)) && !probe.whole {
+            // Тема — з файла: змінений файл теми видно з наступного F3.
+            self.reload_markdown_theme(cx);
+            // Рядок із запиту, а без нього — де файл покинули (`filepos`:
+            // зміщення верху; нема — рядок каретки).
+            let at = match (after.line, &after.pos) {
+                (Some(line), _) => DocAt::Line(line),
+                (None, Some(pos)) if pos.offset > 0 => DocAt::Offset(pos.offset),
+                (None, Some(pos)) => DocAt::Line((pos.line - 1).max(0) as u64),
+                (None, None) => DocAt::Line(0),
+            };
+            after.placed = true;
+            let place = push_place(&path, after);
+            self.open_markdown(path, text, probe, at, place, window, cx);
+            return;
+        }
+        // Буфер у таборі — вище за дію View з `mc.ext.ini` і картинку (FO-5.1):
+        // показ над знімком буфера, а не з диска (R-226).
+        if !raw && !text.buffered() {
             if let Some(format) = image_format(&name_of(&path))
                 && probe.size <= IMAGE_MAX
                 && !probe.whole
@@ -177,8 +219,14 @@ impl McShell {
             // з повтором (PT-7.7), а без повтору лишаються цьому запиту.
             let retry_rides = Rc::new(RefCell::new((after.reply.take(), after.typeahead.take())));
             let rides = retry_rides.clone();
-            let Some(found) = self.ext_action(&path, mc_ext::Action::View, window, cx, move |this, window, cx| {
-                let mut request = OpenRequest::new(retry_path, if raw { Open::Raw } else { Open::View });
+            // Розмір і час — з відповіді Opsbox на відкриття (R-71).
+            let facts = mc_ext::ext_ini::FileFacts { is_dir: false, size: probe.size, mtime: probe.mtime };
+            let Some(found) = self.ext_action(&path, facts, mc_ext::Action::View, window, cx, move |this, window, cx| {
+                // Esc поки `file` визначав тип — повтору нема (OP-2.2).
+                if rides.borrow().1.as_ref().is_some_and(TypeaheadHold::cancelled) {
+                    return;
+                }
+                let mut request = OpenRequest::new(retry_path, Open::View);
                 (request.reply, request.typeahead) = std::mem::take(&mut *rides.borrow_mut());
                 this.open_file(request, window, cx)
             }) else {
@@ -201,14 +249,24 @@ impl McShell {
                 return;
             }
         }
-        let source = self.raw_source(&path, &probe, None, after.claim.as_ref().and_then(EntryClaim::key), 0, window, cx);
+        // Знімок буфера — текст документа зі своєю сторінкою: вікно з «M» і
+        // реплікою, хоч би його перша сторінка була не в UTF-8 (FO-2.3,
+        // FO-8.3, B-180).
+        let source = match text.page() {
+            Some(_) => RawSource::Window,
+            None => self.raw_source(&path, &probe, None, after.claim.as_ref().and_then(EntryClaim::key), 0, window, cx),
+        };
         // Вікно стає на позицію саме (FO-4.7, F3 бере позицію зміщенням).
         let offset = match source {
-            RawSource::Window => after.pos.take().map_or(0, |pos| pos.offset),
+            RawSource::Window => {
+                after.placed = true;
+                after.pos.as_ref().map_or(0, |pos| pos.offset)
+            }
             _ => 0,
         };
         let place = push_place(&path, after);
-        self.open_raw(path, file, probe, source, 0, offset, place, window, cx);
+        let _ = file;
+        self.open_raw(path, text, probe, source, 0, offset, place, window, cx);
     }
 
     /// Уміст файла для Markdown чи картинки: перша сторінка, якщо файл у неї
@@ -248,7 +306,12 @@ impl McShell {
         // Файл уже в редакторі цього екрана — сирці з його буфера, з
         // незбереженим. Номер екрана, а не пункту: ключ на час читання
         // вийнято з екрана (codeReview261018 R-05).
-        let twin = screen.and_then(|id| self.file_by_id(id)).and_then(|file| file.editor.as_deref()).and_then(|editor| editor.twin(true, window, cx));
+        // Лише редактор над реплікою: буфер першого етапу — шматок файла.
+        let editor = screen.and_then(|id| self.file_by_id(id)).and_then(FileScreen::doc_body).and_then(|doc| match doc {
+            Doc::Editor(editor) => Some(editor),
+            Doc::Stage { .. } => None,
+        });
+        let twin = editor.and_then(|editor| editor.twin(true, window, cx));
         if let Some(mut state) = twin {
             self.make_source(&mut state, self.conf.config().editor.wrap, cx);
             if top > 0 {
@@ -266,24 +329,25 @@ impl McShell {
     /// Сирий показ файла: сирці — документ пункту з рядка `top`, інакше —
     /// простий переглядач зі зміщення `offset`.
     #[allow(clippy::too_many_arguments)]
-    fn open_raw(&mut self, path: VfsPath, file: ViewFile, probe: mc_session::Probe, source: RawSource, top: u32, offset: u64, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_raw(&mut self, path: VfsPath, text: WinText, probe: mc_session::Probe, source: RawSource, top: u32, offset: u64, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let _ = top;
         match source {
-            RawSource::Text => self.place_text_view(path, file, probe, offset, place, window, cx),
-            RawSource::Twin(state) => {
-                place(self, FileView::Source(state), None, window, cx);
+            RawSource::Text => {
+                let Some(file) = text.view_file().cloned() else { return };
+                let _ = self.place_text_view(path, file, probe, offset, place, window, cx);
             }
-            RawSource::Window => self.open_window(path, file, probe, offset, None, place, window, cx),
+            RawSource::Twin(state) => {
+                place(self, FileView::Whole(state), None, window, cx);
+            }
+            RawSource::Window => self.open_window(path, text, probe, offset, None, place, None, window, cx),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn place_text_view(&mut self, path: VfsPath, file: ViewFile, probe: mc_session::Probe, offset: u64, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn place_text_view(&mut self, path: VfsPath, file: ViewFile, probe: mc_session::Probe, offset: u64, place: Place, window: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
         let mut viewer = mc_viewer::Viewer::new(name_of(&path), probe.size, probe.head, probe.whole);
         let highlight = self.text_view_highlight(&mut viewer);
-        if place(self, FileView::Text(Box::new(viewer)), Some(file), window, cx).is_none() {
-            return;
-        }
+        let id = place(self, FileView::text(viewer), Some(file), window, cx)?;
         if let Some((path, first_line)) = highlight {
             self.highlight_text_view(path, first_line, cx);
         }
@@ -291,27 +355,113 @@ impl McShell {
             self.viewer_step(move |viewer| viewer.goto_offset(offset), cx);
         }
         self.viewer_fetch(cx);
+        Some(id)
     }
 
-    /// Markdown, відрендерений з рядка `top`.
+    /// Відрендерений Markdown з місця `at` згори (MR-7.2): екран стає, коли
+    /// частини документа навколо нього прийшли, розібрані й розкладені.
     #[allow(clippy::too_many_arguments)]
-    fn open_markdown(&mut self, path: VfsPath, file: ViewFile, probe: mc_session::Probe, top: u32, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let bytes = Self::file_bytes(&file, &probe);
+    fn open_markdown(&mut self, path: VfsPath, mut text: WinText, probe: mc_session::Probe, at: DocAt, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let asker = self.win_asker(cx);
+        let asked = text.markdown(&asker, at.clone(), AROUND, AROUND, 0, false);
         cx.spawn_in(window, async move |this, cx| {
-            let bytes = bytes.await;
-            this.update_in(cx, |this, window, cx| match bytes.map(|(bytes, _)| String::from_utf8(bytes)) {
-                Ok(Ok(text)) => {
-                    let view = MarkdownView::from_text(&name_of(&path), text, cx);
-                    view.show_line_at_top(top);
-                    place(this, FileView::Markdown(Box::new(view)), None, window, cx);
+            let (answer, refound) = asked.await;
+            if let Some((file, _)) = refound {
+                text.refound(file);
+            }
+            match answer {
+                Ok(Answer::Parts(parts)) => {
+                    let Ok((view, ready)) = this.update_in(cx, |this, window, cx| this.new_markdown(path, text, parts, window, cx)) else { return };
+                    ready.await;
+                    this.update_in(cx, |this, window, cx| {
+                        place(this, FileView::Markdown(view), None, window, cx);
+                    })
+                    .ok();
                 }
-                // Не UTF-8 — сирим.
-                Ok(Err(_)) => this.place_text_view(path, file, probe, 0, place, window, cx),
-                Err(err) => this.view_error(err, cx),
-            })
-            .ok();
+                // Не UTF-8 чи рядок на мегабайти: файл — простим переглядачем,
+                // буфер — виглядом вікна, як Sht-F3 (MR-7.2).
+                Ok(Answer::Plain | Answer::NoSuchPlace) => {
+                    let offset = match at {
+                        DocAt::Offset(offset) => offset,
+                        DocAt::Line(line) if line > 0 => text.line_offset(&asker, line + 1).await.0.unwrap_or(0),
+                        _ => 0,
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        if text.buffered() {
+                            this.open_window(path, text, probe, offset, None, place, None, window, cx);
+                        } else if let Some(file) = text.view_file().cloned() {
+                            this.place_text_view(path, file, probe, offset, place, window, cx);
+                        }
+                    })
+                    .ok();
+                }
+                Err(err) => {
+                    this.update(cx, |this, cx| this.view_open_error(&path, err, cx)).ok();
+                }
+            }
         })
         .detach();
+    }
+
+    /// Екран документа з перших частин і чекання кольорів коду, що на ньому
+    /// (MR-5.6).
+    fn new_markdown(&mut self, path: VfsPath, text: WinText, parts: mc_markdown::Parts, window: &mut Window, cx: &mut Context<Self>) -> (gpui::Entity<MarkdownView>, impl Future<Output = ()> + use<>) {
+        let (shell, look, body) = (cx.entity().downgrade(), Rc::new(self.markdown_look()), self.markdown_body(window));
+        let view = cx.new(|cx| MarkdownView::new(shell, path, text, parts, look, body, window, cx));
+        let ready = view.update(cx, |view, cx| view.ready(cx));
+        (view, ready)
+    }
+
+    /// View (F3) у редакторі Markdown (MR-7.3): текст — знімок буфера з
+    /// пункту екрана, тож із незбереженим. Вигляд, що чекав F3, лишається тим
+    /// самим, коли текст не змінився.
+    #[allow(clippy::too_many_arguments)]
+    fn markdown_from_editor(&mut self, id: u64, path: VfsPath, entry: mc_session::document::EntryView, found: Found<ViewFile, mc_session::document::Viewed>, top: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let kept = self.file_by_id(id).and_then(FileScreen::view).and_then(FileView::markdown).cloned();
+        let known = kept.as_ref().map_or(0, |view| view.read(cx).version());
+        let (asker, fallback) = (self.win_asker(cx), self.fallback_codepage());
+        let target = self.active_screen_target();
+        let work = move |_| async move {
+            let Found { object, reply } = found;
+            let viewed = reply.await?;
+            let mut text = WinText::viewed(object, &path, &viewed, &fallback).of_entry(Some(entry), &path, &fallback);
+            let (answer, refound) = text.markdown(&asker, DocAt::Line(top.into()), AROUND, AROUND, known, false).await;
+            if let Some((file, _)) = refound {
+                text.refound(file);
+            }
+            Ok::<_, mc_vfs::VfsError>((answer?, text, path))
+        };
+        self.call_result_in(target.clone(), crate::call::Call::action().wait(), work, move |this, opened, window, cx| {
+            let editing = this.still(&target) && this.file_by_id(id).is_some_and(|file| file.mode() == FileMode::Edit);
+            let Some((answer, text, path)) = opened.or_report(this, cx).filter(|_| editing) else { return };
+            let Answer::Parts(parts) = answer else {
+                // Не UTF-8 — сирці з буфера.
+                this.view_twin(id, top, window, cx);
+                return;
+            };
+            if let Some(view) = kept {
+                view.update(cx, |view, cx| view.rejoin(path, text, parts, window, cx));
+                if let Some(file) = this.file_by_id_mut(id) {
+                    file.view_kept();
+                }
+                this.note_entry_how(id, EntryHow::View, cx);
+                this.focus_active(window, cx);
+                this.editor_observed(cx);
+                cx.notify();
+                return;
+            }
+            let (view, ready) = this.new_markdown(path, text, parts, window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                ready.await;
+                this.update_in(cx, |this, window, cx| {
+                    if this.file_by_id(id).is_some_and(|file| file.mode() == FileMode::Edit) {
+                        this.show_view(id, FileView::Markdown(view), window, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }, window, cx);
     }
 
     /// Картинка — байтами з Opsbox (P-6.2).
@@ -337,9 +487,8 @@ impl McShell {
     /// своєю адресою, а не під іменем; дані без файла — без імені.
     fn push_text_view_at(&mut self, path: mc_vfs::DocPlace, mut viewer: mc_viewer::Viewer, file: Option<ViewFile>, filter: Option<mc_session::launch::FilterMirror>, window: &mut Window, cx: &mut Context<Self>) -> u64 {
         let highlight = self.text_view_highlight(&mut viewer);
-        let source = file.map(|file| self.view_source(viewer.id, file));
-        let mut screen = FileScreen::viewing(&path, FileView::Text(Box::new(viewer)));
-        screen.source = source;
+        let view = with_source(self, FileView::text(viewer), file);
+        let mut screen = FileScreen::viewing(&path, view);
         screen.filter = filter;
         let id = self.push_file(screen, None, window, cx);
         if let Some((path, first_line)) = highlight {
@@ -349,9 +498,31 @@ impl McShell {
         id
     }
 
+    /// Тема чи Ctl-s змінились: підсвітка відкритих простих переглядачів —
+    /// наново, з новою темою, чи геть, коли її вимкнено (I-19.6c, R-225).
+    pub(crate) fn rehighlight_text_views(&mut self, cx: &mut Context<Self>) {
+        let mut wanted = Vec::new();
+        let mut screens: Vec<&mut Screen> = self.all_screens_mut().collect();
+        for screen in screens.iter_mut() {
+            if let Screen::File(file) = screen
+                && let Some(viewer) = file.view_mut().and_then(FileView::viewer_mut)
+            {
+                viewer.set_highlighter(None);
+                if viewer.command.is_none() && !viewer.binary {
+                    let head = viewer.read_at(0, 256);
+                    wanted.push((viewer.path.clone(), String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string()));
+                }
+            }
+        }
+        for (path, first_line) in wanted {
+            self.highlight_text_view(path, first_line, cx);
+        }
+        cx.notify();
+    }
+
     /// Чи фарбувати текст у простому переглядачі: шлях і перший рядок для
     /// вибору мови. Вивід команди й двійковий файл — ні.
-    fn text_view_highlight(&self, viewer: &mut mc_viewer::Viewer) -> Option<(PathBuf, String)> {
+    pub(super) fn text_view_highlight(&self, viewer: &mut mc_viewer::Viewer) -> Option<(PathBuf, String)> {
         if viewer.command.is_some() || viewer.binary {
             return None;
         }
@@ -364,8 +535,8 @@ impl McShell {
     /// показується ним (не UTF-8, поламаний далі першої сторінки, вивід,
     /// SPEC FO-5.3), фарбується вікном навколо видимого — tree-sitter
     /// розбирає лише його, файл цілком не читається.
-    fn highlight_text_view(&mut self, path: PathBuf, first_line: String, cx: &mut Context<Self>) {
-        // Ctrl+S редактора вимкнув підсвітку — і тут без кольорів.
+    pub(super) fn highlight_text_view(&mut self, path: PathBuf, first_line: String, cx: &mut Context<Self>) {
+        // Ctl-s редактора вимкнув підсвітку — і тут без кольорів.
         if !self.conf.config().editor.syntax_highlighting {
             return;
         }
@@ -389,7 +560,7 @@ impl McShell {
                 });
                 for screen in this.all_screens_mut() {
                     if let Screen::File(file) = screen
-                        && let Some(FileView::Text(viewer)) = &mut file.view
+                        && let Some(viewer) = file.view_mut().and_then(FileView::viewer_mut)
                         && viewer.path == path
                         && viewer.highlighter.is_none()
                     {
@@ -422,7 +593,11 @@ impl McShell {
     /// Новий екран файла згори; перегляд — з позиції `pos`, де файл
     /// покинули (`load_file_position`, PT-5.11).
     pub(super) fn push_file(&mut self, file: FileScreen, pos: Option<mc_textfile::FilePos>, window: &mut Window, cx: &mut Context<Self>) -> u64 {
-        let viewing = file.mode == FileMode::View;
+        let viewing = file.mode() == FileMode::View;
+        let mut file = file;
+        if let Some(pos) = &pos {
+            file.saved_bookmarks = pos.bookmarks.clone();
+        }
         let id = self.push_screen(Screen::File(Box::new(file)));
         if viewing && let Some(pos) = pos {
             self.apply_view_position(pos, window, cx);
@@ -434,68 +609,90 @@ impl McShell {
 
     /// View (F3) у редакторі: той самий файл — у перегляд, з того самого
     /// рядка; видно й незбережене. Markdown — відрендерений.
-    fn switch_to_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// `line` — рядок (з нуля) із запиту на відкриття: згори стає він, а не
+    /// верх редактора.
+    fn switch_to_view(&mut self, line: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let wrap = self.conf.config().editor.wrap;
+        let id = self.active_screen();
         let Some(file) = self.file() else {
             return;
         };
-        if file.mode == FileMode::View {
+        if file.mode() == FileMode::View {
             self.focus_active(window, cx);
             cx.notify();
             return;
         }
-        let Some(editor) = file.editor.as_deref() else {
+        let Some(editor) = file.editor() else {
             return;
         };
         // Позиція показу — файловий рядок згори (екранні рядки в режимах
         // різні, файлові — ні).
-        let top = editor.top_line(window, cx);
+        let top = line.map_or_else(|| editor.top_line(window, cx), |line| line.min(u64::from(u32::MAX)) as u32);
         let name = crate::views::name_of_place(&file.path);
-        // Двійник живе з екраном (SPEC instant-open FO-8.2): наявний над тим
-        // самим буфером лише прокручується, новий — тільки коли його нема.
         let buffer = editor.buffer_entity(cx);
-        let reuse = matches!(&file.view, Some(FileView::Source(twin)) if twin.buffer_entity(cx) == buffer && buffer.is_some());
-        if reuse {
-            let windowed = file.window.is_some();
-            if let Some(file) = self.file_mut() {
-                if let Some(FileView::Source(twin)) = file.view.as_ref() {
-                    twin.show_line_at_top(top, window, cx);
-                }
-                if let Some(FileView::Source(twin)) = file.view.as_mut() {
-                    twin.view_search_start = twin.line_offset(top, cx);
-                }
-                file.mode = FileMode::View;
+        // Вигляд, що чекав F3 (SB-2.3): двійник над тим самим буфером лише
+        // прокручується (FO-8.2); вигляд вікна, для якого готується повний
+        // вигляд, — той самий, поки буфер не змінився (FO-8.2); вигляд вікна
+        // першого етапу росте з ним (FO-8.4). Решта будується наново.
+        enum Kept {
+            Scroll,
+            Show,
+            Rebuild,
+        }
+        let kept = match file.view() {
+            Some(FileView::Whole(twin)) if buffer.is_some() && twin.buffer_entity(cx) == buffer => Kept::Scroll,
+            Some(FileView::StageWindow(_)) => Kept::Show,
+            Some(FileView::Window { coming: Some(coming), .. }) => {
+                let outdated = coming.version.as_ref().is_some_and(|version| buffer.as_ref().is_some_and(|buffer| buffer.read(cx).version() != *version));
+                if outdated { Kept::Rebuild } else { Kept::Show }
             }
-            let _ = windowed;
-            self.note_entry_how(self.active_screen(), EntryHow::View, cx);
-            self.focus_active(window, cx);
-            self.editor_observed(cx);
+            _ => Kept::Rebuild,
+        };
+        match kept {
+            Kept::Scroll | Kept::Show => {
+                if let Some(file) = self.file_mut() {
+                    if let (Kept::Scroll, Some(twin)) = (&kept, file.view_mut().and_then(FileView::source_mut)) {
+                        twin.show_line_at_top(top, window, cx);
+                        twin.view_search_start = twin.line_offset(top, cx);
+                    }
+                    file.view_kept();
+                }
+                self.note_entry_how(id, EntryHow::View, cx);
+                self.focus_active(window, cx);
+                self.editor_observed(cx);
+                return;
+            }
+            Kept::Rebuild => {}
+        }
+        // Markdown — відрендерений, зі знімка буфера в Opsbox: уже в першому
+        // етапі F4, крім правок у черзі, яких там ще нема.
+        if is_markdown(&name)
+            && !file.stage_edits()
+            && let (Some(path), Some(entry)) = (file.named().cloned(), file.entry_key().map(mc_session::document::EntryKey::viewer))
+            && let Some(found) = entry.view()
+        {
+            self.markdown_from_editor(id, path, entry, found, top, window, cx);
             return;
         }
-        let windowed = file.window.is_some();
+        let windowed = matches!(file.doc_body(), Some(Doc::Stage { .. }));
         // Великий буфер: двійник переносить увесь файл, тож перший кадр — вікно
         // з тексту репліки, а двійник стає на його місце на дію людини (FO-8.2).
-        let big = editor.buffer_entity(cx).is_some_and(|buffer| buffer.read(cx).len() > (512 << 10));
-        // Двійник уже готується (F3 → F4 → F3 до готовності): той самий вигляд.
-        if file.view_stage.is_some() {
-            if let Some(file) = self.file_mut() {
-                file.mode = FileMode::View;
-            }
-            self.note_entry_how(self.active_screen(), EntryHow::View, cx);
-            self.focus_active(window, cx);
-            self.editor_observed(cx);
-            return;
-        }
-        if big && !windowed && !is_markdown(&name) {
+        let big = buffer.as_ref().is_some_and(|buffer| buffer.read(cx).len() > (512 << 10));
+        if big && !windowed {
             self.view_from_replica(top, wrap, window, cx);
             return;
         }
-        if is_markdown(&name) && !windowed {
-            let view = MarkdownView::from_text(&name, editor.text(cx), cx);
-            view.show_line_at_top(top);
-            self.show_view(self.active_screen(), FileView::Markdown(Box::new(view)), window, cx);
-            return;
-        }
+        self.view_twin(id, top, window, cx);
+    }
+
+    /// Сирці з буфера редактора екрана `id` — двійником над ним (FO-8.2),
+    /// з рядком `top` згори.
+    fn view_twin(&mut self, id: u64, top: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = self.conf.config().editor.wrap;
+        let Some(file) = self.file_by_id(id) else { return };
+        let Some(editor) = file.editor() else { return };
+        let windowed = matches!(file.doc_body(), Some(Doc::Stage { .. }));
         let Some(mut twin) = editor.twin(true, window, cx) else { return };
         // Над вікном першого етапу F4 — вигляд вікна, що росте разом із ним
         // (FO-8.4).
@@ -506,20 +703,22 @@ impl McShell {
         }
         // Двійник — на екран лише перенесеним (FO-9.2): доти лишається
         // редактор.
-        twin.prepare(window.viewport_size().width, self.editor_rows(window), window, cx);
+        twin.prepare(window.viewport_size().width, self.file_rows(window), window, cx);
         let wait = twin.wrap_done(cx);
-        let id = self.active_screen();
         cx.spawn_in(window, async move |this, cx| {
             wait.await;
             this.update_in(cx, |this, window, cx| {
-                // Людина тим часом пішла з редактора — двійник не потрібен.
-                if this.file_by_id(id).is_none_or(|file| file.mode != FileMode::Edit) {
+                // Людина тим часом пішла з редактора чи перший етап став
+                // реплікою — двійник не потрібен.
+                let same = this.file_by_id(id).is_some_and(|file| file.mode() == FileMode::Edit && matches!(file.doc_body(), Some(Doc::Stage { .. })) == windowed);
+                if !same {
                     return;
                 }
                 twin.show_line_at_top(top, window, cx);
                 // Пошук — від першого видимого рядка (`mcview_load`).
                 twin.view_search_start = twin.line_offset(top, cx);
-                this.show_view(id, FileView::Source(Box::new(twin)), window, cx);
+                let view = if windowed { FileView::StageWindow(Box::new(twin)) } else { FileView::Whole(Box::new(twin)) };
+                this.show_view(id, view, window, cx);
             })
             .ok();
         })
@@ -529,8 +728,7 @@ impl McShell {
     /// Вигляд `view` — на екран файла `id` у режимі перегляду.
     fn show_view(&mut self, id: u64, view: FileView, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(file) = self.file_by_id_mut(id) {
-            file.view = Some(view);
-            file.mode = FileMode::View;
+            file.show_view(view);
         }
         self.note_entry_how(id, EntryHow::View, cx);
         self.focus_active(window, cx);
@@ -538,8 +736,8 @@ impl McShell {
         cx.notify();
     }
 
-    /// ViewRaw (Shift+F3) у перегляді: відрендерене (Markdown, картинка) ↔
-    /// сирий файл, з того самого файлового рядка згори. Сирий — як Shift+F3 з
+    /// ViewRaw (Sht-F3) у перегляді: відрендерене (Markdown, картинка) ↔
+    /// сирий файл, з того самого файлового рядка згори. Сирий — як Sht-F3 з
     /// панелі: сирці в редакторі read-only або простий переглядач.
     pub(crate) fn toggle_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(file) = self.file() else {
@@ -549,78 +747,82 @@ impl McShell {
             return;
         };
         let formatted = is_markdown(&name_of(&path)) || is_image(&name_of(&path));
-        match file.view.as_ref() {
+        match file.shown_view() {
             // Відрендерене — у сирий.
             Some(FileView::Markdown(_)) | Some(FileView::Image(_)) => {
-                let (top, offset) = match file.view.as_ref() {
+                let (top, offset) = match file.shown_view() {
                     Some(FileView::Markdown(view)) => {
-                        let top = view.top_line();
-                        (top, view.line_offset(top) as u64)
+                        let view = view.read(cx);
+                        (view.top_line(), view.top_offset())
                     }
                     _ => (0, 0),
                 };
                 let open_path = path.clone();
+                // Файл пункту екрана, а не диск за шляхом: файл з буфером у
+                // таборі показується з буфера (FO-2.7, R-86).
+                let viewed = file.entry_key().and_then(mc_session::document::EntryKey::view);
                 let target = self.active_screen_target();
                 self.call_result_in(target.clone(), crate::call::Call::action().wait(),
-                    move |host| open_file(host, open_path),
-                    move |this, opened, window, cx| match opened {
-                        Ok((file, probe)) => {
-                            // Пункт — той самий: вигляд лягає на свій екран.
-                            let id = this.active_screen();
-                            let source = this.raw_source_of(id, &path, &probe, top, window, cx);
-                            this.open_raw(path, file, probe, source, top, offset, set_place(target), window, cx);
-                        }
-                        Err(err) => this.view_open_error(&path, err, cx),
+                    move |host| open_entry_viewed(viewed, host, open_path),
+                    move |this, opened, window, cx| {
+                        let Some((file, viewed)) = opened.or(|err| {
+                            this.view_open_error(&path, err, cx);
+                            crate::call::Handled::Shown
+                        }) else {
+                            return;
+                        };
+                        // Пункт — той самий: вигляд лягає на свій екран.
+                        let id = this.active_screen();
+                        let text = WinText::viewed(file, &path, &viewed, &this.fallback_codepage());
+                        let probe = viewed.probe;
+                        let source = match text.page() {
+                            Some(_) => RawSource::Window,
+                            None => this.raw_source_of(id, &path, &probe, top, window, cx),
+                        };
+                        this.open_raw(path, text, probe, source, top, offset, set_place(target), window, cx);
                     },
                     window,
                     cx,
                 );
             }
             // Сирий файл, що має відрендерений вигляд, — назад.
-            Some(FileView::Source(_)) | Some(FileView::Text(_)) if formatted => {
-                // Верхній рядок: у сирцях — з буфера, у простому переглядачі
-                // його рахує Opsbox на файлі переглядача разом із новим
-                // розміром — одне очікування (PT-6.24).
+            Some(FileView::Window { .. } | FileView::StageWindow(_) | FileView::Whole(_) | FileView::Text { .. }) if formatted => {
+                // Верх — рядком буфера або зміщенням у файлі: вигляд вікна
+                // починається не з початку файла (FO-3.5), а простий переглядач
+                // рядків не лічить (PT-6.24, R-75).
                 let target = self.active_screen_target();
-                let (top, viewer_file) = match file.view.as_ref() {
-                    Some(FileView::Source(state)) => (Some(state.top_line(window, cx)), None),
-                    Some(FileView::Text(viewer)) if viewer.is_whole() => {
-                        // Уміст у пам'яті — рахуємо тут.
-                        let mut copy = mc_viewer::Viewer::new(viewer.path.clone(), viewer.size, viewer.read_whole(), true);
-                        copy.top = viewer.top;
-                        (Some(copy.top_line()), None)
-                    }
-                    Some(FileView::Text(viewer)) => (None, Some(viewer.top)),
-                    _ => (Some(0), None),
+                let at = match (file.window_editor(), file.win(), file.shown_view()) {
+                    (Some(state), Some(win), _) => DocAt::Offset(win.offset_of(state.top_line(window, cx), 0)),
+                    (_, _, Some(FileView::Whole(state))) => DocAt::Line(state.top_line(window, cx).into()),
+                    (_, _, Some(FileView::Text { viewer, .. })) => DocAt::Offset(viewer.top),
+                    _ => DocAt::Line(0),
                 };
-                let viewed = viewer_file.and_then(|offset| self.active_view_file().map(|(_, _, file, _)| (file, offset)));
+                // Файл пункту екрана: файл з буфером у таборі — зі знімка
+                // буфера (FO-2.7, R-86).
+                let viewed = file.entry_key().and_then(mc_session::document::EntryKey::view);
                 let place = path.clone();
-                let work = move |host: mc_session::Session| async move {
-                    match viewed {
-                        Some((file, offset)) => {
-                            let (done, refound) = crate::viewerlink::on_view_file(Some(host), crate::viewerlink::ViewOrigin::Path(place), file.clone(), move |file| {
-                                let (line, probe) = (file.line_of(offset), file.probe());
-                                async move {
-                                    let (line, probe) = futures::join!(line, probe);
-                                    Ok((line.map_or(0, |line| line as u32), probe?))
-                                }
-                            })
-                            .await;
-                            let file = refound.map_or(file, |(file, _)| file);
-                            done.map(|(top, probe)| (top, file, probe))
-                        }
+                self.call_result_in(target.clone(), crate::call::Call::action().wait(), move |host| open_entry_viewed(viewed, host, place), move |this, opened, window, cx| {
+                    let Some((file, viewed)) = opened.or(|err| {
+                        this.view_open_error(&path, err, cx);
+                        crate::call::Handled::Shown
+                    }) else {
+                        return;
+                    };
+                    // Ті самі межі, що й у F3 (R-222): понад них Sht-F3 нічого
+                    // не робить — файл лишається сирим.
+                    if viewed.probe.whole {
+                        return;
+                    }
+                    match image_format(&name_of(&path)) {
+                        Some(_) if viewed.probe.size > IMAGE_MAX => {}
+                        Some(format) => this.open_image(path, file, viewed.probe, format, set_place(target), window, cx),
                         None => {
-                            let (file, probe) = open_file(host, place).await?;
-                            Ok((top.unwrap_or(0), file, probe))
+                            let page = this.fallback_codepage();
+                            let entry = this.file().and_then(FileScreen::entry_key).map(mc_session::document::EntryKey::viewer);
+                            let text = WinText::viewed(file, &path, &viewed, &page).of_entry(entry, &path, &page);
+                            this.open_markdown(path, text, viewed.probe, at, set_place(target), window, cx);
                         }
                     }
-                };
-                self.call_result_in(target.clone(), crate::call::Call::action(), work, move |this, opened, window, cx| match opened {
-                    Ok((top, file, probe)) => match image_format(&name_of(&path)) {
-                        Some(format) => this.open_image(path, file, probe, format, set_place(target), window, cx),
-                        None => this.open_markdown(path, file, probe, top, set_place(target), window, cx),
-                    },
-                    Err(err) => this.view_open_error(&path, err, cx),
                 }, window, cx);
             }
             _ => {}
@@ -630,7 +832,7 @@ impl McShell {
     /// Новий вигляд екрана файла в перегляді.
     fn set_view(&mut self, view: FileView, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(file) = self.file_mut() {
-            file.view = Some(view);
+            file.show_view(view);
         }
         self.focus_active(window, cx);
         self.editor_observed(cx);
@@ -652,7 +854,7 @@ impl McShell {
             }
         };
         match self.active_view_mut() {
-            Some(FileView::Text(_)) => {
+            Some(FileView::Text { .. }) => {
                 let offset = pos.offset;
                 self.viewer_step(
                     move |viewer| {
@@ -662,15 +864,11 @@ impl McShell {
                     cx,
                 );
             }
-            Some(FileView::Source(state)) => {
+            Some(FileView::Window { editor: state, .. } | FileView::StageWindow(state) | FileView::Whole(state)) => {
                 // Зміщення у файлі — у байт буфера (FO-3.5).
                 let line = if pos.offset > 0 { state.line_of_offset(state.buffer_offset_of(pos.offset, cx), cx) } else { line_of(&state.text(cx)) };
                 state.show_line_at_top(line, window, cx);
                 state.view_search_start = state.line_offset(line, cx);
-            }
-            Some(FileView::Markdown(view)) => {
-                let line = line_of(view.source());
-                view.show_line_at_top(line);
             }
             _ => {}
         }
@@ -696,19 +894,31 @@ impl McShell {
         let open_path = path.clone();
         self.call_result_in(self.link_target(), crate::call::Call::action().wait(),
             move |host| open_file(host, open_path),
-            move |this, opened, window, cx| match opened {
-                Ok((file, probe)) => {
-                    let mut viewer = mc_viewer::Viewer::new(crate::views::name_of(&path), probe.size, probe.head, probe.whole);
-                    setup(&mut viewer);
-                    let id = this.push_text_view_at(mc_vfs::DocPlace::Path(path), viewer, Some(file), None, window, cx);
-                    this.viewer_fetch(cx);
-                    this.opened(id, then, reply, window, cx);
-                }
-                Err(err) => this.view_open_error(&path, err, cx),
+            move |this, opened, window, cx| {
+                let Some((file, probe)) = opened.or(|err| {
+                    this.view_open_error(&path, err, cx);
+                    crate::call::Handled::Shown
+                }) else {
+                    return;
+                };
+                let mut viewer = mc_viewer::Viewer::new(crate::views::name_of(&path), probe.size, probe.head, probe.whole);
+                setup(&mut viewer);
+                let id = this.push_text_view_at(mc_vfs::DocPlace::Path(path), viewer, Some(file), None, window, cx);
+                this.viewer_fetch(cx);
+                this.opened(id, then, reply, window, cx);
             },
             window,
             cx,
         );
+    }
+}
+
+/// Файл пункту для перегляду з відповіддю `Entry.view` (знімок буфера, його
+/// сторінка); без пункту — файл з диска за шляхом.
+async fn open_entry_viewed(viewed: Option<Found<ViewFile, mc_session::document::Viewed>>, host: mc_session::Session, path: VfsPath) -> mc_vfs::VfsResult<(ViewFile, mc_session::document::Viewed)> {
+    match viewed {
+        Some(Found { object, reply }) => reply.await.map(|viewed| (object, viewed)),
+        None => open_file(host, path).await.map(|(file, probe)| (file, mc_session::document::Viewed { probe, pos: None, buffered: false, modified: false, codepage: String::new() })),
     }
 }
 
@@ -719,15 +929,38 @@ async fn open_file(host: mc_session::Session, path: VfsPath) -> mc_vfs::VfsResul
     reply.await.map(|probe| (object, probe))
 }
 
-/// Продовження показу файла з буфером у таборі (FO-8.3): репліка — за
-/// першим кадром, далі — продовження запиту.
-fn view_replica_then(then: Option<Then>, modified: bool) -> Then {
+/// Рядок (з нуля), на який запит просить стати.
+fn line_of(at: Option<At>) -> Option<u64> {
+    match at {
+        Some(At::Caret(place)) => Some(place.line),
+        Some(At::Top(Top::Line(line))) => Some(u64::from(line)),
+        _ => None,
+    }
+}
+
+/// Продовження показу: вигляд стає на рядок `line` (з нуля).
+fn view_line_then(then: Option<Then>, line: u64) -> Then {
     Box::new(move |this, id, window, cx| {
         // Вікно файла стає в екран після `place`, тобто після цього виклику.
         cx.defer_in(window, move |this, window, cx| {
-            if let Some(win) = this.file_by_id_mut(id).and_then(|screen| screen.window.as_deref_mut()) {
-                win.modified = modified;
+            // З редактора вигляд стає на рядок сам (`switch_to_view`): екран
+            // тут ще в редакторі.
+            if this.active_screen() == id && this.is_viewing() {
+                this.viewer_goto(crate::goto::Goto::Line(line + 1), window, cx);
             }
+        });
+        if let Some(then) = then {
+            then(this, id, window, cx);
+        }
+    })
+}
+
+/// Продовження показу файла з буфером у таборі (FO-8.3): репліка — за
+/// першим кадром, далі — продовження запиту.
+fn view_replica_then(then: Option<Then>) -> Then {
+    Box::new(move |this, id, window, cx| {
+        // Вікно файла стає в екран після `place`, тобто після цього виклику.
+        cx.defer_in(window, move |this, window, cx| {
             this.view_replica(id, window, cx);
         });
         if let Some(then) = then {

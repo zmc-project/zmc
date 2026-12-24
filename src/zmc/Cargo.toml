@@ -1,6 +1,6 @@
 [package]
 name = "zmc"
-version = "0.19.0"
+version = "0.21.0"
 edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
@@ -31,7 +31,6 @@ semver.workspace = true
 rayon.workspace = true
 mc_text.workspace = true
 mc_theme.workspace = true
-zlog.workspace = true
 zed_actions.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

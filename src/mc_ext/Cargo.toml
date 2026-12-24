@@ -1,6 +1,6 @@
 [package]
 name = "mc_ext"
-version = "0.19.0"
+version = "0.21.0"
 edition.workspace = true
 publish.workspace = true
 license = "GPL-3.0-or-later"
@@ -10,6 +10,7 @@ workspace = true
 path = "src/mc_ext.rs"
 doctest = false
 [dependencies]
+mc_paths.workspace = true
 log.workspace = true
 regex.workspace = true
 

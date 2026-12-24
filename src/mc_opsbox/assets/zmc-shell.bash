@@ -26,12 +26,12 @@ __zmc_hist_seen=
 __zmc_hist_n=
 __zmc_hist_c=
 __zmc_ran=
-__zmc_service=
 __zmc_hide_rows=
 __zmc_hide_bottom=
 __zmc_hide_status=0
 __zmc_nonce=
 __zmc_served=
+__zmc_prompt_n=0
 declare -a __zmc_req=()
 
 # Поля запиту Opsbox: номер — у `__zmc_nonce`, решта — у масив `__zmc_req`.
@@ -79,6 +79,10 @@ __zmc_answer() {
 # повертає: решта PROMPT_COMMAND бачить той самий `$?`.
 __zmc_pre() {
     local __zmc_status=$?
+    if [[ -n ${__zmc_hist_opts-} ]]; then
+        eval "$__zmc_hist_opts"
+        __zmc_hist_opts=
+    fi
     if [[ -n $__zmc_hide_rows ]]; then
         # Прихована команда (SL-4.5): старе запрошення — геть, `$?` — той, що
         # був. Запрошення внизу screen (PT-3.12): `__zmc_hide` поставив
@@ -95,13 +99,13 @@ __zmc_pre() {
         fi
         __zmc_hide_rows= __zmc_hide_bottom=
     else
-        printf '\e]133;D;%s\a' "$__zmc_status"
+        printf '\e]133;D;%s;zmc=%s\a' "$__zmc_status" "$__zmc_mark"
         __zmc_line_end
     fi
     __zmc_take_typeahead
     __zmc_take_history
     printf '\e]7;file://%s%s\a' "${HOSTNAME-}" "${PWD//%/%25}"
-    printf '\e]133;A\a'
+    printf '\e]133;A;zmc=%s\a' "$__zmc_mark"
     return "$__zmc_status"
 }
 
@@ -151,21 +155,16 @@ __zmc_last_history() {
 # `__zmc_sub_hist` вкладеного bash). Без позначки (прихований `cd`, порожній
 # рядок) нічого не береться: запис, який перенумерувала чи дописала спільна
 # історія людини (`history -c; history -r`, `history -n`), не новий.
-# Службова команда (SL-4.3) з історії видаляється й нікуди не йде.
+# Службова команда (SL-4.3) в історію не потрапляє взагалі (`__zmc_take`).
 __zmc_take_history() {
     local __zmc_n __zmc_c
     if [[ -n $__zmc_ran ]]; then
         __zmc_last_history
         if [[ -n $__zmc_hist_seen && -n $__zmc_n ]] && { [[ $__zmc_n != "$__zmc_hist_n" ]] || [[ $__zmc_c != "$__zmc_hist_c" ]]; }; then
-            if [[ -n $__zmc_service ]]; then
-                builtin history -d "$__zmc_n"
-            else
-                printf '%s\n' "$__zmc_c" >> "$__zmc_taken"
-            fi
+            printf '%s\n' "$__zmc_c" >> "$__zmc_taken"
         fi
     fi
     __zmc_ran=
-    __zmc_service=
 }
 
 # Останній запис історії — у `__zmc_hist_*` (SL-3.6): наприкінці циклу
@@ -181,17 +180,30 @@ __zmc_seen_history() {
 # присвоєння рядка його зсунуло (bash ≥ 5.1 міняє лише елемент 0); мітки A і
 # B — у PS1, навіть якщо його щоразу наново складає PROMPT_COMMAND людини.
 # Свої мітки прибираються всі, а не лише крайні: префікс перед старим PS1
-# (`venv/bin/activate`, `conda activate`) лишає стару мітку A всередині, і
-# друга A в запрошенні зробила б перемальовування схожим на нове запрошення.
-# Тут же — останній запис історії для наступного порівняння і позначка
-# «команда була» в `PS0`, навіть якщо людина `PS0` переписала (SL-3.6).
+# (`venv/bin/activate`, `conda activate`) лишає стару мітку A всередині.
+# Мітка B несе номер запрошення: bash рахує його, розкриваючи PS1, тож
+# кожне заново надруковане запрошення — після команди, після рядка, якого
+# bash не виконав, без `PROMPT_COMMAND` — має новий номер, а
+# перемальовування рядка readline (після `bind -x`, Ctrl+L, зміна розміру)
+# показує той самий.
+# Тут же — останній запис історії для наступного порівняння, а в `PS0` —
+# мітка C і позначка «команда була» (SL-3.6), навіть якщо людина `PS0`
+# переписала (R-135); позначка не падає й з `set -u`.
 __zmc_post() {
     if [[ ${PROMPT_COMMAND@a} == *a* && ${PROMPT_COMMAND[0]} != __zmc_pre ]]; then
         PROMPT_COMMAND=(__zmc_pre "${PROMPT_COMMAND[@]}")
     fi
     __zmc_seen_history
-    [[ $PS0 == *__zmc_ran=1* ]] || PS0+='${__zmc_ps0[__zmc_ran=1]}'
-    local __zmc_a=$'\\[\e]133;A\a\\]' __zmc_b=$'\\[\e]133;B\a\\]'
+    # Мітки тримаються на розкритті `PS1` і `PS0` (номер запрошення,
+    # позначка «команда була»): `promptvars` — на кожному запрошенні, хоч би
+    # людина його вимкнула (SPEC prompt-commitment PC-8, R-130, R-279).
+    shopt -s promptvars
+    local __zmc_c=$'\e]133;C;zmc='"$__zmc_mark"$'\a'
+    [[ $PS0 == *"$__zmc_c"* ]] || PS0+=$__zmc_c
+    [[ $PS0 == *__zmc_ran=1* ]] || PS0+='${__zmc_ps0[__zmc_ran=1]-}'
+    # Свої мітки — з ключем цього Shell (R-10): мітки програм у терміналі
+    # Opsbox відрізняє за ним.
+    local __zmc_a=$'\\[\e]133;A;zmc='"$__zmc_mark"$'\a\\]' __zmc_b=$'\\[\e]133;B;zmc='"$__zmc_mark"';n=$((__zmc_prompt_n+=1))'$'\a\\]'
     PS1=${PS1//"$__zmc_a"/}
     PS1=${PS1//"$__zmc_b"/}
     PS1=$__zmc_a$PS1$__zmc_b
@@ -201,7 +213,25 @@ __zmc_post() {
 # макросу, тож вона стає в прокрутку й історію, як набрана.
 __zmc_take() {
     __zmc_read_request
-    if [[ ${__zmc_req[0]} == service ]]; then __zmc_service=1; else __zmc_service=; fi
+    # Рядок з Prompt іде в історію й тоді, коли bash нічого не виконав
+    # (синтаксична помилка, `PS0` нема): позначку ставить сам міст (R-161).
+    __zmc_ran=1
+    # Рядок з мосту bash виконує одразу: `histverify` і `histreedit`
+    # повернули б його в readline без виконання й без мітки (SL-4.2,
+    # R-28). Свої налаштування людини — назад у `__zmc_pre`.
+    __zmc_hist_opts=$(shopt -p histverify histreedit)
+    shopt -u histverify histreedit
+    # Службова команда (SL-4.3) в історію не йде: `HISTIGNORE` на один рядок
+    # не дає bash і записати її, і стерти з `erasedups` старший такий самий
+    # запис людини (R-140).
+    if [[ ${__zmc_req[0]} == service ]]; then
+        if [[ -v HISTIGNORE ]]; then
+            __zmc_hist_opts+="; HISTIGNORE=${HISTIGNORE@Q}"
+        else
+            __zmc_hist_opts+='; unset HISTIGNORE'
+        fi
+        HISTIGNORE='*'
+    fi
     READLINE_LINE=${__zmc_req[1]}
     READLINE_POINT=${#READLINE_LINE}
 }
@@ -331,7 +361,8 @@ __zmc_bind
 unset -f __zmc_bind
 
 # Мітки (SL-3.3): `__zmc_pre` першим, `__zmc_post` останнім; у bash до 5.1
-# PROMPT_COMMAND — рядок лише з наших функцій. `C` — у PS0, до того, що там було.
+# PROMPT_COMMAND — рядок лише з наших функцій. `C` у PS0 ставить `__zmc_post`
+# ще до першого запрошення.
 if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
     if [[ ${PROMPT_COMMAND@a} == *a* ]]; then
         PROMPT_COMMAND=(__zmc_pre "${PROMPT_COMMAND[@]}" __zmc_post)
@@ -346,4 +377,3 @@ else
     # bash Opsbox попереджає раз (doc/COMPATIBILITY.md).
     PROMPT_COMMAND="__zmc_pre; __zmc_post"
 fi
-[[ $PS0 == *$'\e]133;C\a'* ]] || PS0+=$'\e]133;C\a'

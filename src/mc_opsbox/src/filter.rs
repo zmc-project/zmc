@@ -95,9 +95,16 @@ pub struct FilterCore {
     /// Копії, що перейшли до команди (TS-3.1): повертаються на її кінці й на
     /// `forget`.
     copies: RefCell<Vec<crate::copies::OwnedCopy>>,
+    /// Хто чекає кінця команди (`drained`).
+    waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
 }
 
 impl FilterCore {
+    /// Записано виводу.
+    pub fn size(&self) -> u64 {
+        self.size.get()
+    }
+
     pub fn output(&self) -> &std::path::Path {
         self.output.path()
     }
@@ -116,6 +123,32 @@ impl FilterCore {
         self.demand.raise(upto.saturating_add(AHEAD));
     }
 
+    /// Робота над усім виводом — пошук до кінця, перехід на рядок, число
+    /// рядків — бачить не лише вже записане: команда пише без зворотного
+    /// тиску, а результат готовий, коли вона скінчилась (як MC читає трубу
+    /// далі, `search.c:294-328`, R-66). Кинута команда (`forget`) теж кінець.
+    pub fn drained(&self) -> impl std::future::Future<Output = ()> + use<> {
+        self.want(u64::MAX);
+        let (done, wait) = futures::channel::oneshot::channel();
+        if self.finished.borrow().is_some() {
+            let _ = done.send(());
+        } else {
+            self.waiters.borrow_mut().push(done);
+        }
+        async move {
+            let _ = wait.await;
+        }
+    }
+
+    fn finish(&self, stderr: String, end: End) {
+        *self.finished.borrow_mut() = Some((stderr.clone(), end.clone()));
+        send_finished(&self.sink, stderr, end);
+        self.give_back();
+        for done in self.waiters.take() {
+            let _ = done.send(());
+        }
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.demand.grew.notify_all();
@@ -130,8 +163,10 @@ impl FilterCore {
         if copies.is_empty() {
             return;
         }
+        // Повернення стартує тут, а не з першим опитуванням задачі (QD-3.1).
+        let returned = crate::copies::give_back(copies);
         spawn_local(async move {
-            for failure in crate::copies::give_back(copies).await {
+            for failure in returned.await {
                 log::warn!("copy of {:?} is not written back: {}; kept in {}", failure.place, failure.error, failure.kept.display());
             }
         });
@@ -258,6 +293,7 @@ impl Filters {
             sink: Slot::default(),
             demand: Arc::new(Demand { upto: std::sync::Mutex::new(AHEAD), grew: std::sync::Condvar::new() }),
             copies: RefCell::new(copies),
+            waiters: RefCell::default(),
         });
         core.attach(conn, sink);
         let (sender, receiver) = smol::channel::unbounded::<Progress>();
@@ -306,16 +342,12 @@ impl Filters {
                             request.send().promise
                         });
                         if let Some((stderr, end)) = finished {
-                            *core.finished.borrow_mut() = Some((stderr.clone(), end.clone()));
-                            send_finished(&core.sink, stderr, end);
-                            core.give_back();
+                            core.finish(stderr, end);
                             return;
                         }
                     }
                     Progress::Finished(stderr, end) => {
-                        *core.finished.borrow_mut() = Some((stderr.clone(), end.clone()));
-                        send_finished(&core.sink, stderr, end);
-                        core.give_back();
+                        core.finish(stderr, end);
                         return;
                     }
                 }

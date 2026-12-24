@@ -2,8 +2,8 @@
 //! усе, що потребує хоста (doc/SPEC-zmc.md §30, розділи 3–5).
 //!
 //! `zmc-opsbox serve` слухає сокет облікового запису й обслуговує Pult
-//! протоколом Cap'n Proto; `zmc-opsbox attach [сесія]` з'єднує свій stdio з
-//! цим сокетом і, якщо Opsbox ще нема, запускає його (P-4.5).
+//! протоколом Cap'n Proto; `zmc-opsbox ensure` запускає його, якщо Opsbox
+//! ще нема (P-4.5).
 
 mod bashcomplete;
 mod commands;
@@ -51,35 +51,40 @@ mod valise;
 mod watch;
 
 
-use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use mc_session::socket::{Knock, LOCAL_KNOCK, knock};
 
 /// `serve`: один Opsbox на обліковий запис (P-4.3, P-4.6). Нас запускає
-/// `attach`, коли сокет не відповів чи відповів Opsbox іншої збірки (P-5.5):
+/// `ensure`, коли сокет не відповів чи відповів Opsbox іншої збірки (P-5.5):
 /// місце займає цей процес, а попередника, якщо він ще живий, — геть, до
 /// того як піднімати сесії з диска.
 pub fn serve() -> anyhow::Result<()> {
+    // Журнал — stderr, який `ensure` відкрив на `opsbox.log` (P-4.4).
+    mc_paths::append::install_logger();
+    if let Ok(log) = paths::log() {
+        mc_paths::append::keep(log);
+    }
     let socket = paths::socket();
     let pid_file = paths::pid_file();
     std::fs::create_dir_all(paths::state_dir())?;
     stop_predecessor(&pid_file);
-    // Сокет лишився від попередника: той уже не живе.
-    let _ = std::fs::remove_file(&socket);
-    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // Сокет лишився від попередника: той уже не живе. Прибирати потім
+    // можна лише свій (archReview261122 П5).
+    let (socket, listener) = mc_paths::instance::OwnedSocket::bind(&socket)?;
     mc_paths::atomic::write_atomic(&pid_file, format!("{}\n", std::process::id()).as_bytes())?;
     prune_versions();
     runenv::scrub_process();
     cmd_on_path();
     ext_helpers_env();
     paths::clear_shells();
+    // Службові файли живих Shells і Runs — під замком, доки Opsbox живий:
+    // інакше systemd-tmpfiles прибрав би їх з `/tmp` за віком (R-32).
+    let _held = paths::hold_shells();
     // `ops://` — через Opsbox хоста, з'єднанням цього табору (P-14).
     mc_vfs::ops::install(Box::new(ops_client::backend().clone()));
     // Сокет прибирає сам цикл (`server::run`), щойно Opsbox більше не потрібен.
-    let result = server::run(listener, &socket);
+    let result = server::run(listener, socket);
     // Місце вільне: pid більше нікого не називає.
     let _ = std::fs::remove_file(&pid_file);
     ops_client::shutdown();
@@ -87,7 +92,7 @@ pub fn serve() -> anyhow::Result<()> {
 }
 
 /// Попередник із pid-файла живий, а його сокет не відповів чи відповів
-/// іншою збіркою (інакше `attach` нас не запустив би, P-5.5): `SIGTERM` і
+/// іншою збіркою (інакше `ensure` нас не запустив би, P-5.5): `SIGTERM` і
 /// чекання кінця — сесії він уже записав (EK-5.3); не вийшов за 3 с —
 /// `SIGKILL` (P-4.6).
 fn stop_predecessor(pid_file: &Path) {
@@ -98,8 +103,10 @@ fn stop_predecessor(pid_file: &Path) {
     if pid <= 0 || pid as u32 == std::process::id() {
         return;
     }
-    // SAFETY: `kill` без пам'яті; сигнал 0 лише перевіряє, чи процес є.
-    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    // Pid-файл лише називає процес: після перезавантаження Opsbox його не
+    // прибрав, а той самий номер міг дістатися будь-якому процесу людини.
+    // Попередник — той, хто й досі `zmc-opsbox serve`.
+    let alive = || is_opsbox_serve(pid);
     for (signal, wait) in [(libc::SIGTERM, 3000), (libc::SIGKILL, 2000)] {
         if !alive() {
             return;
@@ -114,16 +121,25 @@ fn stop_predecessor(pid_file: &Path) {
     }
 }
 
+/// Процес `pid` живий і це `zmc-opsbox serve` — з пакета чи з каталогу
+/// версії на хості, зокрема після оновлення, коли файл бінарника вже
+/// замінено: `cmdline` лишається тим, з яким процес стартував.
+fn is_opsbox_serve(pid: libc::pid_t) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let mut args = cmdline.split(|byte| *byte == 0);
+    let program = args.next().unwrap_or_default();
+    let name = program.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+    name == b"zmc-opsbox" && args.next() == Some(b"serve".as_slice())
+}
+
 /// Старі версії, які Pult ставив на хост (`~/.local/share/zmc/opsbox/<версія>/`,
 /// P-9.3): лишаються дві найновіші, своя й ті, що зараз працюють. Opsbox з
 /// пакета (не з цього каталогу) нічого не чіпає.
 fn prune_versions() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(own) = exe.parent() else { return };
-    let Some(root) = own.parent().filter(|root| root.ends_with(".local/share/zmc/opsbox")) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(root) else { return };
+    let (Some(own), Some(root)) = (mc_paths::install::placed_dir(), mc_paths::install::placed_root()) else { return };
+    let Ok(entries) = std::fs::read_dir(&root) else { return };
     let mut versions: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
@@ -148,17 +164,22 @@ fn prune_versions() {
     }
 }
 
+/// Каталог версії Opsbox, поставленого Pult, з `zmc-cmd` (DR-116); Opsbox з
+/// пакета — `None`. Його ставить попереду ще й Run після знімка Parent
+/// (`ZMC_CMD_DIR`, R-102).
+pub fn cmd_dir() -> Option<std::path::PathBuf> {
+    let dir = mc_paths::install::placed_dir()?;
+    dir.join("zmc-cmd").is_file().then_some(dir)
+}
+
 /// Opsbox, поставлений Pult на хост, лежить поруч із `zmc-cmd` у каталозі
 /// версії, якого нема в `PATH`: каталог — першим у `PATH` shells і запусків
 /// (DR-116). Opsbox з пакета не чіпає нічого — `zmc-cmd` там у `/usr/bin`.
+/// Правило діє завжди (RE-6.1): і в Opsbox з пакета порожні елементи `PATH`
+/// викидаються (R-181).
 fn cmd_on_path() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(dir) = exe.parent() else { return };
-    let installed = dir.parent().is_some_and(|root| root.ends_with(".local/share/zmc/opsbox"));
-    if !installed || !dir.join("zmc-cmd").is_file() {
-        return;
-    }
-    let path = mc_paths::searchpath::prepend(&[dir.to_path_buf()], std::env::var_os("PATH").as_deref());
+    let dir = cmd_dir();
+    let path = mc_paths::searchpath::prepend(dir.as_slice(), std::env::var_os("PATH").as_deref());
     // SAFETY: до запуску потоків RPC — інших потоків, що читають оточення, ще нема.
     unsafe { std::env::set_var("PATH", path) };
 }
@@ -168,68 +189,48 @@ fn cmd_on_path() {
 /// нічого не значить (codeReview261006 #17). Каталог версії, поставленої
 /// Pult, — `ext.d` поруч; з пакета — `../share/zmc/ext.d`.
 fn ext_helpers_env() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(dir) = exe.parent() else { return };
-    let found = [dir.join("ext.d"), dir.join("../share/zmc/ext.d")].into_iter().find(|d| d.is_dir());
-    if let Some(found) = found {
+    if let Some(found) = mc_paths::install::data_installed("ext.d").filter(|dir| dir.is_dir()) {
         // SAFETY: до запуску потоків RPC — інших потоків, що читають оточення, ще нема.
         unsafe { std::env::set_var("ZMC_EXT_D", found) };
     }
 }
 
-/// `attach`: stdio ↔ сокет Opsbox. Opsbox нема — запускає `exe serve`
-/// від'єднаним і чекає на сокет до 10 с (P-4.5, P-4.6). Opsbox іншої збірки
-/// для нової сесії — те саме, що Opsbox нема: `serve` цієї збірки займає
-/// його місце (P-5.5). `resume` — номер сесії, до якої підключаються знову
-/// (P-5.8): першим рядком у сокет, щоб Opsbox віддав з'єднання потоку цієї
-/// сесії; її шукають у тому Opsbox, що є, — іншої збірки він сесії не дасть.
-pub fn attach(exe: &Path, resume: Option<u64>) -> anyhow::Result<()> {
-    let socket = paths::socket();
-    let stream = match knock(&socket) {
-        Knock::Same(stream) => stream,
-        Knock::Other(stream) if resume.is_some() => stream,
-        Knock::Other(_) | Knock::Silent => {
-            start_serve(exe)?;
-            wait_for(&socket)?
-        }
-    };
-    let preamble = match resume {
-        Some(id) => format!("{}{id}\n", mc_paths::ATTACH_RESUME),
-        None => format!("{}\n", mc_paths::ATTACH_NEW),
-    };
-    (&stream).write_all(preamble.as_bytes())?;
-    let mut from_socket = stream.try_clone()?;
-    let mut to_socket = stream;
-    // Pult → Opsbox; кінець stdin — половинне закриття сокета.
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut buf = vec![0u8; 64 * 1024];
-        while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 || to_socket.write_all(&buf[..n]).is_err() {
-                break;
-            }
-        }
-        let _ = to_socket.shutdown(std::net::Shutdown::Write);
-    });
-    // Opsbox → Pult; кінець сокета — кінець attach.
-    let mut stdout = std::io::stdout().lock();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = from_socket.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        stdout.write_all(&buf[..n])?;
-        stdout.flush()?;
+/// Чи запускати `serve` своєї збірки за тим, що відповів сокет (P-5.5,
+/// P-4.6, WB-4.1). Opsbox іншої збірки заміщає лише нова сесія для Pult
+/// збірки самого бінарника (`build`) — інакше вікно старої збірки після
+/// оновлення пакета вбило б процеси всіх вікон, а саме отримало б відмову
+/// (R-28); своя сесія після обриву (P-5.8) приходить без `build` і не
+/// заміщає ніколи. Сокет мовчить — заміщати нема кого.
+fn starts(heard: &Knock, build: Option<&str>) -> bool {
+    match heard {
+        Knock::Same(_) => false,
+        Knock::Other(_) => build == Some(mc_proto::BUILD),
+        Knock::Silent => true,
     }
-    Ok(())
+}
+
+/// `ensure`: Opsbox облікового запису працює, і ось його сокет. Запуск —
+/// `exe serve` від'єднаним і чекання на сокет до 10 с (P-4.5, P-4.6).
+pub fn ensure(exe: &Path, build: Option<&str>) -> anyhow::Result<PathBuf> {
+    let socket = paths::socket();
+    smol::block_on(async {
+        if starts(&knock(&socket, LOCAL_KNOCK).await, build) {
+            start_serve(exe)?;
+            wait_for(&socket).await?;
+        }
+        anyhow::Ok(())
+    })?;
+    Ok(socket)
 }
 
 fn start_serve(exe: &Path) -> anyhow::Result<()> {
     let log = mc_paths::append::open(&paths::log()?)?;
     let mut command = std::process::Command::new(exe);
+    // Робочий каталог — `/`: Opsbox живе днями й не має тримати теку, з якої
+    // людина запустила `zmc` (флешку не відмонтуєш, R-104).
     command
         .arg("serve")
+        .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(log);
@@ -237,51 +238,36 @@ fn start_serve(exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Що відповів сокет Opsbox.
-enum Knock {
-    /// Opsbox цієї збірки.
-    Same(std::os::unix::net::UnixStream),
-    /// Opsbox іншої збірки (P-5.5).
-    Other(std::os::unix::net::UnixStream),
-    /// Сокета нема чи Opsbox не назвав збірки.
-    Silent,
-}
-
-/// З'єднання з Opsbox і його перший рядок — збірка (P-5.5).
-fn knock(socket: &Path) -> Knock {
-    let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) else {
-        return Knock::Silent;
-    };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-    // По байту: далі в сокеті вже RPC, і він — не наш.
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    while line.len() < 128 {
-        match (&stream).read(&mut byte) {
-            Ok(1) if byte[0] == b'\n' => break,
-            Ok(1) => line.push(byte[0]),
-            _ => return Knock::Silent,
-        }
-    }
-    let _ = stream.set_read_timeout(None);
-    match line.strip_prefix(mc_paths::OPSBOX_GREETING.as_bytes()) {
-        Some(build) if build == mc_proto::BUILD.as_bytes() => Knock::Same(stream),
-        Some(_) => Knock::Other(stream),
-        None => Knock::Silent,
-    }
-}
-
 /// Opsbox цієї збірки, якого щойно запущено: попередник іще може відповідати
 /// на сокеті, доки `serve` його не зупинить (P-4.6).
-fn wait_for(socket: &Path) -> anyhow::Result<std::os::unix::net::UnixStream> {
+async fn wait_for(socket: &Path) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
-    loop {
-        if let Knock::Same(stream) = knock(socket) {
-            return Ok(stream);
-        }
+    while !matches!(knock(socket, LOCAL_KNOCK).await, Knock::Same(_)) {
         if start.elapsed() > std::time::Duration::from_secs(10) {
             anyhow::bail!("the host process did not start: {}", socket.display());
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        smol::Timer::after(std::time::Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod ensure_tests {
+    use super::{Knock, starts};
+
+    #[test]
+    fn opsbox_іншої_збірки_заміщає_лише_pult_своєї_збірки() {
+        let (stream, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let other = Knock::Other(smol::Async::new(stream).unwrap());
+        assert!(starts(&other, Some(mc_proto::BUILD)));
+        assert!(!starts(&other, Some("0.0.1-old")));
+        assert!(!starts(&other, None), "своя сесія після обриву не заміщає");
+    }
+
+    #[test]
+    fn мовчазний_сокет_запускає_serve() {
+        for build in [Some("0.0.1-old"), Some(mc_proto::BUILD), None] {
+            assert!(starts(&Knock::Silent, build));
+        }
     }
 }

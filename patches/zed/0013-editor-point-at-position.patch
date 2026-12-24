@@ -1,0 +1,18 @@
+diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
+--- a/crates/editor/src/editor.rs
++++ b/crates/editor/src/editor.rs
+@@ -3124,6 +3124,14 @@
+         self.buffer().read(cx).title(cx)
+     }
+ 
++    /// ZMC: the display point under a window position, by the last painted
++    /// layout (the nearest valid one), and how many columns it lies past the
++    /// end of its line. `None` before the first paint.
++    pub fn display_point_at(&self, position: gpui::Point<Pixels>) -> Option<(DisplayPoint, u32)> {
++        let point = self.last_position_map.as_ref()?.point_for_position(position);
++        Some((point.nearest_valid, point.column_overshoot_after_line_end))
++    }
++
+     pub fn snapshot(&self, window: &Window, cx: &mut App) -> EditorSnapshot {
+         let git_blame_gutter_max_author_length = self
+             .render_git_blame_gutter(cx)

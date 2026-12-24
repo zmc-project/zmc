@@ -341,10 +341,10 @@ mod tests {
     fn початок_вікна_не_початок_рядка() {
         let regex = SearchOptions { kind: 1, checks: [false; 6] };
         // Наступний пошук іде з байта після попереднього збігу.
-        assert_eq!(search("## Title\n# x", "^#", regex.clone(), 1), Some(9..10));
+        assert_eq!(search("## Title\n# x", "^#", regex, 1), Some(9..10));
         let mut words = SearchOptions::default();
         words.checks[3] = true;
-        assert_eq!(search("abc bc", "bc", words.clone(), 1), Some(4..6));
+        assert_eq!(search("abc bc", "bc", words, 1), Some(4..6));
         let mut back = regex;
         back.checks[1] = true;
         assert_eq!(search("## x", "^#", back, 3), Some(0..1));

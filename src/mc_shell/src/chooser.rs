@@ -15,7 +15,7 @@ pub(crate) enum ChooserEnd {
     /// Рядок вибрано (Enter, подвійний клік, гаряча клавіша).
     Chosen(usize),
     /// Клавіша, що закриває список дією над рядком (F3/F4 історії файлів,
-    /// Detach екрана).
+    /// Delete екрана).
     Key(&'static str, usize),
     /// Esc чи зняття ззовні.
     Cancelled,
@@ -33,7 +33,7 @@ pub(crate) enum ChooserKeys {
     /// «User menu»: перша літера рядка — пункт (`listbox_check_hotkey`,
     /// точний збіг); пункт без гарячої літери починається з пробілу.
     Hotkeys,
-    /// Історія файлів: Delete — запис геть, Shift+Delete — усі, з питанням
+    /// Історія файлів: Delete — запис геть, Sht-Del — усі, з питанням
     /// (`listbox.c:306`); F3 — переглянути, F4 — редагувати.
     FileHistory,
     /// Список екранів: Delete — обробнику списку (закрити Shell чи Runs,
@@ -70,23 +70,18 @@ impl CompletionFilter {
 
 type Then = Box<dyn FnOnce(&mut McShell, ChooserEnd, &mut Window, &mut Context<McShell>)>;
 
-impl McShell {
-    /// Знімає верхній список із вибором — це скасування списку: дія над
-    /// рядком (F4, F7, F8) веде в наступний діалог, а не кладе його поверх
-    /// застарілого списку.
-    pub(crate) fn close_chooser(&mut self, cx: &mut Context<Self>) {
-        if self.modals.top_is::<ChooserDialog>()
-            && let Some(ticket) = self.modals.top_ticket()
-        {
-            self.dismiss(ticket, cx);
-        }
-    }
-}
-type OnKey = Rc<dyn Fn(&mut McShell, &str, usize, &mut Window, &mut Context<McShell>)>;
+/// Клавіша рядка списку: клавіша, номер рядка й квиток самого списку — дія
+/// над рядком знімає свій список за квитком (`dismiss`), а не верхній, який
+/// у мить відповіді може бути вже чужим (O-2.2, R-109).
+type OnKey = Rc<dyn Fn(&mut McShell, &str, usize, crate::modals::Ticket, &mut Window, &mut Context<McShell>)>;
 
 pub(crate) struct ChooserDialog {
     pub title: String,
     pub items: Vec<String>,
+    /// Номер рядка в тому списку, з яким діалог відкрили: Delete в історії
+    /// файлів прибирає рядок, а продовження знає рядки за первісним
+    /// знімком (R-261).
+    origin: Vec<usize>,
     pub selected: usize,
     /// Перший видимий рядок (`WListbox.top`).
     pub top: usize,
@@ -105,6 +100,7 @@ impl ChooserDialog {
     pub(crate) fn new(title: impl Into<String>, items: Vec<String>, then: impl FnOnce(&mut McShell, ChooserEnd, &mut Window, &mut Context<McShell>) + 'static) -> Self {
         Self {
             title: title.into(),
+            origin: (0..items.len()).collect(),
             items,
             selected: 0,
             top: 0,
@@ -142,7 +138,7 @@ impl ChooserDialog {
     }
 
     /// Клавіші рядка (`ChooserKeys::Rows`, `Screens`) — обробнику.
-    pub(crate) fn on_key(mut self, on_key: impl Fn(&mut McShell, &str, usize, &mut Window, &mut Context<McShell>) + 'static) -> Self {
+    pub(crate) fn on_key(mut self, on_key: impl Fn(&mut McShell, &str, usize, crate::modals::Ticket, &mut Window, &mut Context<McShell>) + 'static) -> Self {
         self.on_key = Some(Rc::new(on_key));
         self
     }
@@ -183,8 +179,8 @@ impl ChooserDialog {
 
     fn row_key(&mut self, name: &str, cx: &mut DialogCx) -> DialogKey {
         let Some(on_key) = self.on_key.clone() else { return DialogKey::Pass };
-        let (key, index) = (name.to_string(), self.selected);
-        cx.after(move |shell, window, cx| on_key(shell, &key, index, window, cx));
+        let (key, index, ticket) = (name.to_string(), self.selected, cx.ticket);
+        cx.after(move |shell, window, cx| on_key(shell, &key, index, ticket, window, cx));
         DialogKey::Taken
     }
 }
@@ -287,6 +283,9 @@ impl Dialog for ChooserDialog {
                     return DialogKey::Taken;
                 }
                 let gone = self.items.remove(self.selected);
+                if self.selected < self.origin.len() {
+                    self.origin.remove(self.selected);
+                }
                 self.selected = self.selected.min(self.items.len().saturating_sub(1));
                 self.top = self.top.min(self.selected);
                 cx.after(move |shell, _, cx| shell.file_history_forget(gone, cx));
@@ -341,7 +340,17 @@ impl Dialog for ChooserDialog {
         if let Some((rows, cols)) = self.window {
             let width = cols.saturating_sub(2);
             let list = mc_widget::listbox_rows(&self.items, self.top, self.selected, rows, width + 2, t.popup, t.popup_selected, m);
-            let body = rcx.wheel(div().ml(-m.cell_width).child(list), 0);
+            // Смуга прокрутки — на правій рамці, як у списку на місці
+            // (`listbox_draw_scrollbar`, R-205): рамка — за колонку правіше
+            // від кінця списку.
+            let marks = mc_widget::listbox_scroll_marks(self.items.len(), self.top, self.selected, rows);
+            let mut framed_list = div().relative().ml(-m.cell_width).child(list);
+            for (row, mark) in marks.iter().enumerate() {
+                if let Some(mark) = mark {
+                    framed_list = framed_list.child(div().absolute().left(m.width_of(width + 2)).top(m.line_height * row as f32).bg(t.popup_frame.bg).child(rcx.text(mark.to_string(), t.popup_frame, Some(1))));
+                }
+            }
+            let body = rcx.wheel(framed_list, 0);
             let dialog = crate::modal::dialog_frame(&self.title, width, t.popup_frame, t.popup_title, t.shadow, m, body);
             let height = rows + 4;
             let mut y = rcx.rows.saturating_sub(height) / 2;
@@ -383,6 +392,12 @@ impl Dialog for ChooserDialog {
 
     fn finish(mut self: Box<Self>, end: DialogEnd, shell: &mut McShell, window: &mut Window, cx: &mut Context<McShell>) {
         let mut end = if end == DialogEnd::Done { self.end } else { ChooserEnd::Cancelled };
+        // Номер — у первісному списку, з яким діалог відкрили (R-261).
+        end = match end {
+            ChooserEnd::Chosen(index) => ChooserEnd::Chosen(self.origin.get(index).copied().unwrap_or(index)),
+            ChooserEnd::Key(key, index) => ChooserEnd::Key(key, self.origin.get(index).copied().unwrap_or(index)),
+            other => other,
+        };
         // Звужений список доповнення: номер рядка — у номер варіанта bash.
         if let (ChooserEnd::Chosen(index), ChooserKeys::Completion(filter)) = (end, &self.keys) {
             end = ChooserEnd::Chosen(filter.shown.get(index).copied().unwrap_or(index));

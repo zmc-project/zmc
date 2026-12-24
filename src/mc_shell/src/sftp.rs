@@ -1,12 +1,12 @@
 //! SFTP link (F-11.4, `sftplink_cmd`): «SFTP to machine» і `cd sftp://…`
 //! відкривають сервер у панелі через провайдер sftp (`mc_vfs::sftp`).
-//! Невідомий ключ машини — питання з відбитком, ключі й агент не підійшли —
-//! пароль. `..` з кореня сервера — туди, звідки прийшли. З'єднання
+//! Чого `ssh` не вирішить сам (незнайомий ключ машини, пароль), він питає
+//! діалогами. `..` з кореня сервера — туди, звідки прийшли. З'єднання
 //! закриваються на виході.
 
 use std::path::PathBuf;
 
-use mc_vfs::{ConnectError, VfsPath};
+use mc_vfs::VfsPath;
 
 use super::*;
 
@@ -35,6 +35,34 @@ pub(crate) fn history_without_password(text: &str) -> Option<String> {
     Some(format!("{prefix}{rest}"))
 }
 
+/// Будь-який рядок для історії поля без паролів адрес у ньому
+/// (`VPF_STRIP_PASSWORD` MC, `lib/vfs/path.c:582`; I-21.15a): у кожній адресі
+/// `sftp://` чи `ops://` з `користувач:пароль@` пароль вирізано, решта — як
+/// набрано. Історія полів їде у валізі між машинами (R-168), тож чистка — на
+/// вході в історію, для всіх полів, а не в кожному полі окремо.
+pub(crate) fn strip_passwords(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = [mc_vfs::sftp::PREFIX, mc_vfs::OPS_PREFIX].iter().filter_map(|prefix| rest.find(prefix).map(|at| (at, prefix.len()))).min() {
+        let (start, len) = at;
+        let (before, from) = rest.split_at(start + len);
+        out.push_str(before);
+        // Частина адреси до шляху: `користувач:пароль@машина:порт`.
+        let authority_len = from.find(['/', ' ', '\t', '\n']).unwrap_or(from.len());
+        let (authority, tail) = from.split_at(authority_len);
+        match authority.rfind('@').map(|at| authority.split_at(at)) {
+            Some((user_info, host)) if user_info.contains(':') => {
+                out.push_str(user_info.split(':').next().unwrap_or_default());
+                out.push_str(host);
+            }
+            _ => out.push_str(authority),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Рядок «SFTP to machine» чи `cd sftp://…`: префікс, як його набрано
 /// (`sftp://`, `ops://` чи порожній), шлях і пароль — розбором VFS
 /// (`VfsPath::parse_with_password`), тож і архів в архіві на сервері
@@ -52,10 +80,12 @@ fn parse_link(text: &str) -> Option<(&'static str, VfsPath, Option<String>)> {
 
 /// Що зробити, коли машина підключилась після питання людині.
 pub(crate) enum Connected {
-    /// Панель — у шлях (перехід, SFTP link).
-    Enter,
+    /// Панель — у шлях (перехід, SFTP link), курсор — на ім'я, якщо
+    /// його просили: ім'я належить цьому запитові й зникає разом із ним
+    /// (Esc на паролі, No на ключ, збій — DC-1.8, AO-1.3).
+    Enter(Option<std::ffi::OsString>),
     /// Панелізувати наново ці імена від шляху (PT-6.9).
-    Panelize(Vec<String>),
+    Panelize(Vec<std::ffi::OsString>),
     /// Перечитати панелізований список панелі (PT-6.9).
     Restat,
 }
@@ -65,13 +95,14 @@ impl McShell {
     pub(crate) fn connect_sftp(&mut self, action: &ConnectSftp, _w: &mut Window, cx: &mut Context<Self>) {
         let side = action.side.unwrap_or(self.active);
         self.modals.show(crate::input_dialog::InputDialog::new("SFTP to machine", "Enter machine name (F1 for details):".into(), self.history_input(self.sftp_last.clone(), 40, SFTP_HISTORY).history_as(history_without_password), move |this, value, _, cx| {
-            if !value.trim().is_empty() { this.sftp_cd(side, &value, cx); }
+            if !value.trim().is_empty() { this.sftp_cd(side, &value, None, cx); }
         }).boxed());
         cx.notify();
     }
 
-    /// Відповідь на «SFTP to machine» чи `cd sftp://…`.
-    pub(crate) fn sftp_cd(&mut self, side: Side, text: &str, cx: &mut Context<Self>) {
+    /// Відповідь на «SFTP to machine» чи `cd sftp://…`; `select` — ім'я для
+    /// курсора, що їде з підключенням до переходу (AO-1.3).
+    pub(crate) fn sftp_cd(&mut self, side: Side, text: &str, select: Option<std::ffi::OsString>, cx: &mut Context<Self>) {
         // `ops://` — хост з Opsbox (SPEC pult-opsbox розділ 14): рядок той
         // самий, що в SFTP, пароль у ньому — так само лише для підключення.
         let Some((prefix, path, password)) = parse_link(text) else {
@@ -79,48 +110,53 @@ impl McShell {
             return;
         };
         if prefix == mc_vfs::OPS_PREFIX {
-            self.sftp_open(side, path, password, false, Connected::Enter, cx);
+            self.sftp_open(side, path, password, Connected::Enter(select), cx);
             return;
         }
         // Пароль живе лише до кінця підключення (I-21.15a): у полі наступного
         // разу — розібраний шлях без нього.
         self.sftp_last = path.display().trim_start_matches(mc_vfs::sftp::PREFIX).to_string();
-        self.sftp_open(side, path, password, false, Connected::Enter, cx);
+        self.sftp_open(side, path, password, Connected::Enter(select), cx);
     }
 
     /// Підключається до сервера шляху `path`; підключено — `then`.
-    fn sftp_open(&mut self, side: Side, path: VfsPath, password: Option<String>, trust: bool, then: Connected, cx: &mut Context<Self>) {
+    fn sftp_open(&mut self, side: Side, path: VfsPath, password: Option<String>, then: Connected, cx: &mut Context<Self>) {
         let Some(server) = path.server() else {
             return;
         };
         // Підключається Opsbox: SFTP-панель — частина роботи з файлами на
         // хості (P-8.4); питання про ключ і пароль — тут, людині.
         let (server, ops) = (server.clone(), matches!(path, VfsPath::Ops { .. }));
-        // Адресат — панель там, де вона була: людина, що за час повільного
-        // підключення пішла панеллю далі, не отримає ні стрибка на сервер, ні
-        // питань пароля й ключа (O-2.1).
-        let panel = self.content_target(side);
-        self.call_result(panel.clone(), crate::call::Call::action(), move |host| async move { host.vfs().connect(&server, ops, password.as_deref(), trust).await }, move |this, result, cx| {
+        // Поки `ssh` підключається, він може питати, тож вікно чекає саме на
+        // нього: заглушка тримає клавіші, а Esc кидає підключення (O-1.4).
+        // Адресат — панель без нового переходу: перечитування того самого
+        // каталогу підключення не відкидає (AO-1.2, R-33).
+        let panel = self.nav_target(side);
+        let call = crate::call::Call::action().wait_saying(format!("Connecting to {}", server.label()));
+        let questions = self.ssh_questions_with(password.map(|password| (server.clone(), password)), cx);
+        self.call_result(panel.clone(), call, move |host| async move { host.vfs().connect(&server, ops, questions).await }, move |this, result, cx| {
             let Some(side) = this.target_side(&panel) else {
                 return;
             };
-            match result {
+            match result.passed_on() {
                 Ok(()) => match then {
-                    Connected::Enter => this.sftp_entered(side, path, cx),
+                    Connected::Enter(select) => this.sftp_entered(side, path, select, cx),
                     Connected::Panelize(names) => this.panelize_in_background(side, path, names, cx),
                     Connected::Restat => this.reload_panel(side, cx),
                 },
-                Err(mc_vfs::VfsError::Connect(err)) => this.sftp_connect_failed(side, path, err, then, cx),
-                Err(err) => this.sftp_connect_failed(side, path, ConnectError::Network(err.to_string()), then, cx),
+                // Людина відмовилась відповідати `ssh`. Переходу не буде —
+                // ім'я для курсора йде геть разом із `then` (R-262, AO-1.3).
+                Err(mc_vfs::VfsError::Cancelled) => {}
+                Err(err) => this.cannot_connect(&path, &err, cx),
             }
         }, cx);
     }
 
     /// Підключено: панель на сервер; звідки прийшли — туди поверне `..` з
     /// кореня.
-    fn sftp_entered(&mut self, side: Side, path: VfsPath, cx: &mut Context<Self>) {
+    fn sftp_entered(&mut self, side: Side, path: VfsPath, select: Option<std::ffi::OsString>, cx: &mut Context<Self>) {
         self.remember_sftp_return(side, &path);
-        self.navigate(side, crate::panelload::Nav::Load(path), cx);
+        self.load_and_select(side, path, select, cx);
     }
 
     /// Панель `side` іде на сервер `path` не з сервера: її каталог — те, куди
@@ -134,55 +170,19 @@ impl McShell {
         }
     }
 
-    /// Підключення не вдалося — питання до людини або повідомлення; після
-    /// відповіді й підключення — `then`.
-    pub(crate) fn sftp_connect_failed(&mut self, side: Side, path: VfsPath, err: ConnectError, then: Connected, cx: &mut Context<Self>) {
-        let Some(server) = path.server() else {
-            return;
-        };
+    /// Панель не прочитала сервер `path`, бо не підключилась: `ssh` потрібна
+    /// людина — підключення з діалогами, а після нього `then`; решта —
+    /// повідомлення.
+    pub(crate) fn sftp_connect_failed(&mut self, side: Side, path: VfsPath, err: mc_vfs::VfsError, then: Connected, cx: &mut Context<Self>) {
         match err {
-            ConnectError::AuthFailed => {
-                self.modals.show(crate::input_dialog::InputDialog::new("Password", format!("Password for {}:", server.label()), Input::new("", 40).masked(), {
-                    let target = Box::new(path.clone());
-                    move |this, value, _, cx| {
-                        this.sftp_password(side, *target, value, then, cx);
-                    }
-                }).boxed());
-            }
-            ConnectError::UnknownHost { fingerprints } => {
-                self.modals.show(crate::query::QueryDialog::new("SFTP", format!(
-                        "The authenticity of host '{}' can't be established.\n{}\nAre you sure you want to continue connecting?",
-                        server.host,
-                        fingerprints.join("\n")
-                    ), &["&Yes", "&No"], 1, false, {
-                    let (side, path) = (side, Box::new(path.clone()));
-                    move |this, answer, _, cx| {
-                        this.sftp_trust(answer == Some(0), side, *path, then, cx);
-                    }
-                }).boxed());
-            }
-            ConnectError::HostKeyChanged => {
-                self.sftp_error(format!("Host key of {} has changed!\nThe connection is refused.", server.host), cx)
-            }
-            ConnectError::Network(message) => {
-                self.sftp_error(format!("Cannot connect to {}\n{message}", server.label()), cx)
-            }
+            mc_vfs::VfsError::ConnectAsks => self.sftp_open(side, path, None, then, cx),
+            err => self.cannot_connect(&path, &err, cx),
         }
-        cx.notify();
     }
 
-    /// Пароль із діалогу: спроба ще раз із ним.
-    pub(crate) fn sftp_password(&mut self, side: Side, path: VfsPath, password: String, then: Connected, cx: &mut Context<Self>) {
-        if password.is_empty() {
-            return;
-        }
-        self.sftp_open(side, path, Some(password), false, then, cx);
-    }
-
-    /// «Continue connecting?» — Yes: ключ машини в `known_hosts`, ще раз.
-    pub(crate) fn sftp_trust(&mut self, yes: bool, side: Side, path: VfsPath, then: Connected, cx: &mut Context<Self>) {
-        if yes {
-            self.sftp_open(side, path, None, true, then, cx);
+    fn cannot_connect(&mut self, path: &VfsPath, err: &mc_vfs::VfsError, cx: &mut Context<Self>) {
+        if let Some(server) = path.server() {
+            self.sftp_error(format!("Cannot connect to {}\n{err}", server.label()), cx);
         }
     }
 
@@ -229,8 +229,15 @@ impl McShell {
 
     /// Вихід: копії для програм машини Pult (P-8.2, EN-4.4) — геть явно,
     /// крім лишених людині: `cx.quit()` не гарантує `Drop` полів вікна.
-    /// З'єднання SFTP і копії на хості прибирає Opsbox.
+    /// Копія, змінена після останнього запису на місце, лишається людині без
+    /// спроби запису: вихід, що записує, уже записав її (`quit_finish`), а
+    /// вихід без зв'язку й на кінці сесії робочого столу записати її не може
+    /// (EK-4.6, EK-4.7, R-188). З'єднання SFTP і копії на хості прибирає
+    /// Opsbox.
     pub(crate) fn sftp_disconnect_all(&mut self) {
+        for desktop in &self.desktop_copies {
+            desktop.keep_if_changed();
+        }
         self.desktop_copies.clear();
         mc_vfs::clean_temp_root();
     }
@@ -238,7 +245,16 @@ impl McShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{history_without_password, parse_link};
+    use super::{history_without_password, parse_link, strip_passwords};
+
+    /// R-168: пароль адреси не йде в історію жодного поля.
+    #[test]
+    fn пароль_адреси_в_історію_не_йде() {
+        assert_eq!(strip_passwords("sftp://me:secret@host/dir"), "sftp://me@host/dir");
+        assert_eq!(strip_passwords("cd ops://u:p@h:22/x and sftp://a@b/c"), "cd ops://u@h:22/x and sftp://a@b/c");
+        assert_eq!(strip_passwords("/local/path:with@chars"), "/local/path:with@chars");
+        assert_eq!(strip_passwords("sftp://host"), "sftp://host");
+    }
 
     #[test]
     fn history_drops_password() {

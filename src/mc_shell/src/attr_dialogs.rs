@@ -292,8 +292,10 @@ impl Dialog for ChownDialog {
 
     /// Стрілки — у списку у фокусі, по колу; сторінка — висота списку без
     /// рядка.
-    fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut DialogCx) -> DialogKey {
-        let on_group = cx.focus() == Some(CO_GROUPS);
+    fn list_key(&mut self, list: WidgetId, keystroke: &gpui::Keystroke, _: &mut DialogCx) -> DialogKey {
+        // Лише список у фокусі (база): на кнопках стрілки належать діалогу
+        // (R-171).
+        let on_group = list == CO_GROUPS;
         let page = CHOWN_ROWS.saturating_sub(1).max(1) as isize;
         match keystroke.key.as_str() {
             "up" => self.step(on_group, -1),

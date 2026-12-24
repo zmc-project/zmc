@@ -7,7 +7,6 @@
 //! ще до читання (PT-6.20), тож зміна між читанням і `watch` не губиться.
 
 use crate::asked::Ask as _;
-use std::future::Future;
 
 use mc_proto::convert;
 use mc_proto::opsbox_capnp::{dir, dir_listener, listing, node};
@@ -55,32 +54,27 @@ impl crate::host::Panel {
         let mut request = self.client.open_request();
         convert::write_path(request.get().init_path(), path);
         request.get().set_follow_links(follow_links);
-        let (pipeline, promise) = request.ask_with();
-        let object = Dir { client: pipeline.get_dir() };
-        Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err(rpc)?;
-                take(reply.get().and_then(|r| r.get_result()), read_listing)
-            }),
-        }
+        let (pipeline, reply) = request.ask_with(|reply| {
+            let reply = reply.map_err(rpc)?;
+            take(reply.get().and_then(|r| r.get_result()), read_listing)
+        });
+        Found { object: Dir { client: pipeline.get_dir() }, reply }
     }
 
     /// Прочитати каталог один раз — відкрити й кинути (обхід дерева на
     /// хості, допоміжне для `ops://`).
-    pub fn read_dir(&self, path: &VfsPath, follow_links: bool) -> impl Future<Output = VfsResult<Listing>> + 'static + use<> {
+    pub fn read_dir(&self, path: &VfsPath, follow_links: bool) -> crate::Reply<VfsResult<Listing>> {
         self.open(path, follow_links).reply
     }
 }
 
 impl Dir {
     /// Перечитати той самий каталог; шлях називає вже інший — `Changed`.
-    pub fn list(&self) -> impl Future<Output = VfsResult<Listing>> + 'static + use<> {
-        let sent = self.client.list_request().ask();
-        async move {
-            let reply = sent.await.map_err(rpc)?;
+    pub fn list(&self) -> crate::Reply<VfsResult<Listing>> {
+        self.client.list_request().ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             take(reply.get().and_then(|r| r.get_result()), read_listing)
-        }
+        })
     }
 
     /// Стежити за каталогом (PT-6.20): кожна зміна — `Changed` у приймач,
@@ -107,10 +101,9 @@ impl Dir {
 
     /// Режим Info запису `name` (F-1.18, PT-6.19): вузол запису й `info`
     /// конвеєром — одне очікування.
-    pub fn info(&self, name: &std::ffi::OsStr) -> impl Future<Output = VfsResult<PathInfo>> + 'static + use<> {
+    pub fn info(&self, name: &std::ffi::OsStr) -> crate::Reply<VfsResult<PathInfo>> {
         let Found { object, reply } = self.child(name, false);
-        let info = object.info();
-        async move { futures::join!(reply, info).1 }
+        reply.join(object.info()).map(|(_, info)| info)
     }
 
     /// Capability для параметра (`Shell.hide`).

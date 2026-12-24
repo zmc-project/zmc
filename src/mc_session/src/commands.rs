@@ -7,7 +7,6 @@
 use crate::asked::Ask as _;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
@@ -28,7 +27,7 @@ pub struct Call {
 
 /// Відповідь вікна на команду: статус, повідомлення, елементи; `local` —
 /// місця `Get … local`, які копіює Opsbox для Run, що кличе (SPEC
-/// transitions TS-3.5).
+/// §48 TS-3.3).
 #[derive(Clone, Debug, Default)]
 pub struct CallReply {
     pub status: u8,
@@ -58,7 +57,7 @@ enum Answer {
 /// викликів, тобто переживають з'єднання; нова сесія вікна (підхоплення,
 /// `Restored`) — новий канал і нова таблиця.
 #[derive(Default)]
-pub struct Accepted(RefCell<BTreeMap<u64, Answer>>);
+pub struct Accepted(RefCell<BTreeMap<u64, Answer>>, std::cell::Cell<bool>);
 
 impl Accepted {
     /// Виклик `number` має відповідь: тим, хто чекає, і повторам потім.
@@ -76,6 +75,9 @@ impl Accepted {
     /// — статус 1 (PT-7.4). Відповідь, що прийде від вікна пізніше, нічого
     /// не міняє.
     pub fn leave(&self) {
+        // Від викликів, що дійдуть після, вікно теж відмовилось (PT-7.4):
+        // їх не виконують над сесією, яку вікно вже взяло іншу (R-669).
+        self.1.set(true);
         let waiting: Vec<u64> = self.0.borrow().iter().filter(|(_, answer)| matches!(answer, Answer::Waiting(_))).map(|(number, _)| *number).collect();
         for number in waiting {
             self.finish(number, CallReply::failed(WINDOW_LEFT));
@@ -89,6 +91,10 @@ impl Accepted {
         let mut calls = self.0.borrow_mut();
         calls.retain(|known, _| *known >= lowest);
         let (sender, receiver) = oneshot::channel();
+        if self.1.get() {
+            let _ = sender.send(CallReply::failed(WINDOW_LEFT));
+            return (receiver, false);
+        }
         let fresh = match calls.get_mut(&number) {
             Some(Answer::Waiting(waiters)) => {
                 waiters.push(sender);
@@ -157,22 +163,21 @@ impl Calls {
 impl Host {
     /// Pult приймає команди сесії. Перше — шлях сокета сесії, друге —
     /// виклики.
-    pub fn set_command_sink(&self) -> (impl Future<Output = VfsResult<PathBuf>> + 'static + use<>, mpsc::UnboundedReceiver<Call>) {
+    pub fn set_command_sink(&self) -> (crate::Reply<VfsResult<PathBuf>>, mpsc::UnboundedReceiver<Call>) {
         let (calls, received) = Calls::new();
         (self.set_command_sink_into(calls), received)
     }
 
     /// Приймач команд, що пише в наявний канал (дзеркало сесії, EN-8).
-    pub(crate) fn set_command_sink_into(&self, calls: Calls) -> impl Future<Output = VfsResult<PathBuf>> + 'static + use<> {
+    pub(crate) fn set_command_sink_into(&self, calls: Calls) -> crate::Reply<VfsResult<PathBuf>> {
         let sink: command_sink::Client = capnp_rpc::new_client(Sink(calls));
         let mut request = self.session().set_command_sink_request();
         request.get().set_sink(sink);
-        let sent = request.ask();
-        async move {
+        request.ask(move |reply| {
             use std::os::unix::ffi::OsStringExt as _;
-            let reply = sent.await.map_err(crate::rpc_error)?;
+            let reply = reply.map_err(crate::call_error)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |socket| Ok(PathBuf::from(std::ffi::OsString::from_vec(socket.to_vec()))))
-        }
+        })
     }
 }
 

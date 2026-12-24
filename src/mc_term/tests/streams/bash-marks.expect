@@ -27,18 +27,18 @@ size 80x24 cursor 5,0 Block visible=true blink=false alt=false modes=0x400 histo
 --- styles
 --- events
 --- marks
-Mark(Mark { kind: D, exit: Some(0), row: 0, col: 0, grid_row: 0, line: Some(LineNo(0)) })
-Mark(Mark { kind: A, exit: None, row: 0, col: 0, grid_row: 0, line: Some(LineNo(0)) })
-Mark(Mark { kind: B, exit: None, row: 0, col: 2, grid_row: 0, line: Some(LineNo(0)) })
-Mark(Mark { kind: C, exit: None, row: 1, col: 0, grid_row: 1, line: Some(LineNo(1)) })
-Mark(Mark { kind: D, exit: Some(0), row: 2, col: 0, grid_row: 2, line: Some(LineNo(2)) })
-Mark(Mark { kind: A, exit: None, row: 2, col: 0, grid_row: 2, line: Some(LineNo(2)) })
-Mark(Mark { kind: B, exit: None, row: 2, col: 2, grid_row: 2, line: Some(LineNo(2)) })
-Mark(Mark { kind: C, exit: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
-Mark(Mark { kind: D, exit: Some(1), row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
-Mark(Mark { kind: A, exit: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
-Mark(Mark { kind: B, exit: None, row: 3, col: 2, grid_row: 3, line: Some(LineNo(3)) })
-Mark(Mark { kind: C, exit: None, row: 4, col: 0, grid_row: 4, line: Some(LineNo(4)) })
+Mark(Mark { kind: D, exit: Some(0), key: None, prompt: None, row: 0, col: 0, grid_row: 0, line: Some(LineNo(0)) })
+Mark(Mark { kind: A, exit: None, key: None, prompt: None, row: 0, col: 0, grid_row: 0, line: Some(LineNo(0)) })
+Mark(Mark { kind: B, exit: None, key: None, prompt: None, row: 0, col: 2, grid_row: 0, line: Some(LineNo(0)) })
+Mark(Mark { kind: C, exit: None, key: None, prompt: None, row: 1, col: 0, grid_row: 1, line: Some(LineNo(1)) })
+Mark(Mark { kind: D, exit: Some(0), key: None, prompt: None, row: 2, col: 0, grid_row: 2, line: Some(LineNo(2)) })
+Mark(Mark { kind: A, exit: None, key: None, prompt: None, row: 2, col: 0, grid_row: 2, line: Some(LineNo(2)) })
+Mark(Mark { kind: B, exit: None, key: None, prompt: None, row: 2, col: 2, grid_row: 2, line: Some(LineNo(2)) })
+Mark(Mark { kind: C, exit: None, key: None, prompt: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: D, exit: Some(1), key: None, prompt: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: A, exit: None, key: None, prompt: None, row: 3, col: 0, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: B, exit: None, key: None, prompt: None, row: 3, col: 2, grid_row: 3, line: Some(LineNo(3)) })
+Mark(Mark { kind: C, exit: None, key: None, prompt: None, row: 4, col: 0, grid_row: 4, line: Some(LineNo(4)) })
 --- replies
 
 --- lines 0..5

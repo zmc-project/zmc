@@ -23,9 +23,18 @@ const SA_OK: WidgetId = 2;
 const SA_CANCEL: WidgetId = 3;
 
 pub(crate) struct SaveAsDialog {
+    /// Екран, з якого почали Save As: його документ і пишеться (SPEC save-end
+    /// SE-1.1, R-475).
+    screen: u64,
     pub(crate) input: Input,
     /// `cur_lb`: вибір пам'ятається між викликами.
     lb: usize,
+}
+
+impl SaveAsDialog {
+    pub(crate) fn new(screen: u64, input: Input, lb: usize) -> Self {
+        Self { screen, input, lb }
+    }
 }
 
 impl McShell {
@@ -37,44 +46,30 @@ impl McShell {
         self.camp.clip_file(&self.host_facts())
     }
 
-    /// Ctrl+F2 (`edit_save_as_cmd`; F12 MC — `FreshPrompt`, SL-12.1).
-    /// Документ — у будь-якому режимі, як `save()`: «Save before close?» →
-    /// Yes з перегляду теж веде сюди (FL-4.2).
+    /// Ctl-F2 (`edit_save_as_cmd`; F12 MC — `FreshPrompt`, SL-12.1): Save As
+    /// активного екрана (`save_as_screen`).
     pub(crate) fn editor_save_as(&mut self, _: &EditorSaveAs, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor_save_as_checked(false, window, cx);
-    }
-
-    /// Save As після перевірки переводу рядка в кінці: MC кличе
-    /// `edit_check_newline` першим ділом (`editcmd.c:967`, R-27).
-    fn editor_save_as_checked(&mut self, newline_ok: bool, _: &mut Window, cx: &mut Context<Self>) {
         if self.file().and_then(|file| file.editor()).is_none() {
             return;
         }
-        if !newline_ok && self.ask_newline(Self::editor_save_as_checked, cx) {
-            return;
-        }
-        let Some(state) = self.file().and_then(|file| file.editor()) else {
-            return;
-        };
-        let name = state.path.to_string_lossy().into_owned();
-        let lb = self.editor_save_as_lb;
-        self.show_dialog(SaveAsDialog {
-            input: self.history_input(name, SAVE_AS_COLS - 6, "save-as"),
-            lb,
-        });
-        cx.notify();
+        let screen = self.active_screen();
+        self.save_as_screen(screen, false, window, cx);
     }
 
+    /// Ім'я з діалогу Save As екрана `dialog.screen`: наявний файл — лише з
+    /// дозволу, далі запис екрана (`write_screen`).
     fn save_as_done(&mut self, dialog: SaveAsDialog, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_save_as_lb = dialog.lb;
+        let screen = dialog.screen;
         let raw = dialog.input.value().trim().to_string();
         if raw.is_empty() {
+            self.save_as_abandoned(screen);
             return;
         }
         // Ім'я — від каталогу самого документа, і для файла з сервера теж
         // (`sftp://…` — адреса, а не локальне ім'я, codeReview261006 #26):
         // шлях екрана — уже шлях VFS (B-123).
-        let Some(document) = self.file().filter(|file| file.editor().is_some()).map(|file| file.path().clone()) else {
+        let Some(document) = self.file_by_id(screen).filter(|file| file.editor().is_some()).map(|file| file.path().clone()) else {
             return;
         };
         // Файл без імені — від каталогу активної панелі, як MC
@@ -83,92 +78,54 @@ impl McShell {
         let path = match self.resolve_user_path(&raw, &base, crate::paths::Absolute::SameHost) {
             Ok(path) => path,
             Err(bad) => {
+                self.save_as_abandoned(screen);
                 self.modals.error(bad.to_string());
                 cx.notify();
                 return;
             }
         };
+        let lb = dialog.lb;
+        let write = crate::screen_write::ScreenWrite { screen, to: crate::screen_write::WriteTo::Named { path: path.clone(), lb } };
         if document.path() == Some(&path) {
-            self.save_as_write(path, dialog.lb, window, cx);
+            self.write_screen(write, window, cx);
             return;
         }
         // Чи є такий файл, знає хост (Opsbox).
         let probe = path.clone();
-        let lb = dialog.lb;
-        self.call_result_in(self.screen_target(), crate::call::Call::action().wait(),
-            move |host| async move { host.files().metadata(&probe, true).await },
-            move |this, meta, window, cx| match meta {
-                Ok(meta) if meta.file_type != mc_vfs::FileType::File => {
-                    this.modals.error(format!("Cannot save\n{}:\nnot a regular file", path.display()));
+        self.call_result_in(crate::targets::Target::Screen(screen), crate::call::Call::action().wait(),
+            // Файла нема — ім'я вільне; збій перевірки — не «нема» (CE-3.1).
+            move |host| async move { mc_vfs::FoundOr::found(host.files().metadata(&probe, true).await) },
+            move |this, meta, window, cx| {
+                let meta = meta.or(|err| {
+                    this.save_as_abandoned(screen);
+                    this.modals.error(format!("Cannot save\n{}\n{err}", path.display()));
+                    crate::call::Handled::Shown
+                });
+                let Some(meta) = meta else { return };
+                match meta {
+                    Some(meta) if meta.file_type != mc_vfs::FileType::File => {
+                        this.save_as_abandoned(screen);
+                        this.modals.error(format!("Cannot save\n{}:\nnot a regular file", path.display()));
+                    }
+                    // `edit_query_dialog2`: наявний файл — лише з дозволу.
+                    Some(_) => {
+                        this.modals.show(crate::query::QueryDialog::new("Warning", "A file already exists with this name".into(), &["&Overwrite", "&Cancel"], 0, false, move |this, answer, window, cx| {
+                            if answer == Some(0) {
+                                this.write_screen(write, window, cx);
+                            } else {
+                                this.save_as_abandoned(screen);
+                            }
+                        }).boxed());
+                    }
+                    None => this.write_screen(write, window, cx),
                 }
-                // `edit_query_dialog2`: наявний файл — лише з дозволу.
-                Ok(_) => {
-                    this.modals.show(crate::query::QueryDialog::new("Warning", "A file already exists with this name".into(), &["&Overwrite", "&Cancel"], 0, false, move |this, answer, window, cx| {
-                        if answer == Some(0) { this.save_as_write(path, lb, window, cx); }
-                    }).boxed());
-                }
-                Err(_) => this.save_as_write(path, lb, window, cx),
             },
             window,
             cx,
         );
     }
 
-    /// `edit_save_file` під новим ім'ям; редактор далі працює з ним. Пише
-    /// Opsbox з основної копії (P-6.3).
-    pub(crate) fn save_as_write(&mut self, path: mc_vfs::VfsPath, lb: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.file() else {
-            return;
-        };
-        let (Some(state), Some(doc)) = (file.editor(), file.doc()) else {
-            return;
-        };
-        let options = mc_session::document::SaveOptions { check_modified: false };
-        let version = state.version(cx);
-        let (id, save) = (doc.id, doc.mirror.save_as(&path, lb as u8, &options));
-        cx.spawn_in(window, async move |this, cx| {
-            let saved = save.await;
-            this.update_in(cx, |this, window, cx| {
-                // Причина відмови — від Opsbox (немає прав, файл у іншому
-                // редакторі), а не голе «Cannot save file».
-                let reason = match &saved {
-                    Err(err) => format!("\n{err}"),
-                    _ => String::new(),
-                };
-                // Вміст записано у файл, відкритий іншим екраном без правок:
-                // цей екран стає ще одним екраном того документа.
-                if let Ok(mc_session::document::Saved::Joined(joined)) = saved {
-                    this.join_document(id, path, joined.document(), window, cx);
-                    return;
-                }
-                let saved = matches!(saved, Ok(mc_session::document::Saved::Saved(_)));
-                let file = this.file_by_doc_mut(id);
-                match file {
-                    Some(file) if saved => {
-                        // Екран теж відтепер про новий файл: за його шляхом
-                        // шукаються відкриті екрани, будується заголовок і
-                        // пишеться позиція.
-                        file.set_key(path.clone());
-                        if let Some(state) = file.editor_mut() {
-                            state.skip_mtime_check = false;
-                            // Переноси «Save As» — і для наступних F2.
-                            state.set_line_breaks(lb, cx);
-                            state.mark_saved_at(version);
-                        }
-                    }
-                    Some(_) => {
-                        this.modals.error(format!("Cannot save file{reason}"));
-                    }
-                    None => {}
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Shift+F5 (`edit_insert_file_cmd`): «Insert file», типово — файл обміну.
+    /// Sht-F5 (`edit_insert_file_cmd`): «Insert file», типово — файл обміну.
     pub(crate) fn editor_insert_file(&mut self, _: &EditorInsertFile, _w: &mut Window, cx: &mut Context<Self>) {
         if !self.active_editor().is_some() {
             return;
@@ -179,7 +136,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// Ctrl+F (`edit_save_block_cmd`): лише коли є блок.
+    /// Ctl-f (`edit_save_block_cmd`): лише коли є блок.
     pub(crate) fn editor_block_save(&mut self, _: &EditorBlockSave, _w: &mut Window, cx: &mut Context<Self>) {
         let has_block = match self.active_editor() {
             Some(state) => state.block_range(cx).is_some(),
@@ -216,21 +173,24 @@ impl McShell {
         // Файл читає Opsbox на своєму хості.
         self.call_result_in(self.screen_target(), crate::call::Call::action().wait(),
             move |host| async move { host.files().read_all(&file).await },
-            move |this, bytes, window, cx| match bytes {
-                Ok(bytes) => {
-                    let after = this.conf.config().editor.cursor_after_inserted_block;
-                    let Some(state) = this.active_editor_mut() else {
-                        return;
-                    };
-                    // Байти файла — текстом сторінкою й переносами документа
-                    // (OP-3.1): не UTF-8 у документі UTF-8 — відмова, а не
-                    // знаки заміни.
-                    match mc_textfile::decode(bytes, mc_textfile::Reading::As(&state.format(cx))) {
-                        Ok(decoded) => state.insert_file_text(&decoded, after, window, cx),
-                        Err(err) => this.file_message("Cannot insert file", &path, &err),
-                    }
+            move |this, bytes, window, cx| {
+                let Some(bytes) = bytes.or(|err| {
+                    this.file_message("Cannot insert file", &path, &err.to_string());
+                    crate::call::Handled::Shown
+                }) else {
+                    return;
+                };
+                let after = this.conf.config().editor.cursor_after_inserted_block;
+                let Some(state) = this.active_editor_mut() else {
+                    return;
+                };
+                // Байти файла — текстом сторінкою й переносами документа
+                // (OP-3.1): не UTF-8 у документі UTF-8 — відмова, а не знаки
+                // заміни.
+                match mc_textfile::decode(bytes, mc_textfile::Reading::As(&state.format(cx))) {
+                    Ok(decoded) => state.insert_file_text(&decoded, after, window, cx),
+                    Err(err) => this.file_message("Cannot insert file", &path, &err),
                 }
-                Err(err) => this.file_message("Cannot insert file", &path, &err.to_string()),
             },
             window,
             cx,
@@ -264,9 +224,10 @@ impl McShell {
                 futures::join!(made.reply, writer.send_all(bytes, reply)).1
             },
             move |this, written, _cx| {
-                if let Err(err) = written {
+                let _ = written.or(|err| {
                     this.file_message("Cannot save block", &path, &err.to_string());
-                }
+                    crate::call::Handled::Shown
+                });
             },
             cx,
         );
@@ -328,6 +289,8 @@ impl crate::dialog::Dialog for SaveAsDialog {
     fn finish(self: Box<Self>, end: crate::dialog::DialogEnd, shell: &mut McShell, window: &mut Window, cx: &mut Context<McShell>) {
         if end == crate::dialog::DialogEnd::Done {
             shell.save_as_done(*self, window, cx);
+        } else {
+            shell.save_as_abandoned(self.screen);
         }
     }
 

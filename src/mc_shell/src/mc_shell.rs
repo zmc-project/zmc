@@ -8,9 +8,13 @@ use gpui::{
 
 mod agents;
 mod camp;
+mod debts;
 mod desktop;
 pub use input::{ContextKind, KEY_CONTEXTS, KeyContext, gpui_context};
+/// Команди правки полів з `[input]` keymap (I-6.17): їх ставить завантажувач keymap.
+pub use mc_widget::{InputCommand, set_input_keys};
 mod session_view;
+mod palette;
 mod gate;
 mod prompt;
 mod modal;
@@ -40,21 +44,48 @@ mod panel;
 mod operations;
 mod panelview;
 mod screens;
+mod screen_write;
 mod diff_view;
 mod hotlist;
 mod valise;
+mod binding;
 mod valise_origin;
 mod valises;
 mod options;
+mod options_box;
 mod listing;
 mod usermenu;
 mod cmd_server;
-pub use cmd_server::{CommandResolver, ScreenCommand, ScreenResolver};
+pub use cmd_server::{CommandResolver, ScreenCommand};
+pub mod keyplace;
+pub use keyhints::{HINT_BLOCKS, HintCommand, KeyHintList};
+pub use open::stages::{Scope, StageClass, StageClasses, editor_command_class, global_command_class};
 pub use camp::preconnect;
 
 /// Валіза з галочкою (SPEC pult-opsbox P-10.6): її відкриває запуск без ключа.
+/// Перший старт — валіз нема жодної — створює валізу `default` з галочкою
+/// (PRD O-8.2a, P-12.5): hotlist, user menu й проєкти працюють одразу.
+/// Валізи є, а галочки нема — людина зняла її сама, і вікно без валізи.
 pub fn default_valise() -> Option<String> {
-    mc_valise::ValiseList::load().default_valise().map(str::to_string)
+    let mut list = mc_valise::ValiseList::load();
+    if let Some(name) = list.default_valise() {
+        return Some(name.to_string());
+    }
+    let dir = mc_valise::valises_dir().fs_path().to_path_buf();
+    if !mc_valise::list_in(&dir).is_empty() {
+        return None;
+    }
+    const FIRST: &str = "default";
+    if let Err(err) = mc_valise::create_in(&dir, FIRST, "", &[]) {
+        log::warn!("first valise {FIRST} was not created: {err}");
+        return None;
+    }
+    list.set_default(Some(FIRST));
+    if let Err(err) = list.save() {
+        log::warn!("first valise {FIRST}: the check mark was not saved: {err}");
+    }
+    log::info!("first start: valise {FIRST} created and checked");
+    Some(FIRST.to_string())
 }
 mod config_files;
 mod ext;
@@ -68,7 +99,8 @@ mod viewersearch;
 mod panelcmds;
 mod jobs;
 mod selection;
-mod markdown_view;
+mod moves;
+mod markdown;
 mod conf_sync;
 mod views;
 mod panelload;
@@ -80,6 +112,7 @@ mod call;
 mod startup;
 mod fsop;
 mod goto;
+mod trail;
 mod pickup;
 mod fieldhistory;
 mod langext;
@@ -97,16 +130,17 @@ pub(crate) fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
     });
     async move { rx.await.ok() }
 }
-mod histexpand;
 mod waits;
 mod runs;
 mod shells;
 mod shelllayer;
 mod strip;
 mod runscroll;
+mod scrolling;
 mod runs_screen;
 mod viewerlink;
 mod doclink;
+mod keyhints;
 
 use gpui::AppContext as _;
 use gpui::prelude::FluentBuilder as _;
@@ -152,8 +186,13 @@ actions!(
         ShowHidden,
         /// Створити каталог.
         MakeDir,
-        /// Видалити позначене або запис під курсором.
+        /// Видалити позначене або запис під курсором — у кошик хоста, де він є
+        /// (B-213, DR-521).
         Delete,
+        /// Alt-F8: видалити назовсім, повз кошик (B-213, DR-521).
+        DeletePermanent,
+        /// Ctl-F9: палітра команд — дерево всіх команд із фільтром (B-215, DR-522).
+        CommandPalette,
         /// Копіювати в іншу панель.
         Copy,
         /// Перемістити в іншу панель.
@@ -221,22 +260,23 @@ actions!(
         UserMenu,
         /// «Appearance» (`CK_OptionsAppearance`).
         OptionsAppearance,
-        /// Options → Editor: `editor.conf` у редакторі (DR-055).
+        /// «Editor options» (`edit_options_dialog`).
         OptionsEditor,
+        /// «Edit Save Mode» (`CK_OptionsSaveMode`).
+        OptionsSaveMode,
         /// «External panelize» (`CK_ExternalPanelize`).
         ExternalPanelize,
         /// «Background jobs» (`CK_Jobs`).
         Jobs,
-        /// Виділення редактора (SPEC I-19.8): Shift+F3 `Mark` і
-        /// Alt+F3 `MarkColumn` — режим позначки без Shift; F5 `Copy`, F6
-        /// `Move`, F8 `Remove`, Ctrl+Insert `Store`, Shift+Delete `Cut`,
-        /// Alt+Delete `DeleteBlock` (без кліпборда), Alt+\* `SelectInvert`.
+        /// Виділення редактора (SPEC I-19.8): Sht-F3 `Mark` і
+        /// Alt-F3 `MarkColumn` — режим позначки без Sht; F5 `Copy`, F6
+        /// `Move`, F8 `Remove`, Ctl-Ins `Store`, Sht-Del `Cut`,
+        /// Alt-Del `DeleteBlock` (без кліпборда), Alt-\* `SelectInvert`.
         /// F1 у редакторі й переглядачі: панелі зверху (SPEC I-3.3b).
         ShowPanels,
         BlockMark,
         BlockMarkColumn,
-        /// Shift+Insert: текст кліпборда в курсор як є.
-        BlockPaste,
+        /// Sht-Ins: текст кліпборда в курсор як є.
         BlockDelete,
         BlockInvert,
         BlockCopy,
@@ -248,24 +288,22 @@ actions!(
         /// Редактор: Backspace і Delete (у відступі — кроком fake half tabs).
         EditorBackspace,
         EditorDelete,
-        /// Редактор: поставити чи зняти закладку (Alt+K).
+        /// Редактор: поставити чи зняти закладку (Alt-k).
         EditorBookmark,
-        /// Редактор: зняти всі закладки (Alt+O).
+        /// Редактор: зняти всі закладки (Alt-o).
         EditorBookmarkFlush,
-        /// Редактор: наступна закладка (Alt+J).
+        /// Редактор: наступна закладка (Alt-j).
         EditorBookmarkNext,
-        /// Alt+[ / Alt+] редактора: до дужок блоку, що охоплює каретку
+        /// Alt-[ / Alt-] редактора: до дужок блоку, що охоплює каретку
         /// (B-118).
         EditorBlockOpen,
         EditorBlockClose,
-        /// Редактор: попередня закладка (Alt+I).
+        /// Редактор: попередня закладка (Alt-i).
         EditorBookmarkPrev,
         BlockMove,
         BlockRemove,
-        BlockStore,
-        BlockCut,
         /// Редактор: Undo і Redo історії документа в Opsbox (bigjob
-        /// doc-journal DJ-3.1): Ctrl+Z і Ctrl+U, Ctrl+Shift+Z і Alt+R.
+        /// doc-journal DJ-3.1): Ctl-z і Ctl-u, Ctl-Z і Alt-r.
         EditUndo,
         EditRedo,
         /// `MarkWord`, `MarkLine`, `MarkAll`, `Unmark` редактора.
@@ -273,19 +311,19 @@ actions!(
         BlockMarkLine,
         BlockMarkAll,
         BlockUnmark,
-        /// Ctrl+L: перемалювати (`CK_Refresh`).
+        /// Ctl-l: перемалювати (`CK_Refresh`).
         Refresh,
-        /// Пошук і заміна редактора: F7, Shift+F7, F4, Shift+F4.
+        /// Пошук і заміна редактора: F7, Sht-F7, F4, Sht-F4.
         EditorSearch,
         EditorSearchContinue,
         EditorReplace,
         EditorReplaceContinue,
-        /// Alt+N редактора (`ShowNumbers`), Alt+L (`Goto`).
+        /// Alt-n редактора (`ShowNumbers`), Alt-l (`Goto`).
         EditorShowNumbers,
-        /// Ctrl+W: перенос рядків по колонці (DR-051).
+        /// Ctl-w: перенос рядків по колонці (DR-051).
         EditorWrap,
         EditorGoto,
-        /// Ctrl+F2, Shift+F5, Ctrl+F редактора.
+        /// Ctl-F2, Sht-F5, Ctl-f редактора.
         EditorSaveAs,
         /// Backup file (SPEC §45.5): резервна копія поруч за шаблоном імені.
         BackupFile,
@@ -295,9 +333,9 @@ actions!(
         EditorCompareDisk,
         /// «Syntax highlighting...» (`SyntaxChoose`): мова підсвітки вручну.
         EditorSyntaxChoose,
-        /// Ctrl+S редактора (`SyntaxOnOff`): підсвітка для всіх редакторів.
+        /// Ctl-s редактора (`SyntaxOnOff`): підсвітка для всіх редакторів.
         EditorSyntaxOnOff,
-        /// Меню Format редактора: Ctrl+Q, дата, Alt+P, Alt+T, Alt+U.
+        /// Меню Format редактора: Ctl-q, дата, Alt-p, Alt-t, Alt-u.
         EditorInsertLiteral,
         EditorDate,
         EditorParagraphFormat,
@@ -368,8 +406,10 @@ actions!(
         EditExtensionsFile,
         /// «Filtered view» (`CK_ViewFiltered`, F-8.15).
         ViewFiltered,
-        /// «Edit symlink» (`CK_LinkSymbolicEdit`).
-        EditSymlink,
+        /// Alt-F4, альтернативне редагування (B-212, DR-520): на символьному
+        /// посиланні — саме посилання («Edit symlink» MC), на решті — дія
+        /// `Edit` з `mc.ext.ini`, нема дії — нічого.
+        EditAlternative,
         /// Позначити й крок угору / вниз.
         MarkUp,
         MarkDown,
@@ -436,8 +476,6 @@ actions!(
         ChangeMode,
         /// Змінити власника.
         ChangeOwn,
-        /// Швидкий перехід у каталог.
-        CdQuick,
         /// Назад по історії каталогів.
         HistoryPrev,
         /// Вперед по історії каталогів.
@@ -448,7 +486,7 @@ actions!(
         HotList,
         /// Активні VFS: архіви в кеші й сервери SFTP (B-045).
         VfsList,
-        /// Діалог валіз (SPEC pult-opsbox P-13.2).
+        /// Вікно валіз і проєктів (P-13.2, A-7.2).
         ValiseList,
         /// Кеш валізи за поінтером — в оригінал (doc/SPEC-zmc.md §30.17 V-6.3).
         ValiseSave,
@@ -462,8 +500,9 @@ actions!(
         SessionList,
         LanguageExtensions,
         LspDefinition,
-        LspBack,
-        LspForward,
+        /// Туди, звідки стрибнули, і знову вперед (SPEC §65).
+        JumpBack,
+        JumpForward,
         LspUsages,
         LspHover,
         /// lscode (bigjob lscode): реалізації, символи, доповнення, опис і
@@ -474,8 +513,6 @@ actions!(
         LspComplete,
         CodeIndex,
         Reindex,
-        /// Проєкти агента (bigjob claude-code-acp A-7.2).
-        ProjectList,
         /// Додати поточний каталог до hotlist.
         HotListAdd,
         /// Переглянути файл (F3).
@@ -519,15 +556,25 @@ actions!(
         ViewLast,
         EditLast,
         SaveModified,
-        /// Ctrl+Z на Run screen: на Panels, Run працює далі (SH-8.6).
+        /// З Run screen на Panels, Run працює далі (SH-8.6); клавіші нема
+        /// (DR-524).
         RunToPanels,
+        /// `^C` і `^Z` програмі термінала (Run чи Shell) — сигналом, як ці
+        /// клавіші (PT-2.39); у `zmcergo` — `Alt-c` і `Alt-z` (DR-525).
+        TerminalInterrupt,
+        TerminalSuspend,
         /// Прокрутка термінала (Run чи Shell) на сторінку назад / вперед
-        /// (Shift+PageUp / Shift+PageDown).
+        /// (Sht-PgUp / Sht-PgDn).
         TerminalPageUp,
         TerminalPageDown,
+        /// PageUp / PageDown на Prompt: на screen вільного Shell — прокрутка
+        /// назад, як Sht-PgUp; деінде клавіша йде господареві місця
+        /// (B-188, SL-5.10).
+        PromptPageUp,
+        PromptPageDown,
         /// Новий Shell у current dir (F12, shell-layer SL-12.1).
         FreshPrompt,
-        /// Відкрити Runs і дати Prompt Parent shell (Shift+F12, SL-12.1).
+        /// Відкрити Runs і дати Prompt Parent shell (Sht-F12, SL-12.1).
         SuperFreshPrompt,
         /// Main log: позначка на попередній і наступний запис, вивід у
         /// Viewer, пошук (SH-9.6, SH-9.7).
@@ -546,8 +593,6 @@ actions!(
         QuestionHome,
         QuestionEnd,
         /// Вставка й копіювання в терміналі (SPEC §35.2).
-        TerminalPaste,
-        TerminalCopy,
         /// Редагувати файл (F4).
         Edit,
         /// Порівняти два позначені файли (F-10.15).
@@ -575,6 +620,9 @@ actions!(
         /// Клавіші readline у Prompt під Panels, зайняті командами MC
         /// (B-120): діють, лише коли в рядку щось набрано.
         PromptKillLine,
+        /// Ctl-w (`unix-word-rubout`) і Ctl-_ (`undo`) readline (DR-527).
+        PromptWordRubout,
+        PromptUndo,
         PromptHistorySearch,
         PromptTransposeChars,
         PromptTransposeWords,
@@ -608,7 +656,7 @@ actions!(
         ClipboardPaste,
         /// Наступний віджет діалогу (Tab).
         DialogNext,
-        /// Попередній віджет діалогу (Shift+Tab).
+        /// Попередній віджет діалогу (Sht-Tab).
         DialogPrev,
         /// Перемкнути поле діалогу.
         DialogToggle,
@@ -634,7 +682,7 @@ actions!(
         DialogCancel,
         /// Вийти.
         Quit,
-        /// Вікно на весь екран і назад (Ctrl+F11, на всіх екранах).
+        /// Вікно на весь екран і назад (Ctl-F11, на всіх екранах).
         FullScreen,
     ]
 );
@@ -676,7 +724,7 @@ side_actions!(
     PanelListing,
 );
 
-/// Shift+рух / Alt+рух редактора (`CK_Mark*`, `CK_MarkColumn*`): курсор
+/// Sht-рух / Alt-рух редактора (`CK_Mark*`, `CK_MarkColumn*`): курсор
 /// рухається, виділення росте за ним.
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = mc_shell, no_json)]
@@ -736,9 +784,6 @@ type QuickViewKey = (
 );
 
 pub struct McShell {
-    /// Що зробити, коли нове вікно файла стане на екран (перехід поза вікно,
-    /// SPEC instant-open FO-4.5): номер екрана й продовження.
-    pub(crate) window_after_place: Option<(u64, crate::open::Then)>,
     /// Старт: вікно — коли є що показати (`startup`).
     startup: startup::Startup,
     /// Набір наперед відкриття файла (SPEC instant-open FO-6).
@@ -748,8 +793,12 @@ pub struct McShell {
     /// Усі відкриті екрани (F-12.1) з номерами, активний і траса (OP-4.1).
     /// Нульовий — файловий менеджер, він не закривається (F-12.3).
     screens: screens::Screens,
-    /// Наступний кадр гортання Run уже замовлено (OP-4.2).
-    run_scroll_frame: bool,
+    /// Кадр для аркуша, що їде, замовлено.
+    scroll_frame: bool,
+    /// Рука на колесі й клавішах сторінки.
+    hand: scrolling::Hand,
+    /// Виділення термінала, поки його тягнуть.
+    terminal_drag: Option<runscroll::TerminalDrag>,
     /// Prompt під панелями й у Main log (SPEC §37 SH-7, EN-11).
     pub(crate) prompt: crate::prompt::Prompt,
     /// Налаштування й їхня синхронізація з конф-файлами (DR-055, SO-3.1):
@@ -776,8 +825,23 @@ pub struct McShell {
     /// Копії для програм робочого столу («Open with», EN-4.4): файл тримає
     /// вікно, а не сесія; вихід прибирає їх явно.
     pub(crate) desktop_copies: Vec<std::rc::Rc<crate::navigation::DesktopCopy>>,
-    /// Виділення тексту мишею з Shift.
+    /// Виділення тексту мишею (B-189): з Sht чи без.
     selection: Option<selection::ScreenSelection>,
+    /// Натиснута без Sht ліва кнопка, притримана до відпускання: клік чи
+    /// протягування (I-4.17e).
+    selection_press: Option<selection::Press>,
+    /// Притримане натискання повторюється як клік: шар миші його пропускає.
+    mouse_replay: bool,
+    /// Кнопка й клітинка останнього натискання без Sht: відпускання там
+    /// само — клік, і він знімає паузу (MK-3.3).
+    pause_click: Option<(gpui::MouseButton, (usize, usize))>,
+    /// ClipSel взяла команда копіювання цієї клавіші: він лишається
+    /// (MK-3.1).
+    keep_clip: bool,
+    /// Прокрутка редактора, поки миша протягування за його краєм.
+    drag_scroll: Option<gpui::Task<()>>,
+    /// Гасіння PriSel за секунду після відпускання (DR-454).
+    primary_fade: Option<gpui::Task<()>>,
     /// Останній поставлений заголовок вікна.
     window_title: String,
     /// Попередження команд і меню, уже показані.
@@ -785,26 +849,35 @@ pub struct McShell {
     /// Слабке посилання на себе — для слухачів елементів, що будуються без
     /// `Context` (меню, кнопки й списки діалогів).
     this: gpui::WeakEntity<McShell>,
-    /// «Фарба» Shift+↑↓: позначати (`true`) чи знімати, поки тримається Shift.
+    /// «Фарба» Sht-↑↓: позначати (`true`) чи знімати, поки тримається Sht.
     paint: Option<bool>,
     /// Видимий екран минулого кадру: екран Shell layer і активний екран Code
     /// layer під ним (`visible_changed`).
     visible: Option<(Option<crate::runs::ShellScreen>, u64)>,
     /// «Фарба» протягування правою кнопкою, поки кнопка натиснута.
     drag_paint: Option<bool>,
+    /// Оверлей підказок клавіш на Ctl-Alt (B-002, KH-1).
+    key_hints: crate::keyhints::KeyHints,
     /// Клавіші, набрані, поки каталог читається у фоні.
     typeahead: std::rc::Rc<std::cell::RefCell<crate::panelload::Typeahead>>,
-    /// Клавіші для Prompt, поки його Shell стартує (SL-5.8b): віддаються,
-    /// щойно Prompt видно.
-    pub(crate) prompt_ahead: Vec<gpui::Keystroke>,
-    /// Черга SL-5.8b уже віддається.
-    pub(crate) prompt_ahead_release: bool,
     /// Старт вікна, поки перший Shell не відкрився (SL-5.8b): з цієї миті.
     pub(crate) startup_shell: Option<std::time::Instant>,
+    /// Chat screen, показ якого вже зробив свій проєкт поточним (PJ-1.3 п. 3):
+    /// `settle` застосовує правило й до показу, що настав сам (екран закрито,
+    /// показ — попередній у трасі, R-193).
+    pub(crate) shown_chat: Option<u64>,
+    /// Іде прямий виклик дії протоколом (`invoke_shell_action`): рух курсора
+    /// — панелі, не переглядачу на виду (CI-2.5, R-164).
+    pub(crate) protocol_action: bool,
+    /// Людина вже відповіла «так» на «Changes to it will not be saved» для
+    /// дії `mc.ext.ini`, що зараз запускається (R-269).
+    pub(crate) ext_unsaved_ok: bool,
     typeahead_subscription: Option<gpui::Subscription>,
     /// Команда, виконана клавішею, закінчує швидкий пошук.
     /// Спостерігач клавіш, що гасить швидкий пошук на командах.
     search_stopper: Option<gpui::Subscription>,
+    /// Кінець ходу людини в журналі ходів (`moves::key_end`).
+    selection_keys: Option<gpui::Subscription>,
     /// Тема відрендереного Markdown (`doc/MarkdownRender.md`).
     pub(crate) markdown_theme: std::rc::Rc<mc_theme::markdown::MarkdownTheme>,
     /// Вікно — для повтору набраних наперед клавіш з фонового завдання.
@@ -812,22 +885,33 @@ pub struct McShell {
     /// Список розширень з мовами на екрані (B-036).
     /// Мовні сервери вікна (bigjob language-servers).
     lsp: crate::langservers::LspRegistry,
+    /// Місця, з яких людина стрибнула (SPEC §65).
+    trail: crate::trail::Trail,
     /// Дії за іменами команд — для викликів через протокол.
     command_resolver: Option<CommandResolver>,
     /// Відповідь команди протоколу, чия дія саме виконується
     /// (`with_command_reply`): переходи, початі дією, беруть її частини.
     command_reply: Option<crate::cmd_server::CommandReply>,
-    screen_commands: Vec<ScreenCommand>,
-    screen_resolver: Option<ScreenResolver>,
+    /// Класи дій першого етапу F4 за самою дією (FS-2.3, action-scope AS-2.1).
+    stage_classes: crate::open::stages::StageClasses,
+    /// Клавіші, що прийшли між підміною першого етапу реплікою й
+    /// програванням черги (FS-3.1): `Some` — програвання чекає кадру.
+    stage_replay: Option<Vec<gpui::Keystroke>>,
     /// Проєкти валізи (bigjob claude-code-acp розділ 7); без валізи — у
     /// пам'яті вікна.
     projects: Vec<mc_valise::agents::Project>,
+    /// Недобране клацання колеса над панеллю (R-78).
+    pub(crate) panel_wheel: f32,
     /// Назва поточного проєкту вікна (bigjob project PJ-1.1): поточний, лише
     /// поки є серед `projects` — питати через `current_project`.
     project: Option<String>,
     /// Іде вихід чи переїзд (OP-4.5): екрани, що ще чекають рішення, і
     /// переїзд після закриття сесії (`dialog_switch_shutdown`, P-13.3).
     quit: Option<crate::dialogs::Quitting>,
+    /// Справи, які вихід мусить дочекатись (bigjob quit-debts QD-1).
+    debts: crate::debts::Debts,
+    /// Ширина вікна, з якою перенесено показане (R-68).
+    viewport_width: std::cell::Cell<gpui::Pixels>,
     /// Сесія робочого столу закінчується (bigjob screen-cache EK-4.7):
     /// закриття вікна — не вихід, а як падіння Pult.
     pub(crate) desktop_ending: bool,
@@ -844,8 +928,9 @@ pub struct McShell {
     next_doc_link: u64,
     /// Табір вікна: адреса й маршрут до Opsbox (bigjob entities EN-6).
     camp: crate::camp::Camp,
-    /// Валіза вікна (розділи 10–12); `None` — без валізи.
-    valise: Option<crate::valise::ValiseState>,
+    /// Прив'язка вікна (bigjob window-binding WB-1): валіза вікна (розділи
+    /// 10–12) і її фаза — чи стартувала з нею сесія.
+    binding: crate::binding::Binding,
     /// Хости Move camp (P-13.5).
     camp_history: Vec<String>,
     /// Історії полів діалогів (B-019): з файла `history` валізи.
@@ -862,8 +947,6 @@ pub struct McShell {
     /// Виміряна висота відкритого діалогу в рядках — щоб ставити його на
     /// сітку знакомісць, як MC (0 — ще не виміряна).
     modal_rows: DialogRows,
-    /// Те саме для діалогу під верхнім (вікно операції під її питанням).
-    under_rows: DialogRows,
     /// Верхній рядок останнього поставленого на сітку діалогу: повідомлення
     /// поверх нього стає на два рядки нижче (`query_default_callback`).
     dialog_top: std::cell::Cell<usize>,
@@ -874,6 +957,9 @@ pub struct McShell {
     theme: Theme,
     metrics: TextMetrics,
     focus: FocusHandle,
+    /// Ціль, якій `focus_active` востаннє віддав фокус (RH-2.1): `settle`
+    /// переводить фокус, коли показане змінилось.
+    focused: Option<screens::FocusTarget>,
 
 }
 
@@ -907,17 +993,18 @@ impl McShell {
         mc_theme::markdown::install_builtin();
         let (markdown_theme, markdown_error) =
             Self::load_markdown_theme(&config.appearance.markdown_theme, Self::config_dir().fs_path());
-        mc_theme::apply_to_zed(&theme, &markdown_theme.colors, config.editor.syntax_highlighting, cx);
+        mc_theme::apply_to_zed(&theme, config.editor.syntax_highlighting, cx);
         let ext = mc_ext::ExtIni::load(Self::config_dir().fs_path());
         let highlight = mc_panel::Highlight::load(Self::config_dir().fs_path());
         let mut this = Self {
-            window_after_place: None,
             startup: Default::default(),
             file_typeahead: Default::default(),
             session: Default::default(),
             highlight,
             screens: screens::Screens::default(),
-            run_scroll_frame: false,
+            scroll_frame: false,
+            hand: Default::default(),
+            terminal_drag: None,
             prompt: Default::default(),
             conf: crate::conf_sync::ConfSync::new(mc_config::config_dir(), &conf_errors, config),
             notices: Vec::new(),
@@ -930,36 +1017,49 @@ impl McShell {
             modals: modals::Modals::default(),
             desktop_copies: Vec::new(),
             selection: None,
+            selection_press: None,
+            mouse_replay: false,
+            pause_click: None,
+            keep_clip: false,
+            drag_scroll: None,
+            primary_fade: None,
             window_title: String::new(),
             shown_warnings: Default::default(),
             command_resolver: None,
             command_reply: None,
-            screen_commands: Vec::new(),
-            screen_resolver: None,
+            stage_classes: Default::default(),
+            stage_replay: None,
             paint: None,
             visible: None,
             this: gpui::WeakEntity::new_invalid(),
             drag_paint: None,
+            key_hints: Default::default(),
             typeahead: Default::default(),
-            prompt_ahead: Vec::new(),
-            prompt_ahead_release: false,
             startup_shell: Some(std::time::Instant::now()),
+            shown_chat: None,
+            protocol_action: false,
+            ext_unsaved_ok: false,
             typeahead_subscription: None,
             search_stopper: None,
+            selection_keys: None,
             markdown_theme,
             window_handle: None,
             lsp: Default::default(),
+            trail: Default::default(),
             edit_search: Default::default(),
             projects: Vec::new(),
+            panel_wheel: 0.,
             project: None,
             quit: None,
+            debts: crate::debts::Debts::default(),
+            viewport_width: std::cell::Cell::new(gpui::Pixels::ZERO),
             desktop_ending: false,
             editor_save_as_lb: 0,
             viewer_search: Default::default(),
             link: Default::default(),
             next_doc_link: 0,
             camp: crate::camp::Camp::Pult,
-            valise: None,
+            binding: Default::default(),
             camp_history: Vec::new(),
             field_histories: Default::default(),
             sftp_last: String::new(),
@@ -967,13 +1067,13 @@ impl McShell {
             filter_flags: mc_panel::MaskFlags::FILTER,
             last_mask: Default::default(),
             modal_rows: Default::default(),
-            under_rows: Default::default(),
             dialog_top: Default::default(),
             panels: [crate::panel::PanelSide::new(left, 1), crate::panel::PanelSide::new(right, 2)],
             active: Side::Left,
             theme,
             metrics,
             focus: cx.focus_handle(),
+            focused: None,
         };
         // Блок очікування відповіді Opsbox — з обліку запитів (O-1.4).
         Self::watch_asked(cx);
@@ -991,6 +1091,9 @@ impl McShell {
         this.formats_from_config();
         this.stop_search_on_commands(cx);
         this.install_click_handlers(cx);
+        this.selection_keys = Some(cx.observe_keystrokes(|_, event, _, _| {
+            moves::key_end(&event.keystroke, event.action.as_deref().map(|action| action.name()));
+        }));
         this.start_session_tick(cx);
         this
     }
@@ -1026,8 +1129,33 @@ impl McShell {
         // Вікно відоме до першої дії вікна: старт із валізою (`open_valise`)
         // уже продовжує в нього.
         self.window_handle = Some(window.window_handle());
-        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
-        cx.observe_window_bounds(window, |_, _, cx| cx.notify()).detach();
+        // Вікно без фокуса не бачить, як людина відпускає Ctl-Alt: оверлей
+        // підказок клавіш іде разом із фокусом (KH-1.2).
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.key_hints_hide(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        // Інша ширина — новий перенос на показаному екрані файла: блок
+        // «Wrapping lines» після наступного кадру (FO-9.3, R-68).
+        cx.observe_window_bounds(window, |this, window, cx| {
+            // Масштаб екрана змінився — на Wayland дробовий масштаб приходить
+            // уже після відкриття вікна, а ще вікно переходить на інший
+            // монітор: метрики квантовані до пристроєвих пікселів, тож
+            // перебудовуються, інакше рядки GPUI і наша арифметика рядків
+            // розходяться на дробову частку пікселя за рядок (B-196).
+            if window.scale_factor() != this.metrics.scale {
+                this.follow_scale(window, cx);
+            }
+            let width = window.viewport_size().width;
+            if this.viewport_width.replace(width) != width && this.file().is_some() {
+                cx.on_next_frame(window, |this, _, cx| this.wrapping_notice(cx));
+            }
+            cx.notify();
+        })
+        .detach();
         let this = cx.entity();
         cx.observe_in(&this, window, |this, _, window, cx| this.settle(window, cx)).detach();
         // Паузу після кінця команди знімає перша клавіша (ST-5.3, OP-6.7):
@@ -1039,6 +1167,12 @@ impl McShell {
         cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() != own {
                 return;
+            }
+            // Будь-яка клавіша прибирає оверлей і відлік, і та, що її забере
+            // прив'язка (KH-1.2, SPEC key-place KP-6.1).
+            weak.update(cx, |this, cx| this.key_hints_hide(cx)).ok();
+            if let Ok(place) = weak.read_with(cx, |this, _| this.move_place()) {
+                moves::key_begin(place);
             }
             // Від F3 чи F4 до першого кадру файла клавіші — йому (FO-6.1);
             // Esc скасовує відкриття (FO-6.2).
@@ -1082,14 +1216,6 @@ impl McShell {
                     cx.stop_propagation();
                     return;
                 }
-                crate::open::stages::StageKey::Swapped => {
-                    cx.stop_propagation();
-                    let keystroke = event.keystroke.clone();
-                    window.on_next_frame(move |window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    });
-                    return;
-                }
             }
             // Набір для Prompt, поки його Shell стартує (SL-5.8b): у чергу.
             if weak.update(cx, |this, cx| this.prompt_pending_key(&event.keystroke, cx)).unwrap_or(false) {
@@ -1100,37 +1226,31 @@ impl McShell {
             // strip — клавіша діє одразу; пауза на весь екран і Run screen
             // скінченого Run — людина туди, звідки запускали, а клавіша —
             // новому кадру з його контекстом keymap.
-            let moved = weak.update(cx, |this, cx| this.release_pause(cx)).unwrap_or(false);
+            // Ctl-o і F2 лише повертають, як пауза MC з'їдає клавішу
+            // (`mc/src/execute.c:343`): у Code layer вони знову повели б на той
+            // самий terminal (ST-5.4).
+            // Копіювання паузи не знімає (MK-3.2): людина бере показане, як
+            // Sht-протягуванням. Що робить клавіша, каже keymap у місці паузи
+            // (SPEC key-place KP-2.1).
+            let does = |this: &McShell, keystroke: &gpui::Keystroke, actions: &[&dyn gpui::Action]| {
+                keyplace::command(keystroke, &this.key_place()).is_some_and(|found| actions.iter().any(|action| action.partial_eq(found.as_ref())))
+            };
+            let copies = weak.read_with(cx, |this, _| does(this, &event.keystroke, &[&ClipboardCopy])).unwrap_or(false);
+            let moved = !copies && weak.update(cx, |this, cx| this.release_pause(cx)).unwrap_or(false);
             if moved {
                 cx.stop_propagation();
                 let keystroke = event.keystroke.clone();
-                window.on_next_frame(move |window, cx| {
-                    window.dispatch_keystroke(keystroke, cx);
-                });
+                // Чи клавіша — повернення на terminal, каже keymap у місці, куди
+                // пауза повернула: вікно вже там, хоч кадру ще нема (R-08).
+                let returns = weak.read_with(cx, |this, _| does(this, &keystroke, &[&Shell, &ShowShell])).unwrap_or(false);
+                if !returns {
+                    window.on_next_frame(move |window, cx| { window.dispatch_keystroke(keystroke, cx); });
+                }
             }
         })
         .detach();
-        let kb = &self.conf.config().keyboard;
-        Self::apply_keystroke_transformer(kb.swap_ctrl_alt, kb.swap_fresh_prompt, window);
         // Дії старту, що чекали вікна (`with_window`).
         self.run_after_window(window, cx);
-    }
-
-    /// Перетворювач клавіш вікна (DR-275): один на обидва прапорці. Обмін
-    /// Ctrl↔Alt, і на клавіші `f12` обмін Shift (swap_fresh_prompt, SL-12.3).
-    fn apply_keystroke_transformer(swap_ctrl_alt: bool, swap_fresh_prompt: bool, window: &mut Window) {
-        if !swap_ctrl_alt && !swap_fresh_prompt {
-            window.set_keystroke_transformer(None);
-            return;
-        }
-        window.set_keystroke_transformer(Some(Box::new(move |k: &mut gpui::Keystroke| {
-            if swap_ctrl_alt {
-                std::mem::swap(&mut k.modifiers.control, &mut k.modifiers.alt);
-            }
-            if swap_fresh_prompt && k.key == "f12" {
-                k.modifiers.shift = !k.modifiers.shift;
-            }
-        })));
     }
 
     /// Похідний стан — услід за зміною, а не в `render` (OP-4.2): після
@@ -1139,25 +1259,35 @@ impl McShell {
     /// лише там, де показує нове (модалку запиту), і другий виклик нічого
     /// не міняє.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Показ екрана будь-яким шляхом доходить до моделі захоплення Prompt
+        // (SL-6.2) і до видимого екрана (I-20.5a): кадр малюється вже з їхнім
+        // рішенням, а `render` стану не міняє (PS-1.3, R-178).
+        self.settle_prompt(cx);
+        self.visible_changed(cx);
+        // Фокус — за показаним (RH-2.1): показ будь-яким шляхом переводить
+        // клавіатуру на показане, а чужої цілі фокуса без зміни показаного не
+        // перебиває.
+        if self.focused != Some(self.focus_target(cx)) {
+            self.focus_active(window, cx);
+        }
         // Сесію втрачено, а вихід після «No» скасовано (Cancel на «Save before
         // close?»): питання про нову сесію — знову, щойно екран вільний.
         // Вікно без сесії мовчки не зберігає й не запускає нічого.
         // Вікно, що вже закривається (`Closing`), не питає.
-        if self.link.gone() && !self.link.is_closing() && !self.link.notice_open() && self.quit.is_none() && self.can_show_modal() {
+        if self.link.gone_asked() && !self.link.is_closing() && !self.link.notice_open() && self.quit.is_none() && self.can_show_modal() {
             self.no_session(cx);
         }
         // Питання фонових операцій чекали вільного екрана.
         self.show_waiting_asks(cx);
+        self.settle_shown_chat();
         // Фокус програм на Run screens — за тим, що видно (CS-9.1).
-        self.report_run_focus(window, cx);
+        self.report_run_focus(window);
         // «Modified in the meantime», що прийшло, коли екран був не згори, —
         // тепер, коли людина на ньому (OP-4.4).
         if self.can_show_modal() && self.session.shell.input_terminal().is_none() {
             let screen = self.active_screen();
-            if let Some(file) = self.file_mut()
-                && std::mem::take(&mut file.pending_question)
-            {
-                self.ask_save_modified(screen);
+            if let Some(to) = self.file_mut().and_then(|file| file.pending_question.take()) {
+                self.ask_save_modified(crate::screen_write::ScreenWrite { screen, to });
                 cx.notify();
             }
         }
@@ -1175,18 +1305,17 @@ impl McShell {
             window.set_window_title(&title);
             self.window_title = title;
         }
-        self.size_terminals(window.viewport_size(), cx);
+        self.size_terminals(window.viewport_size());
         // Вікно змінило розмір чи екран Code layer: strip з командою, якому
         // бракує місця, переростає на весь екран (ST-3.6).
         let room = self.strip_room_in(window);
         let go = self.session.shell.window_resized(room);
         self.apply_go(go, cx);
-        // Скінчений Run, якого більше не тримає пауза: полотно — геть, запис —
-        // у Runs (ST-5.4).
-        self.settle_finished_runs(cx);
-        if !self.run_scroll_frame {
-            self.step_run_scroll(window, cx);
-        }
+        // Скінчені Runs: полотно після паузи, запис Runs, відпускання — одне
+        // місце (RH-1.2).
+        self.settle_runs(cx);
+        self.step_run_scroll(cx);
+        self.keep_gliding(window, cx);
         self.main_log_prefetch(window, cx);
         // Вікно списку панелей — під курсор і висоту панелі.
         self.adjust_tops(window);
@@ -1216,6 +1345,8 @@ impl McShell {
         actions.add(Self::show_hidden);
         actions.add(Self::make_dir);
         actions.add(Self::delete);
+        actions.add(Self::delete_permanent);
+        actions.add(Self::command_palette);
         actions.add(Self::copy);
         actions.add(Self::move_);
         actions.add(crate::dialog::dialog_only::<ConflictYes>);
@@ -1261,7 +1392,6 @@ impl McShell {
         actions.add(Self::swap);
         actions.add(Self::change_mode);
         actions.add(Self::change_own);
-        actions.add(Self::cd_quick);
         actions.add(Self::history_prev);
         actions.add(Self::history_next);
         actions.add(Self::history);
@@ -1275,8 +1405,8 @@ impl McShell {
         actions.add(Self::session_list);
         actions.add(Self::language_extensions);
         actions.add(Self::lsp_definition);
-        actions.add(Self::lsp_back);
-        actions.add(Self::lsp_forward);
+        actions.add(Self::jump_back);
+        actions.add(Self::jump_forward);
         actions.add(Self::lsp_usages);
         actions.add(Self::lsp_hover);
         actions.add(Self::lsp_implementations);
@@ -1285,7 +1415,6 @@ impl McShell {
         actions.add(Self::lsp_complete);
         actions.add(Self::code_index);
         actions.add(Self::lsp_reindex_action);
-        actions.add(Self::project_list);
         actions.add(Self::hotlist_add);
         actions.add(Self::find);
         actions.add(Self::panel_info);
@@ -1295,6 +1424,7 @@ impl McShell {
         actions.add(Self::options_confirm);
         actions.add(Self::options_layout);
         actions.add(Self::options_editor);
+        actions.add(Self::options_save_mode);
         actions.add(Self::link);
         actions.add(Self::link_symbolic);
         actions.add(Self::link_symbolic_relative);
@@ -1306,11 +1436,13 @@ impl McShell {
         actions.add(Self::view_last);
         actions.add(Self::edit_last);
         actions.add(Self::save_modified);
-        actions.add(Self::terminal_paste);
-        actions.add(Self::terminal_copy);
         actions.add(Self::run_to_panels);
+        actions.add(Self::terminal_interrupt);
+        actions.add(Self::terminal_suspend);
         actions.add(Self::terminal_page_up);
         actions.add(Self::terminal_page_down);
+        actions.add(Self::prompt_page_up);
+        actions.add(Self::prompt_page_down);
         actions.add(Self::fresh_prompt);
         actions.add(Self::super_fresh_prompt);
         actions.add(Self::main_log_prev);
@@ -1338,13 +1470,12 @@ impl McShell {
         actions.add(Self::view_file);
         actions.add(Self::user_menu);
         actions.add(Self::run_user_command_action);
-        actions.add(Self::appearance_box);
+        actions.add(Self::options_appearance);
         actions.add(Self::external_panelize);
         actions.add(Self::jobs_box);
         actions.add(Self::block_mark);
         actions.add(Self::block_mark_column);
         actions.add(Self::show_panels);
-        actions.add(Self::block_paste);
         actions.add(Self::block_delete);
         actions.add(Self::block_invert);
         actions.add(Self::mark_move);
@@ -1364,10 +1495,8 @@ impl McShell {
         actions.add(Self::editor_bookmark_prev);
         actions.add(Self::block_move);
         actions.add(Self::block_remove);
-        actions.add(Self::block_store);
         actions.add(Self::edit_undo);
         actions.add(Self::edit_redo);
-        actions.add(Self::block_cut);
         actions.add(Self::block_mark_word);
         actions.add(Self::block_mark_line);
         actions.add(Self::block_mark_all);
@@ -1441,7 +1570,7 @@ impl McShell {
         actions.add(Self::edit_highlight_file);
         actions.add(Self::edit_extension_file);
         actions.add(Self::view_filtered);
-        actions.add(Self::edit_symlink);
+        actions.add(Self::edit_alternative);
         actions.add(Self::mark_up);
         actions.add(Self::mark_down);
         actions.add(Self::split_vert_horiz);
@@ -1470,6 +1599,8 @@ impl McShell {
         actions.add(Self::put_current_tagged);
         actions.add(Self::complete);
         actions.add(Self::prompt_kill_line);
+        actions.add(Self::prompt_word_rubout);
+        actions.add(Self::prompt_undo);
         actions.add(Self::prompt_history_search);
         actions.add(Self::prompt_transpose_chars);
         actions.add(Self::prompt_transpose_words);
@@ -1513,10 +1644,6 @@ impl McShell {
 
 impl Render for McShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Показ екрана будь-яким шляхом доходить до моделі захоплення Prompt
-        // (SL-6.2): кадр малюється вже з її рішенням.
-        self.settle_prompt(cx);
-        self.visible_changed(cx);
         let (layer, contexts) = self.input_context();
         let columns = self.window_columns(window);
         let screen = div()
@@ -1532,19 +1659,25 @@ impl Render for McShell {
                     cx.stop_propagation();
                 }
             }))
-            // Мазок «фарби» закінчується, коли відпущено Shift чи праву кнопку.
-            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, _| {
+            // Мазок «фарби» закінчується, коли відпущено Sht чи праву кнопку.
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
                 if !event.modifiers.shift {
                     this.paint = None;
                 }
+                this.key_hints_modifiers(&event.modifiers, window, cx);
+            }))
+            // Оверлей прибирає гачок клавіш вікна (`attach_window`, KP-6.1).
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
+                // Тимчасове виділення знімає будь-яка клавіша, крім
+                // копіювання (I-4.17b, MK-3.1).
+                this.selection_key(cx);
             }))
             .on_mouse_up(gpui::MouseButton::Right, cx.listener(|this, _, _, _| this.drag_paint = None))
-            // Середня кнопка вставляє primary у поле вводу, як термінал під
-            // MC. Термінал і редактор ловлять її самі.
-            // Клік у паузі — як перша клавіша (ST-5.3, ST-7.4).
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                this.release_pause(cx);
-            }))
+            // Клік у паузі знімає її, як перша клавіша (ST-5.3, ST-7.4), — це
+            // вирішує шар миші на відпусканні (MK-3.3): протягування паузу лишає.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.key_hints_hide(cx)))
+            // Середня кнопка вставляє PRIMARY туди, де вводять (I-4.17d, MK-2.3):
+            // у поле, Prompt, програму термінала. Редактор ловить її сам.
             .on_mouse_down(
                 gpui::MouseButton::Middle,
                 cx.listener(|this, _, _, cx| {
@@ -1582,14 +1715,14 @@ impl Render for McShell {
                 let code = match self.screen() {
                     // A2: панелі зберігають стан, поки відкритий інший екран.
                     Screen::File(file) => {
-                        use crate::views::{FileMode, FileView};
-                        match (file.mode(), file.view()) {
-                            (FileMode::Edit, _) => Some(self.render_editor(window, cx)),
-                            (FileMode::View, Some(FileView::Text(_))) => Some(self.render_viewer(window, cx)),
-                            (FileMode::View, Some(FileView::Markdown(_))) => Some(self.render_markdown(window)),
-                            (FileMode::View, Some(FileView::Source(_))) => Some(self.render_source(window, cx)),
-                            (FileMode::View, Some(FileView::Image(_))) => Some(self.render_image(window)),
-                            (FileMode::View, None) => None,
+                        use crate::open::Shown;
+                        match file.shown() {
+                            Some(Shown::Editor(..)) => Some(self.render_editor(window, cx)),
+                            Some(Shown::Text(_)) => Some(self.render_viewer(window, cx)),
+                            Some(Shown::Markdown(_)) => Some(self.render_markdown(window, cx)),
+                            Some(Shown::Source(..)) => Some(self.render_source(window, cx)),
+                            Some(Shown::Image) => Some(self.render_image(window)),
+                            None => None,
                         }
                     }
                     // Колесо — по два рядки за клацання (`dview_mouse_callback`).
@@ -1597,10 +1730,8 @@ impl Render for McShell {
                         div()
                             .size_full()
                             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
-                                let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
-                                if lines != 0. {
-                                    let step = if lines > 0. { -2 } else { 2 };
-                                    this.with_active_diff(window, cx, |state, scx| state.cmd(DiffCmd::Scroll(step), scx));
+                                if let Some(shift) = this.hand.wheel(scrolling::wheel_delta(event), 2., &this.metrics, &scrolling::paces(cx)) {
+                                    this.with_active_diff(window, cx, |state, scx| state.cmd(DiffCmd::Scroll(shift), scx));
                                 }
                             }))
                             .child(self.render_diff(state, window))
@@ -1615,7 +1746,7 @@ impl Render for McShell {
                         .flex()
                         .flex_col()
                         // Клік над strip з командою повертає людину в Code
-                        // layer, як Ctrl+O, і діє там (ST-7.4).
+                        // layer, як Ctl-o, і діє там (ST-7.4).
                         .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.leave_strip(window, cx)))
                         .children(code),
                 )
@@ -1625,24 +1756,21 @@ impl Render for McShell {
                 el.child(self.render_modal(columns, self.screen_rows(window), modal::Layer::Under))
             })
             .children(self.render_front(columns, self.screen_rows(window)))
-            // Shift+миша — виділення по сітці екрана на всіх екранах, крім
-            // термінала (там Shift+миша — виділення термінала): так
-            // копіюються й рядки стану, як у MC під терміналом.
-            .when(self.session.shell.input_terminal().is_none(), |el| {
-                el.child(self.render_selection(cx))
-            })
+            // Виділення мишею — одне на вікно (B-189): Sht-миша — по сітці
+            // екрана на всіх екранах, і на терміналі; без Sht — там, де
+            // елемент не має свого протягування.
+            .child(self.render_selection(cx))
             .children(self.render_notices(self.notice_rows(window)))
             .children(self.render_waits())
             .children(self.render_bell_notice(self.notice_rows(window)))
+            .children(self.render_key_hints(columns, window, cx))
             .child(mc_widget::screen::end_frame());
         // Залишок вікна під останнім цілим рядком — кольором тла, а не
         // чорним: сітка займає цілі рядки, решту вікна ніхто б не малював.
         // Під терміналом залишок — його тлом, а не синім.
         let background = match self.screen() {
             _ if self.session.shell.shown().is_some() => self.theme.palette.default_bg,
-            _ if self.active_markdown().is_some() => {
-                self.markdown_theme.colors.background
-            }
+            _ if self.active_markdown().is_some() => self.markdown_theme.colors.background,
             _ => mc_theme::app_background(&self.theme),
         };
         // Контексти keymap вкладаються (SPEC §35.2, SL-5.10): `zmc` → шар →
@@ -1668,11 +1796,11 @@ impl McShell {
     /// там не виконуються (SH-7.5).
     pub(crate) fn displayed_prompt(&self, columns: usize) -> String {
         let list = self.list(self.active);
-        let active_dir = if list.cwd.is_local() {
+        let active_dir = if list.cwd.command_dir().is_some() {
             list.display_path(&self.host_facts())
         } else {
             let dir = self.local_dir(self.active);
-            self.host_facts().tilde(&dir.to_string_lossy())
+            self.host_facts().tilde(&dir.into()).display()
         };
         let mut prompt = format!("{}:{active_dir}$ ", self.host_facts().login_at_host());
         if columns > 8 && mc_text::display_width(&prompt) > columns - 8 {
@@ -1697,28 +1825,43 @@ pub fn preload_languages(cx: &mut gpui::App) -> gpui::Task<Vec<String>> {
     mc_editor::preload_languages(&names, cx)
 }
 
-/// Копіювання виділеного у відрендереному Markdown: Ctrl+C і Ctrl+Insert, як
-/// у решті ZMC (контекст `Markdown` ставить сам `MarkdownElement`).
-/// Як перев'язати всі клавіші (keymap ZMC і keymap людини); ставить
-/// бінарник. Повертає попередження keymap людини (B-050).
+/// Як перечитати робочий keymap і перев'язати всі клавіші; ставить
+/// бінарник. Повертає попередження keymap (B-050); keymap, що не
+/// прочитався, старих прив'язок не знімає (SPEC key-place KP-3.2).
 pub struct KeymapReload(pub fn(&mut gpui::App) -> Vec<String>);
 
 impl gpui::Global for KeymapReload {}
 
-/// Клавіші меню файлового менеджера й редактора з keymap ZMC і keymap
-/// людини; ставить бінарник — меню перераховує їх після зміни keymap.
-pub struct MenuShortcuts(pub fn() -> [std::collections::HashMap<String, String>; 2]);
+/// Як передати метрики знакомісця редактору Zed (кегль, висота рядка);
+/// ставить бінарник — вікно кличе його, коли метрики перебудовано під новий
+/// масштаб екрана.
+pub struct EditorFont(pub fn(&TextMetrics, &mut gpui::App));
 
-impl gpui::Global for MenuShortcuts {}
+impl gpui::Global for EditorFont {}
 
-pub fn bind_markdown_keys(cx: &mut gpui::App) {
-    cx.bind_keys([
-        gpui::KeyBinding::new("ctrl-c", markdown::Copy, Some("Markdown")),
-        gpui::KeyBinding::new("ctrl-insert", markdown::Copy, Some("Markdown")),
-    ]);
+/// Дії пунктів меню редактора — для тесту реєстру бінарника: кожна має
+/// клас першого етапу з таблиці (AS-2.3).
+pub fn editor_menu_actions() -> Vec<Box<dyn gpui::Action>> {
+    McShell::editor_menus()
+        .into_iter()
+        .flat_map(|menu| menu.items)
+        .filter_map(|item| match item {
+            crate::menu::Item::Entry { action, .. } => Some(action),
+            crate::menu::Item::Separator => None,
+        })
+        .collect()
 }
 
 /// Висота одного рядка — потрібна бінарнику для мінімального розміру вікна.
+/// Найменше вікно (I-4.9): 80×24 знакомісця за метриками вікна — з його
+/// масштабом, бо знакомісце квантується до пристроєвих пікселів
+/// (window-min-size WM-1.1, R-70). Одне правило для відкриття вікна й
+/// для кожної зміни метрик.
+pub fn min_window_size(metrics: &TextMetrics) -> gpui::Size<Pixels> {
+    gpui::size(metrics.width_of(80), line_height(metrics) * 24.)
+}
+
 pub fn line_height(metrics: &TextMetrics) -> Pixels {
     metrics.line_height.max(px(1.))
 }
+

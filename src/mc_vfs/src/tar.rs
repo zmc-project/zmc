@@ -25,6 +25,9 @@ pub struct ArchiveEntry {
     /// Копіювання члена йде до нього одним проходом (codeReview261018
     /// R-30). `None` — каталог, якого в архіві явно нема.
     pub data: Option<usize>,
+    /// Спецфайл (FIFO, пристрій): тип і номер пристрою (`rdev`) — копія
+    /// відтворює його, а не кладе порожній звичайний файл (VO-5.3, R-234).
+    pub special: Option<(crate::FileType, u64)>,
 }
 
 impl ArchiveEntry {
@@ -308,6 +311,17 @@ impl Default for Limits {
     }
 }
 
+/// Ім'я запису архіву — шлях усередині архіву за I-21.3: порожні частини й
+/// `.` геть (`./a`, `a//b`, `a/./b`, `a/` → `a`, `a/b`). Інакше індекс дає
+/// каталог без імені чи `.`, і план копіювання приєднує його назад до того
+/// самого каталогу без кінця (R-99). Абсолютний шлях лишається абсолютним —
+/// його відкидає `is_safe_entry_path`.
+fn entry_path(name: &str) -> String {
+    let parts: Vec<&str> = name.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    let path = parts.join("/");
+    if name.starts_with('/') { format!("/{path}") } else { path }
+}
+
 /// Перевіряє ім'я запису: `..` і абсолютний шлях виводять за межі цілі
 /// (N-5.4, path traversal).
 pub fn is_safe_entry_path(path: &str) -> bool {
@@ -359,8 +373,7 @@ pub async fn read_index_with(
         let this = ordinal;
         ordinal += 1;
         let header = entry.header();
-        let path = entry_name(&entry.path_bytes());
-        let path = path.trim_start_matches("./").trim_end_matches('/').to_string();
+        let path = entry_path(&entry_name(&entry.path_bytes()));
         if path.is_empty() {
             continue;
         }
@@ -394,16 +407,27 @@ pub async fn read_index_with(
             continue;
         }
         let kind = header.entry_type();
-        let link = if kind.is_symlink() || kind.is_hard_link() {
-            entry
-                .link_name()
-                .ok()
-                .flatten()
-                .map(|l| l.to_string_lossy().trim_start_matches("./").trim_end_matches('/').to_string())
+        // Ціль — тим самим правилом, що ім'я запису: байти не в UTF-8 не стають
+        // U+FFFD (FL-1.4, R-396). Ціль жорсткого лінка — ім'я іншого запису,
+        // тож і нормалізується так само; ціль символьного — текст лінка.
+        let link = if kind.is_hard_link() {
+            entry.link_name_bytes().map(|l| entry_path(&entry_name(&l)))
+        } else if kind.is_symlink() {
+            entry.link_name_bytes().map(|l| entry_name(&l).trim_start_matches("./").trim_end_matches('/').to_string())
+        } else {
+            None
+        };
+        let special = if kind.is_fifo() {
+            Some((crate::FileType::Fifo, 0))
+        } else if kind.is_character_special() || kind.is_block_special() {
+            let device = |field: std::io::Result<Option<u32>>| u64::from(field.ok().flatten().unwrap_or(0));
+            let rdev = libc::makedev(device(header.device_major()) as u32, device(header.device_minor()) as u32);
+            Some((if kind.is_character_special() { crate::FileType::CharDev } else { crate::FileType::BlockDev }, rdev as u64))
         } else {
             None
         };
         out.push(ArchiveEntry {
+            special,
             size,
             mode: header.mode().unwrap_or(0o644),
             mtime: header.mtime().unwrap_or(0) as i64,
@@ -501,6 +525,7 @@ pub fn entries_in(index: &[ArchiveEntry], dir: &str) -> Vec<ArchiveEntry> {
                         hard_link: false,
                         is_symlink: false,
                         data: None,
+                        special: None,
                     });
                 }
             }
@@ -528,31 +553,9 @@ fn strip_prefix_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
     path.strip_prefix(dir)?.strip_prefix('/')
 }
 
-/// Ім'я запису архіву текстом. Байти не в UTF-8 стають знаками приватної
-/// області Unicode (U+F700 + байт), а не U+FFFD: два різні імена не
-/// збігаються, і витягування знаходить той самий запис (codeReview261006-1100
-/// WGF #46).
+/// Ім'я запису архіву текстом — `name::encode` (codeReview261006-1100 WGF #46).
 pub(crate) fn entry_name(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                out.push_str(text);
-                break;
-            }
-            Err(err) => {
-                let (good, bad) = rest.split_at(err.valid_up_to());
-                out.push_str(std::str::from_utf8(good).unwrap_or_default());
-                let skip = err.error_len().unwrap_or(bad.len()).max(1);
-                for byte in &bad[..skip] {
-                    out.push(char::from_u32(0xF700 + u32::from(*byte)).unwrap_or('?'));
-                }
-                rest = &bad[skip..];
-            }
-        }
-    }
-    out
+    crate::name::encode(bytes)
 }
 
 /// Номер запису архіву, який означає `inner` (codeReview261009 #5): ім'я
@@ -572,14 +575,14 @@ async fn locate(archive: &Path, inner: &str) -> crate::VfsResult<usize> {
         while let Some(entry) = entries.next().await {
             let entry = entry.map_err(protocol)?;
             let path = entry_name(&entry.path_bytes());
-            if path.trim_start_matches("./").trim_end_matches('/') == wanted {
+            if entry_path(&path) == wanted {
                 let link = entry
                     .header()
                     .entry_type()
                     .is_hard_link()
-                    .then(|| entry.link_name().ok().flatten())
+                    .then(|| entry.link_name_bytes())
                     .flatten()
-                    .map(|link| entry_name(link.to_string_lossy().as_bytes()).trim_start_matches("./").to_string());
+                    .map(|link| entry_path(&entry_name(&link)));
                 last = Some((index, link));
             }
             index += 1;
@@ -683,7 +686,7 @@ impl MemberStream {
 pub fn fuzz_tar_index(data: &[u8]) {
     let reader = futures::io::Cursor::new(data.to_vec());
     let tar = async_tar::Archive::new(reader);
-    let _ = futures::executor::block_on(async {
+    futures::executor::block_on(async {
         let limits = Limits::default();
         let mut entries = match tar.entries() {
             Ok(e) => e,
@@ -973,6 +976,12 @@ mod tests {
         assert!(!is_safe_entry_path("/абсолютний"));
         assert!(!is_safe_entry_path("під/../../назовні"));
         assert!(is_safe_entry_path("під/файл"));
+        // R-99: порожні частини й `.` — геть, `..` лишається для відмови.
+        assert_eq!(entry_path("./a//b/./c/"), "a/b/c");
+        assert_eq!(entry_path("a/./"), "a");
+        assert_eq!(entry_path("./"), "");
+        assert_eq!(entry_path("/a//b"), "/a/b");
+        assert!(!is_safe_entry_path(&entry_path("a/./../../b")));
     }
 
     #[test]

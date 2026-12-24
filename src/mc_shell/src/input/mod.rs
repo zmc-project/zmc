@@ -158,7 +158,7 @@ impl InputStack {
 /// Вид контексту keymap (OP-6.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextKind {
-    /// Режим із власними прив'язками: розділ у `default.keymap`.
+    /// Режим із власними прив'язками: розділ у keymap.
     Mode,
     /// Шар: Code, Shell, вікно.
     Layer,
@@ -260,6 +260,13 @@ impl McShell {
     /// вирішує він.
     pub(crate) fn render_front(&self, columns: usize, screen_rows: usize) -> Vec<AnyElement> {
         let mut front = Vec::new();
+        // Верхній шар бере мишу (O-1.1, RH-2.2): щит на весь екран під
+        // модалкою й меню — клік під ним нікуди не доходить, протягування —
+        // виділення вікна. Заглушка очікування сама не малюється, а щит під
+        // нею є.
+        if !self.modals.is_empty() || self.menubar.is_open() {
+            front.push(div().absolute().top_0().left_0().size_full().occlude().child(mc_widget::screen::record_window_drag()).into_any_element());
+        }
         if !self.modals.is_empty() {
             front.push(self.render_modal(columns, screen_rows, crate::modal::Layer::Top));
         }
@@ -282,6 +289,15 @@ impl McShell {
         }
     }
 
+    /// Шар, що бере клавіші, — для журналу ходів (P-4.4a): діалог — своїм
+    /// контекстом keymap.
+    pub(crate) fn move_place(&self) -> String {
+        match self.input_layer().top() {
+            InputLayer::Modal => format!("dialog {}", self.modals.top_dialog().map_or("?", |dialog| dialog.journal_name())),
+            layer => format!("{layer:?}"),
+        }
+    }
+
     /// Code layer показує панелі.
     pub(crate) fn code_on_panels(&self) -> bool {
         self.code_layer() == InputLayer::Panels
@@ -289,10 +305,16 @@ impl McShell {
 
     /// Шари введення згори вниз — єдине місце, де це вирішується.
     pub(crate) fn input_layer(&self) -> InputStack {
+        self.input_stack(self.menubar.is_open(), !self.modals.is_empty())
+    }
+
+    /// Стек шарів; `menu` і `modal` — чи враховувати меню й модалку над
+    /// екраном.
+    fn input_stack(&self, menu: bool, modal: bool) -> InputStack {
         let screen = self.code_layer();
         InputStack::build(
-            self.menubar.is_open(),
-            !self.modals.is_empty(),
+            menu,
+            modal,
             // Terminal, якому належить ввід: на весь екран чи в strip з
             // командою (ST-7.1).
             self.session.shell.input_terminal(),
@@ -312,7 +334,25 @@ impl McShell {
     /// найглибшого. Code чи Shell — лише без меню й діалогу (і вікна
     /// операції): тоді клавіші переходу в діалоги не протікають.
     pub(crate) fn input_context(&self) -> (Option<&'static str>, Vec<String>) {
-        let layer = self.input_layer();
+        self.stack_context(&self.input_layer())
+    }
+
+    /// Місце keymap, де зараз вікно (SPEC key-place KP-1.1): той самий стек, з
+    /// якого `render` ставить `key_context`.
+    pub(crate) fn key_place(&self) -> crate::keyplace::Place {
+        let (layer, chain) = self.input_context();
+        crate::keyplace::Place::new(layer, &chain)
+    }
+
+    /// Місце екрана без меню й діалогу над ним (KP-1.1): туди йде команда
+    /// пункту меню, про нього кажуть повідомлення.
+    pub(crate) fn screen_place(&self) -> crate::keyplace::Place {
+        let (layer, chain) = self.stack_context(&self.input_stack(false, false));
+        crate::keyplace::Place::new(layer, &chain)
+    }
+
+    /// Контексти keymap стека шарів `layer`.
+    fn stack_context(&self, layer: &InputStack) -> (Option<&'static str>, Vec<String>) {
         let mode = match layer.top() {
             InputLayer::Menu => gpui_context(ctx("menu")).to_string(),
             // Діалог на базі — `dialog` і власне ім'я поверх (DB-2.1): клавіші бази
@@ -326,9 +366,9 @@ impl McShell {
             // Швидкий пошук — найглибший: поки він іде, літери його, а будь-яка
             // команда панелі закінчує пошук і виконується, як
             // `panel_execute_cmd` MC (`panel.c:3533`).
-            _ => return (Self::screen_context(&layer, self.session.shell.input_terminal().is_some()), Self::screen_chain(&layer)),
+            _ => return (Self::screen_context(layer, self.session.shell.input_terminal().is_some()), Self::screen_chain(layer)),
         };
-        (Self::screen_context(&layer, self.session.shell.input_terminal().is_some()), vec![mode])
+        (Self::screen_context(layer, self.session.shell.input_terminal().is_some()), vec![mode])
     }
 
     /// Вузли від режиму екрана до найглибшого шару над ним, коли над екраном
@@ -394,12 +434,13 @@ impl McShell {
 mod tests {
     use super::*;
 
-    /// Розділи `default.keymap`, крім розділу диктування (він — дія для
-    /// всіх контекстів, а не розділ режиму).
+    /// Розділи keymap `legacy`, крім шпаргалки `[hints]` і розділу диктування (він — дія для всіх
+    /// контекстів, а не розділ режиму).
     fn sections() -> Vec<Vec<String>> {
-        include_str!("../../../zmc/assets/default.keymap")
+        include_str!("../../../zmc/assets/keymaps/legacy.keymap")
             .lines()
             .filter_map(|line| line.trim().strip_prefix('[')?.strip_suffix(']').map(str::to_string))
+            .filter(|section| section != "hints" && section != "input")
             .map(|section| section.split("||").map(|part| part.trim().to_string()).collect::<Vec<_>>())
             .filter(|parts| parts.len() < 10)
             .collect()
@@ -508,7 +549,7 @@ mod tests {
         assert_eq!(layer.strip_rows(room.code, room.rows), 3, "рядок спокою під виводом Run");
     }
 
-    /// OP-6.5: кожен контекст `default.keymap` є в таблиці, і кожен режим
+    /// OP-6.5: кожен контекст keymap є в таблиці, і кожен режим
     /// таблиці має розділ.
     #[test]
     fn keymap_knows_contexts() {
@@ -517,7 +558,7 @@ mod tests {
             assert!(KEY_CONTEXTS.iter().any(|known| known.name == part), "розділ [{part}] не в KEY_CONTEXTS");
         }
         for known in KEY_CONTEXTS.iter().filter(|known| known.kind == ContextKind::Mode) {
-            assert!(sections.iter().flatten().any(|part| part == known.name), "режим {} без розділу в default.keymap", known.name);
+            assert!(sections.iter().flatten().any(|part| part == known.name), "режим {} без розділу в keymap", known.name);
         }
     }
 }

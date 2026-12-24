@@ -1,8 +1,8 @@
-//! Діалоги з полями вводу (bigjob entities EN-12): Make directory, Quick cd,
+//! Діалоги з полями вводу (bigjob entities EN-12): Make directory,
 //! Goto переглядача, Link і Symbolic link, маска позначення й фільтра.
 
 use super::*;
-use crate::dialog::{Dialog, DialogCx, DialogEnd, DialogKey, DialogView, Place, RenderCx, dialog_any};
+use crate::dialog::{Dialog, DialogCx, DialogEnd, DialogView, Place, RenderCx, dialog_any};
 use crate::dialog_base::{Widget, WidgetId};
 use crate::input_dialog::{CANCEL, FIELD, OK, field_body, field_widgets};
 use crate::modal::input_dialog_width;
@@ -40,63 +40,15 @@ impl Dialog for MakeDirDialog {
         if end != DialogEnd::Done || name.is_empty() {
             return;
         }
-        // `~`, `$ЗМІННІ` і абсолютний шлях — як у MC (`cmd.c:760`), а не
-        // каталог з іменем `~` (codeReview261006 #27).
+        // `~` і абсолютний шлях — як у MC (`mkdir_cmd`, `input_expand_dialog`
+        // розгортає тильду), а не каталог з іменем `~` (codeReview261006
+        // #27); `$ЗМІННІ` — понад MC, тим самим правилом, що й `cd` у Prompt
+        // (RE-4.1, §26.1).
         match shell.resolve_in_panel(&name, shell.active, crate::paths::Absolute::Local) {
             Ok(dir) => shell.make_dir_vfs(dir, name, cx),
             Err(bad) => {
                 shell.modals.error(bad.to_string());
             }
-        }
-    }
-
-    dialog_any!();
-}
-
-/// Швидкий cd (F-2.11): той самий `cd`, що в Prompt — `-` попередній
-/// каталог панелі, адреса — сервер, відносний — від панелі.
-pub(crate) struct CdQuickDialog {
-    pub input: Input,
-}
-
-impl Dialog for CdQuickDialog {
-    fn widgets(&self) -> Vec<Widget> {
-        field_widgets()
-    }
-
-    fn field(&mut self, id: WidgetId) -> Option<&mut Input> {
-        (id == FIELD).then_some(&mut self.input)
-    }
-
-    fn fields(&self) -> Vec<&Input> {
-        vec![&self.input]
-    }
-
-    fn render(&self, rcx: &RenderCx) -> DialogView {
-        let theme = rcx.theme(false);
-        let width = input_dialog_width("cd", rcx.columns).min(rcx.columns.saturating_sub(6)).max(20);
-        DialogView::new("Quick cd", width, field_body(rcx, "cd", &self.input, width, &theme))
-    }
-
-    fn action(&mut self, action: &dyn gpui::Action, cx: &mut DialogCx) -> DialogKey {
-        if action.as_any().is::<DialogNext>() && cx.focus() == Some(FIELD) {
-            let text = self.input.value().to_string();
-            if text.trim().is_empty() {
-                return DialogKey::Pass;
-            }
-            let cursor = self.input.cursor();
-            let ticket = cx.ticket;
-            cx.after(move |shell, window, cx| {
-                shell.complete_cd_field(ticket, text, cursor, window, cx);
-            });
-            return DialogKey::Taken;
-        }
-        DialogKey::Pass
-    }
-
-    fn finish(self: Box<Self>, end: DialogEnd, shell: &mut McShell, _: &mut Window, cx: &mut Context<McShell>) {
-        if end == DialogEnd::Done {
-            shell.cd_to(self.input.value().trim(), cx);
         }
     }
 
@@ -138,55 +90,86 @@ impl Dialog for GotoDialog {
         DialogView::new("Goto", width, body)
     }
 
-    fn finish(self: Box<Self>, end: DialogEnd, shell: &mut McShell, _: &mut Window, cx: &mut Context<McShell>) {
-        if end != DialogEnd::Done || shell.active_text_viewer().is_none() {
+    fn finish(self: Box<Self>, end: DialogEnd, shell: &mut McShell, window: &mut Window, cx: &mut Context<McShell>) {
+        if end != DialogEnd::Done {
             return;
         }
-        match crate::goto::viewer(self.input.value()) {
-            Some(crate::goto::Goto::Percent(value)) => shell.viewer_step(move |viewer| viewer.goto_percent(value), cx),
-            Some(crate::goto::Goto::Offset(value)) => shell.viewer_step(move |viewer| viewer.goto_offset(value), cx),
-            Some(crate::goto::Goto::Line(value)) => shell.viewer_goto_line(value, cx),
-            Some(crate::goto::Goto::FromEnd(_)) | None => {}
+        // Непрочитне чи від'ємне значення — «Invalid value», як
+        // `mcview_execute_cmd` (`actions_cmd.c:418`, R-156); порожнє поле MC
+        // пропускає мовчки.
+        let text = self.input.value();
+        if !text.trim().is_empty() && matches!(crate::goto::viewer(text), None | Some(crate::goto::Goto::FromEnd(_))) {
+            shell.modals.warning("Invalid value");
+            cx.notify();
+            return;
+        }
+        if let Some(goto) = crate::goto::viewer(self.input.value()) {
+            shell.trail_leave(window, cx);
+            shell.viewer_goto(goto, window, cx);
         }
     }
 
     dialog_any!();
 }
 
-/// Створення посилання (F-3.21): жорстке — `input_expand_dialog` «Link»,
-/// символьне — `symlink_box` «Symbolic link» (`boxes.c:1164`).
+/// Створення посилання (F-3.21, B-211, DR-519): один діалог на три різновиди —
+/// `symlink_box` MC (`boxes.c:1164`) з перемикачем absolute / relative / hard.
+/// Один файл — поле «на що вказує» і ім'я посилання; кілька позначених —
+/// каталог цілі, як у F5, імена ті самі.
 pub(crate) struct MakeLinkDialog {
     pub kind: LinkKind,
-    /// Ім'я файлу в активній панелі.
+    /// Ім'я файлу в активній панелі чи «N files» — для показу.
     pub name: String,
-    /// Існуючий файл, на який вкаже посилання (лише символьні).
+    /// Що посилається: шляхи записів, а не імена для показу (PF-5.1, R-80).
+    pub sources: Vec<mc_vfs::VfsPath>,
+    /// Заповнення поля «на що вказує» для одного файла: повний шлях і
+    /// відносний від каталогу іншої панелі; перемикач бере одне з них.
+    pub absolute: String,
+    pub relative: String,
+    /// На що вкаже символьне посилання (лише один файл).
     pub existing: Input,
-    /// Ім'я нового посилання.
+    /// Ім'я нового посилання; для кількох — каталог.
     pub target: Input,
 }
 
-/// Віджети Link і Symbolic link.
+/// Віджети Link.
 const LINK_EXISTING: WidgetId = 0;
 const LINK_TARGET: WidgetId = 1;
-const LINK_OK: WidgetId = 2;
-const LINK_CANCEL: WidgetId = 3;
+const LINK_KIND: WidgetId = 2;
+const LINK_OK: WidgetId = 3;
+const LINK_CANCEL: WidgetId = 4;
+/// Пункти перемикача в порядку `LinkKind`.
+const LINK_KINDS: [&str; 3] = ["&Absolute", "&Relative", "&Hard"];
+
+fn kind_item(kind: LinkKind) -> usize {
+    match kind {
+        LinkKind::Symbolic => 0,
+        LinkKind::SymbolicRelative => 1,
+        LinkKind::Hard => 2,
+    }
+}
 
 impl MakeLinkDialog {
-    fn hard_label(&self) -> String {
-        // `do_link`: `Link %s to:` з іменем, обрізаним до 46 (`str_trunc`).
-        format!("Link {} to:", mc_text::truncate_middle(&self.name, 46))
+    fn single(&self) -> bool {
+        self.sources.len() == 1
     }
 }
 
 impl Dialog for MakeLinkDialog {
-    /// Жорстке — одне поле нового посилання; символьне — ще й поле файла, на
-    /// який воно вкаже, першим.
+    /// Один файл — поле файла, на який вкаже посилання (для жорсткого — лише
+    /// показ: жорстке вказує на сам файл, а не на шлях), і поле імені; кілька —
+    /// поле каталогу. Далі перемикач і OK / Cancel.
     fn widgets(&self) -> Vec<Widget> {
         let mut widgets = Vec::new();
-        if self.kind != LinkKind::Hard {
-            widgets.push(Widget::field(LINK_EXISTING));
+        if self.single() {
+            widgets.push(Widget::field(LINK_EXISTING).enabled(self.kind != LinkKind::Hard));
         }
-        widgets.extend([Widget::field(LINK_TARGET), Widget::button(LINK_OK, "&OK").default(), Widget::button(LINK_CANCEL, "&Cancel").cancel()]);
+        widgets.extend([
+            Widget::field(LINK_TARGET),
+            Widget::radio(LINK_KIND, LINK_KINDS, kind_item(self.kind)),
+            Widget::button(LINK_OK, "&OK").default(),
+            Widget::button(LINK_CANCEL, "&Cancel").cancel(),
+        ]);
         widgets
     }
 
@@ -198,46 +181,68 @@ impl Dialog for MakeLinkDialog {
         }
     }
 
+    /// Перемикач заповнює поле «на що вказує» наново, як окремий вхід MC
+    /// (Ctl-x s чи Ctl-x v) дав би своє заповнення.
+    fn chosen(&mut self, id: WidgetId, item: usize, _: &mut DialogCx) {
+        if id != LINK_KIND {
+            return;
+        }
+        self.kind = match item {
+            1 => LinkKind::SymbolicRelative,
+            2 => LinkKind::Hard,
+            _ => LinkKind::Symbolic,
+        };
+        let text = if self.kind == LinkKind::SymbolicRelative { self.relative.clone() } else { self.absolute.clone() };
+        self.existing.set_value(&text);
+    }
+
+    /// Поле «на що вказує» жорсткого посилання — лише показ: в історію не
+    /// пишеться (R-217).
     fn fields(&self) -> Vec<&Input> {
-        vec![&self.existing, &self.target]
+        if self.single() && self.kind != LinkKind::Hard { vec![&self.existing, &self.target] } else { vec![&self.target] }
     }
 
     fn render(&self, rcx: &RenderCx) -> DialogView {
         let theme = rcx.theme(false);
         let m = rcx.metrics();
-        if self.kind == LinkKind::Hard {
-            let label = self.hard_label();
-            let width = input_dialog_width(&label, rcx.columns).min(rcx.columns.saturating_sub(6)).max(20);
-            let body = div()
-                .flex()
-                .flex_col()
-                .child(rcx.text(pad_right(&label, width), theme.dialog, Some(width)))
-                .child(rcx.field(LINK_TARGET, &self.target, width, &theme))
-                .child(separator(width, theme.dialog, m))
-                .child(rcx.button_row(&[LINK_OK, LINK_CANCEL], width, &theme))
-                .into_any_element();
-            return DialogView::new("Link", width, body);
-        }
         // `symlink_box`: два поля з підписами над ними, між ними порожній
         // рядок (`QUICK_SEPARATOR (FALSE)`), лінія й OK/Cancel; `r.cols = 64`.
         let width = (64 - 6usize).min(rcx.columns.saturating_sub(6)).max(20);
-        let body = div()
-            .flex()
-            .flex_col()
-            .child(rcx.text(pad_right("Existing filename (filename symlink will point to):", width), theme.dialog, Some(width)))
-            .child(rcx.field(LINK_EXISTING, &self.existing, width, &theme))
-            .child(rcx.text(" ".repeat(width), theme.dialog, Some(width)))
-            .child(rcx.text(pad_right("Symbolic link filename:", width), theme.dialog, Some(width)))
-            .child(rcx.field(LINK_TARGET, &self.target, width, &theme))
+        let line = |text: &str| rcx.text(pad_right(text, width), theme.dialog, Some(width));
+        let mut body = div().flex().flex_col();
+        if self.single() {
+            body = body
+                .child(line("Existing filename (filename symlink will point to):"))
+                .child(rcx.field(LINK_EXISTING, &self.existing, width, &theme))
+                .child(line(""))
+                // Підпис поля імені — як у MC для свого різновиду: `symlink_box`
+                // і «Link %s to:» `do_link`.
+                .child(line(&if self.kind == LinkKind::Hard { format!("Link {} to:", mc_text::truncate_middle(&self.name, 46)) } else { "Symbolic link filename:".to_string() }))
+                .child(rcx.field(LINK_TARGET, &self.target, width, &theme));
+        } else {
+            // Як «Copy %d files to:» F5.
+            body = body.child(line(&format!("Link {} to:", self.name))).child(rcx.field(LINK_TARGET, &self.target, width, &theme));
+        }
+        let third = width / 3;
+        let kinds = div().flex().child(rcx.radio_item(LINK_KIND, 0, third, &theme)).child(rcx.radio_item(LINK_KIND, 1, third, &theme)).child(rcx.radio_item(LINK_KIND, 2, width - 2 * third, &theme));
+        let body = body
+            .child(line(""))
+            .child(kinds)
             .child(separator(width, theme.dialog, m))
             .child(rcx.button_row(&[LINK_OK, LINK_CANCEL], width, &theme))
             .into_any_element();
-        DialogView::new("Symbolic link", width, body)
+        DialogView::new("Link", width, body)
     }
 
     fn finish(self: Box<Self>, end: DialogEnd, shell: &mut McShell, _: &mut Window, cx: &mut Context<McShell>) {
-        if end == DialogEnd::Done {
-            shell.make_link(self.kind, &self.name, self.existing.value(), self.target.value(), cx);
+        if end != DialogEnd::Done {
+            return;
+        }
+        if self.single() {
+            shell.make_link(self.kind, self.sources[0].clone(), self.existing.value(), self.target.value(), cx);
+        } else {
+            let target = self.target.value().to_string();
+            shell.make_links(self.kind, self.sources, &target, cx);
         }
     }
 

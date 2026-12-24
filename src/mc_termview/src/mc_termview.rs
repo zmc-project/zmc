@@ -271,13 +271,3 @@ fn paint_text(
         rect(x0, device(baseline - metrics.font_size * 0.3), x1 - x0);
     }
 }
-
-/// Клавіші вставки, як у gnome-terminal: Shift+Insert і Ctrl+Shift+V.
-pub fn is_paste_key(keystroke: &gpui::Keystroke) -> bool {
-    let m = &keystroke.modifiers;
-    match keystroke.key.as_str() {
-        "insert" => m.shift && !m.control && !m.alt && !m.platform,
-        "v" => m.control && m.shift && !m.alt && !m.platform,
-        _ => false,
-    }
-}

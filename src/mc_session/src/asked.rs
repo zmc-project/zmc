@@ -5,9 +5,11 @@
 //! затягнувся.
 //!
 //! Кожен запит `mc_session` іде через [`Ask`] (прямий `send` заборонено в
-//! `clippy.toml`), і там вирішується, чи стає він на облік:
+//! `clippy.toml`): запит іде в мить виклику, а викликач отримує [`Reply`] —
+//! відповідь на запит, який уже пішов (bigjob call-order CO-1). Там же
+//! вирішується, чи стає запит на облік:
 //! - [`Ask::ask`] — відповіді чекають: на облік до відповіді чи до відмови від
-//!   неї (майбутнє кинуто);
+//!   неї (відповідь кинуто);
 //! - [`Ask::long`] — відповідь за задумом довга (кінець команди, обхід
 //!   дерева, черга мосту, ввід програмі): її тривалість — робота, а не
 //!   затримка хоста; поза обліком;
@@ -20,7 +22,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use capnp::capability::{Promise, Request, Response, StreamingRequest};
+use capnp::capability::{Request, Response, StreamingRequest};
 use capnp::traits::{Owned, Pipelined};
 
 #[derive(Default)]
@@ -56,13 +58,13 @@ pub fn watch() -> futures::channel::mpsc::UnboundedReceiver<()> {
 }
 
 /// Майбутнє відповіді на обліку: знімається, коли готове чи кинуте.
-pub struct Asked<F> {
+struct Asked<F> {
     id: Option<u64>,
     inner: Pin<Box<F>>,
 }
 
 /// Майбутнє — на облік (його вже послано: відлік — з цієї миті).
-pub(crate) fn asked<F: Future>(inner: F) -> Asked<F> {
+fn asked<F: Future>(inner: F) -> Asked<F> {
     let id = BOOK.with(|book| {
         let mut book = book.borrow_mut();
         book.next += 1;
@@ -108,14 +110,65 @@ impl<F> Drop for Asked<F> {
     }
 }
 
-type Answer<R> = Promise<Response<R>, capnp::Error>;
+/// Відповідь на запит, який уже пішов до Opsbox (bigjob call-order CO-1.1,
+/// DR-486). Створюють її лише `Ask` і `AskStream` цього модуля, і лише
+/// відіславши запит: конструктора з довільного майбутнього нема, тож
+/// «збудував запит і послав потім» не компілюється. Порядок, у якому
+/// викликач отримав `Reply`, — порядок, у якому запити пішли.
+#[must_use = "запит уже пішов; кинута відповідь скасовує виклик у Opsbox"]
+pub struct Reply<T>(futures::future::LocalBoxFuture<'static, T>);
 
-/// Як запит іде до Opsbox і чи стає на облік (див. модуль).
+impl<T: 'static> Reply<T> {
+    /// Запит відіслано — відповідь з читачем.
+    fn sent<F: Future + 'static>(answer: F, read: impl FnOnce(F::Output) -> T + 'static) -> Self {
+        Self(Box::pin(async move { read(answer.await) }))
+    }
+
+    /// Відповідь відома без запиту: ворота зачинено, з'єднання нема.
+    pub(crate) fn ready(value: T) -> Self {
+        Self(Box::pin(std::future::ready(value)))
+    }
+
+    /// Прочитати відповідь інакше.
+    pub fn map<U: 'static>(self, map: impl FnOnce(T) -> U + 'static) -> Reply<U> {
+        Reply(Box::pin(async move { map(self.0.await) }))
+    }
+
+    /// Продовження після відповіді: запит, що залежить від першого, іде
+    /// звідси, звичайною функцією.
+    pub fn then<U: 'static, F: Future<Output = U> + 'static>(self, then: impl FnOnce(T) -> F + 'static) -> Reply<U> {
+        Reply(Box::pin(async move { then(self.0.await).await }))
+    }
+
+    /// Відповіді кількох запитів, у порядку запитів.
+    pub fn all(replies: Vec<Reply<T>>) -> Reply<Vec<T>> {
+        Reply(Box::pin(futures::future::join_all(replies)))
+    }
+
+    /// Дві відповіді разом (конвеєр).
+    pub fn join<U: 'static>(self, other: Reply<U>) -> Reply<(T, U)> {
+        Reply(Box::pin(async move { futures::join!(self.0, other.0) }))
+    }
+}
+
+impl<T> Future for Reply<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+/// Відповідь Cap'n Proto на запит.
+pub(crate) type Answer<R> = capnp::Result<Response<R>>;
+
+/// Як запит іде до Opsbox і чи стає на облік (див. модуль). Кожен метод
+/// шле запит одразу й повертає `Reply` з читачем відповіді (CO-1.2).
 pub(crate) trait Ask<R: Pipelined + Owned + 'static> {
-    fn ask(self) -> Asked<Answer<R>>;
-    fn long(self) -> Answer<R>;
+    fn ask<T: 'static>(self, read: impl FnOnce(Answer<R>) -> T + 'static) -> Reply<T>;
+    fn long<T: 'static>(self, read: impl FnOnce(Answer<R>) -> T + 'static) -> Reply<T>;
     fn pipe(self) -> R::Pipeline;
-    fn ask_with(self) -> (R::Pipeline, Asked<Answer<R>>);
+    fn ask_with<T: 'static>(self, read: impl FnOnce(Answer<R>) -> T + 'static) -> (R::Pipeline, Reply<T>);
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -123,21 +176,21 @@ impl<P: Owned, R: Pipelined + Owned + 'static + Unpin> Ask<R> for Request<P, R>
 where
     R::Pipeline: capnp::capability::FromTypelessPipeline,
 {
-    fn ask(self) -> Asked<Answer<R>> {
-        asked(self.send().promise)
+    fn ask<T: 'static>(self, read: impl FnOnce(Answer<R>) -> T + 'static) -> Reply<T> {
+        Reply::sent(asked(self.send().promise), read)
     }
 
-    fn long(self) -> Answer<R> {
-        self.send().promise
+    fn long<T: 'static>(self, read: impl FnOnce(Answer<R>) -> T + 'static) -> Reply<T> {
+        Reply::sent(self.send().promise, read)
     }
 
     fn pipe(self) -> R::Pipeline {
         self.send().pipeline
     }
 
-    fn ask_with(self) -> (R::Pipeline, Asked<Answer<R>>) {
+    fn ask_with<T: 'static>(self, read: impl FnOnce(Answer<R>) -> T + 'static) -> (R::Pipeline, Reply<T>) {
         let sent = self.send();
-        (sent.pipeline, asked(sent.promise))
+        (sent.pipeline, Reply::sent(asked(sent.promise), read))
     }
 }
 
@@ -145,19 +198,19 @@ where
 /// його забрав.
 pub(crate) trait AskStream {
     /// Шматок файла: хост, що не забирає, — затримка хоста.
-    fn ask(self) -> Asked<Promise<(), capnp::Error>>;
+    fn ask<T: 'static>(self, read: impl FnOnce(capnp::Result<()>) -> T + 'static) -> Reply<T>;
     /// Ввід програмі: програма, що не читає, — її справа, не хоста.
-    fn long(self) -> Promise<(), capnp::Error>;
+    fn long<T: 'static>(self, read: impl FnOnce(capnp::Result<()>) -> T + 'static) -> Reply<T>;
 }
 
 #[allow(clippy::disallowed_methods)]
 impl<P: Owned> AskStream for StreamingRequest<P> {
-    fn ask(self) -> Asked<Promise<(), capnp::Error>> {
-        asked(self.send())
+    fn ask<T: 'static>(self, read: impl FnOnce(capnp::Result<()>) -> T + 'static) -> Reply<T> {
+        Reply::sent(asked(self.send()), read)
     }
 
-    fn long(self) -> Promise<(), capnp::Error> {
-        self.send()
+    fn long<T: 'static>(self, read: impl FnOnce(capnp::Result<()>) -> T + 'static) -> Reply<T> {
+        Reply::sent(self.send(), read)
     }
 }
 

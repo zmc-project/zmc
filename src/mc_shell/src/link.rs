@@ -3,6 +3,7 @@
 //! факти хоста й бере сесію; усе, що потребує хоста, іде викликами цієї
 //! сесії.
 
+use mc_vfs::ssh::{Question, Questions};
 use std::rc::Rc;
 
 use mc_session::{CampLink, Take, TakeError, TakeKind, Taken};
@@ -19,8 +20,9 @@ pub(crate) enum LinkState {
     /// Вікно бере сесію `how`: чекає валізи, з'єднання чи відповіді табору.
     Connecting { how: Take },
     /// У таборі є покинуті сесії валізи: людину питають, з'єднання чекає
-    /// (S-4.2).
-    Offering { camp: Rc<CampLink> },
+    /// (S-4.2). З'єднання впало, поки питали, — `camp` нема, а питання
+    /// лишається: відповідь піде новим з'єднанням (SC-6.2).
+    Offering { camp: Option<Rc<CampLink>> },
     /// Сесію взято.
     Held { camp: Rc<CampLink>, id: u64 },
     /// З'єднання впало: сесію беруть знову чи питають людину.
@@ -44,7 +46,8 @@ impl LinkState {
     /// Табір на живому з'єднанні.
     pub(crate) fn camp(&self) -> Option<Rc<CampLink>> {
         match self {
-            LinkState::Held { camp, .. } | LinkState::Offering { camp } => Some(camp.clone()),
+            LinkState::Held { camp, .. } => Some(camp.clone()),
+            LinkState::Offering { camp } => camp.clone(),
             _ => None,
         }
     }
@@ -86,14 +89,22 @@ struct LinkCache {
 /// нею; скидання сесії його не чіпає.
 #[derive(Default)]
 pub(crate) struct Pending {
-    /// Каталоги панелей, які Move camp везе в новий табір.
-    dirs: Option<[mc_vfs::VfsPath; 2]>,
+    /// Каталоги панелей, які Move camp везе в новий табір; `None` на місці
+    /// каталогу — домівка нового хоста.
+    dirs: Option<[Option<mc_vfs::VfsPath>; 2]>,
 }
 
 impl Pending {
-    /// Move camp: каталоги панелей — у новий табір.
-    pub(crate) fn dirs(dirs: [mc_vfs::VfsPath; 2]) -> Self {
-        Self { dirs: Some(dirs) }
+    /// Каталоги панелей — у новий табір. Будує лише `carry_panels`: чи
+    /// панелі в місці валізи вікна, знає прив'язка (WB-1.3).
+    fn dirs(dirs: [mc_vfs::VfsPath; 2]) -> Self {
+        Self { dirs: Some(dirs.map(Some)) }
+    }
+
+    /// Те саме для Move camp у табір `camp` (P-13.3): каталоги — як їх видно
+    /// звідти.
+    pub(crate) fn moved_to(self, camp: &crate::camp::Camp) -> Self {
+        Self { dirs: self.dirs.map(|dirs| dirs.map(|dir| dir.and_then(|dir| camp.carried(&dir)))) }
     }
 }
 
@@ -119,14 +130,22 @@ pub(crate) struct SessionLink {
     reconnect: Reconnect,
     /// «The session is lost»: його знімає вхід у новий табір (TS-10.2).
     lost: Option<crate::modals::Ticket>,
-    /// Сесії нема й не буде: Opsbox помер разом із нею. Питання «Open a new
-    /// session?» повертається на першу ж дію, що потребує сесії, — вікно не
-    /// лишається без сесії й без виходу, хоч би людина скасувала вихід.
-    gone: bool,
-    /// Чому сесії нема: перший рядок питання «Open a new session?» (PT-5.4).
-    gone_why: &'static str,
+    /// Сесії нема й не буде без людини — чому (перший рядок питання «Open a
+    /// new session?», PT-5.4): Opsbox помер разом із нею, перше з'єднання не
+    /// вдалося, відмова версії, сесію підхопило інше вікно (CE-5.1, DR-463).
+    /// Валіза, що не відкрилась на старті, сюди не веде: вікно відкриває
+    /// локальний табір без валізи (WB-2.3). Питання повертається на першу ж дію,
+    /// що потребує сесії, — вікно не лишається без сесії й без виходу.
+    gone: Option<String>,
+    /// Питання вже ставилось: після скасованого виходу — знову, щойно екран
+    /// вільний. Причину, показану повідомленням, питання не наздоганяє.
+    gone_asked: bool,
     cache: LinkCache,
     pending: Pending,
+    /// Людина вже відповіла на список покинутих сесій, а з'єднання, що
+    /// питало, впало: нове з'єднання бере нову сесію без повторного
+    /// питання (SC-6.2, R-59).
+    offer_answered: bool,
     /// Покоління зв'язку (перепідключення) — адресат `Target::Link`.
     generation: u64,
     /// Подання фактів хоста сесії для панелей (EN-8.1): будується з фактів
@@ -168,22 +187,28 @@ impl SessionLink {
     /// Табір, що питає про покинуті сесії.
     pub(crate) fn offering_camp(&self) -> Option<Rc<CampLink>> {
         match &self.state {
-            LinkState::Offering { camp } => Some(camp.clone()),
+            LinkState::Offering { camp } => camp.clone(),
             _ => None,
         }
     }
 
     /// З'єднання чекає відповіді людини про покинуті сесії (S-4.2).
     pub(crate) fn offer(&mut self, camp: Rc<CampLink>) {
-        self.state = LinkState::Offering { camp };
+        self.state = LinkState::Offering { camp: Some(camp) };
     }
 
     /// Відповідь про покинуті сесії: з'єднання, що питало, чи вже жодного.
     /// Інший стан лишається як є (`None`).
+    /// Нове з'єднання після відповіді на список, даної на мертвому: питання
+    /// вже було (SC-6.2, R-59).
+    pub(crate) fn mark_offer_answered(&mut self) {
+        self.offer_answered = true;
+    }
+
     pub(crate) fn take_offer(&mut self) -> Option<Waiting> {
         match std::mem::take(&mut self.state) {
-            LinkState::Offering { camp } => Some(Waiting::Offered(camp)),
-            LinkState::Lost => Some(Waiting::Lost),
+            LinkState::Offering { camp: Some(camp) } => Some(Waiting::Offered(camp)),
+            LinkState::Offering { camp: None } | LinkState::Lost => Some(Waiting::Lost),
             other => {
                 self.state = other;
                 None
@@ -196,9 +221,22 @@ impl SessionLink {
         self.state = LinkState::None;
     }
 
-    /// Сесії нема й не буде (Opsbox помер разом із нею).
+    /// Сесії нема й не буде без людини (CE-5.1).
     pub(crate) fn gone(&self) -> bool {
-        self.gone
+        self.gone.is_some()
+    }
+
+    /// Чому сесії нема — текстом, де помилка йде в текст (відповідь
+    /// `zmc-cmd`, читання каталогу, SO-1.4): причина, коли сесії не буде, інакше
+    /// «The session is not ready yet» (CE-5.1).
+    pub(crate) fn absent_text(&self) -> String {
+        self.gone.clone().unwrap_or_else(|| NOT_READY.to_string())
+    }
+
+    /// Сесії не буде, і питання про нову вже ставилось: його повторює
+    /// вільний екран (вихід після «No» скасовано).
+    pub(crate) fn gone_asked(&self) -> bool {
+        self.gone.is_some() && self.gone_asked
     }
 
     /// «The session is lost» на екрані.
@@ -248,7 +286,7 @@ impl SessionLink {
     }
 
     /// Каталоги, які Move camp привіз у цю сесію.
-    pub(crate) fn take_pending_dirs(&mut self) -> Option<[mc_vfs::VfsPath; 2]> {
+    pub(crate) fn take_pending_dirs(&mut self) -> Option<[Option<mc_vfs::VfsPath>; 2]> {
         self.pending.dirs.take()
     }
 
@@ -284,13 +322,23 @@ pub(crate) enum Leave {
 }
 
 impl McShell {
+    /// Що переїзд несе в нову сесію (Move camp, «Open a new session?»):
+    /// каталоги панелей, коли вони в місці валізи вікна (WB-1.3, R-30).
+    pub(crate) fn carry_panels(&self) -> Pending {
+        if !self.binding.carries_place() {
+            return Pending::default();
+        }
+        Pending::dirs([Side::Left, Side::Right].map(|side| self.list(side).cwd.clone()))
+    }
+
     /// Вхід у новий табір (TS-10.2) — один крок для першого запуску,
     /// Switch, Move, підхоплення й «The session is lost → Yes»: зняти
     /// очікування й «The session is lost», відпустити стару сесію, скинути
     /// стан сесії, замінити табір і валізу цілком і взяти сесію.
     pub(crate) fn enter_camp(&mut self, destination: Destination, leave: Leave, cx: &mut Context<Self>) {
         self.reconnect_done(cx);
-        self.link.gone = false;
+        self.link.gone = None;
+        self.link.gone_asked = false;
         if let Some(lost) = self.link.lost.take() {
             self.dismiss(lost, cx);
         }
@@ -310,7 +358,7 @@ impl McShell {
             }
         }
         self.link.state = LinkState::None;
-        let _ = self.reset_session_state(cx);
+        self.reset_session_state(cx);
         let Destination { camp, valise, take, pending } = destination;
         self.camp = camp;
         // Hotlist, історії й projects — лише з новою валізою: Move і
@@ -329,39 +377,43 @@ impl McShell {
     fn close_unheld(&mut self, camp: crate::camp::Camp, id: u64, cx: &mut Context<Self>) {
         let closing = self.closing_unheld(camp, id, cx);
         cx.spawn(async move |this, cx| {
-            if closing.await {
-                this.update(cx, |this, cx| {
-                    this.modals.message("Session", UNHELD_NOT_CLOSED);
-                    cx.notify();
-                })
-                .ok();
-            }
+            let closed = closing.await;
+            this.update(cx, |this, cx| {
+                match closed {
+                    Ok(mc_session::SessionClosed::Held { .. }) => {
+                        this.modals.message("Session", UNHELD_NOT_CLOSED);
+                    }
+                    Ok(_) => {}
+                    // Невдача — як F8 у списку сесій (SC-4.5, PT-5.5, R-35):
+                    // людина знає, що стара сесія живе далі.
+                    Err(err) => this.notice(format!("Cannot close the session: {err}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
 
     /// Закриття своєї сесії `id`, якої зв'язок не тримає, коротким
-    /// з'єднанням із табором `camp`; `true` — не закрито, бо її тримає вікно
-    /// (`held`, PT-5.5). Сесії вже нема (`gone`) — те саме, що закрито.
-    fn closing_unheld(&mut self, camp: crate::camp::Camp, id: u64, cx: &mut Context<Self>) -> futures::future::LocalBoxFuture<'static, bool> {
-        let asker = self.asker_client(cx);
-        let connecting = camp.connect(None, asker);
+    /// з'єднанням із табором `camp`: що відповів табір (`Held` — не закрито,
+    /// бо її тримає вікно, PT-5.5; сесії вже нема — те саме, що закрито) чи
+    /// чому до нього не дійшло.
+    fn closing_unheld(&mut self, camp: crate::camp::Camp, id: u64, cx: &mut Context<Self>) -> futures::future::LocalBoxFuture<'static, Result<mc_session::SessionClosed, String>> {
+        let questions = self.ssh_questions(cx);
+        let connecting = camp.connect(None, questions, |_| {});
         let machine = crate::pickup::machine_name();
         Box::pin(async move {
-            let closed = async {
-                let (connection, driver) = connecting.await.map_err(|_| ())?;
-                let closing = async {
-                    let link = CampLink::hello(connection, &machine).await.map_err(|_| ())?;
-                    link.close_session(id).await.map_err(|_| ())
-                };
-                futures::pin_mut!(closing, driver);
-                match futures::future::select(closing, driver).await {
-                    futures::future::Either::Left((closed, _)) => closed,
-                    futures::future::Either::Right(_) => Err(()),
-                }
+            let (connection, driver) = connecting.await.map_err(|err| err.to_string())?;
+            let closing = async {
+                let link = CampLink::hello(connection, &machine).await.map_err(|err| err.to_string())?;
+                link.close_session(id).await.map_err(|err| err.to_string())
+            };
+            futures::pin_mut!(closing, driver);
+            match futures::future::select(closing, driver).await {
+                futures::future::Either::Left((closed, _)) => closed,
+                futures::future::Either::Right(_) => Err("the connection is closed".to_string()),
             }
-            .await;
-            matches!(closed, Ok(mc_session::SessionClosed::Held { .. }))
         })
     }
 
@@ -377,23 +429,33 @@ impl McShell {
     }
 
     /// Нове з'єднання з Opsbox, щоб узяти сесію `how`: нову, свою після
-    /// обриву чи підхоплену (S-5.1) — `attach` з номером сесії.
+    /// обриву чи підхоплену (S-5.1).
     pub(crate) fn connect_attach(&mut self, how: Take, cx: &mut Context<Self>) {
+        self.link.offer_answered = false;
         self.link.state = LinkState::Connecting { how };
         // Спроба — свій адресат: Cancel чи новіша спроба тим часом роблять її
         // відповідь нічиєю (codeReview261009 #7).
         let link = crate::targets::Target::Link(self.link.bump());
         let route = how.route();
         // Як з'єднатися, знає табір: Opsbox цієї машини чи хост через SSH
-        // (розділ 9) — мультиплексор, установка, `attach`.
-        let asker = self.asker_client(cx);
-        let connecting = self.camp.connect(route, asker);
+        // (розділ 9) — `ssh`, установка, прокинутий сокет.
+        let questions = self.ssh_questions(cx);
         // Довге з'єднання (віддалений табір) — із заглушкою: Esc на ній —
-        // гілка збою спроби без повідомлення (SO-1.8).
+        // гілка збою спроби без повідомлення (SO-1.8). Її підпис каже, коли
+        // чекати доводиться встановлення, а не з'єднання (P-9.3).
         if let Some(text) = self.camp.connecting() {
-            self.wait_for(Some(link), text, connecting, move |this, cx| this.connect_cancelled(how, cx), move |this, connected, cx| this.connect_landed(how, connected, cx), cx);
+            let notice = self.wait_notice(text.clone(), cx);
+            let (title, camp) = (notice.title(), self.camp.clone());
+            let connecting = self.camp.connect(route, questions, move |step| {
+                title.set(match step {
+                    mc_session::remote::Step::Installing(percent) => camp.installing(percent),
+                    mc_session::remote::Step::Installed => text.clone(),
+                });
+            });
+            self.wait_noted(Some(link), notice, connecting, move |this, cx| this.connect_cancelled(how, cx), move |this, connected, cx| this.connect_landed(how, connected, cx), cx);
             return;
         }
+        let connecting = self.camp.connect(route, questions, |_| {});
         cx.notify();
         cx.spawn(async move |this, cx| {
             let connected = connecting.await;
@@ -409,15 +471,19 @@ impl McShell {
     }
 
     /// Відповідь спроби з'єднання, що ще своя.
-    fn connect_landed(&mut self, how: Take, connected: Result<(mc_session::Connection, mc_session::Driver), String>, cx: &mut Context<Self>) {
+    fn connect_landed(&mut self, how: Take, connected: Result<(mc_session::Connection, mc_session::Driver), VfsError>, cx: &mut Context<Self>) {
         match connected {
             Ok((connection, driver)) => self.link_established(connection, driver, how, cx),
+            // Людина відмовилась відповідати `ssh` — те саме, що Esc.
+            Err(VfsError::Cancelled) => self.connect_cancelled(how, cx),
             Err(err) => {
+                let err = err.to_string();
                 if let Take::Resume(id) = how {
                     return self.reconnect_later(id, err, cx);
                 }
                 self.link.state = LinkState::None;
                 self.forget_pending_session();
+                self.session_wont_come(err.clone());
                 self.modals.error(err);
             }
         }
@@ -461,7 +527,7 @@ impl McShell {
                 match camp {
                     Ok(camp) => {
                         let camp = Rc::new(camp);
-                        if how == Take::New {
+                        if how == Take::New && !std::mem::take(&mut this.link.offer_answered) {
                             this.ask_abandoned(camp, generation, cx);
                         } else {
                             this.begin_session(camp, generation, how, cx);
@@ -479,10 +545,9 @@ impl McShell {
     /// Узяти сесію `how` на з'єднанні з табором `camp` (SC-3.1).
     pub(crate) fn begin_session(&mut self, camp: Rc<CampLink>, generation: u64, how: Take, cx: &mut Context<Self>) {
         self.link.state = LinkState::Connecting { how };
-        let asker = self.asker_client(cx);
         let taking = {
             let camp = camp.clone();
-            async move { camp.take(how, crate::pickup::window_number(), asker).await }
+            async move { camp.take(how, crate::pickup::window_number()).await }
         };
         cx.spawn(async move |this, cx| {
             let taken = taking.await;
@@ -507,9 +572,12 @@ impl McShell {
         let home = camp.info().home.clone();
         let Taken { host, id, kind, return_point } = taken;
         self.reconnect_done(cx);
+        // Сесія є: причина, чому її не буде, — вже не правда (CE-5.1).
+        self.link.gone = None;
+        self.link.gone_asked = false;
         let info = camp.info().clone();
         if kind == TakeKind::Resumed {
-            self.link.session.set_host_info(info);
+            self.link.session.set_host_info_resumed(info);
             // Своя сесія після обриву (P-5.8): та сама сесія вікна, її
             // дзеркала переприв'язує вона сама (EN-8.3). Opsbox подій не
             // накопичував, тож панелі перечитуються — після `rebind`, що першим
@@ -526,8 +594,22 @@ impl McShell {
         // скінчено, екрани файлів відкриються наново з її списку.
         if kind == TakeKind::Restored {
             // Запуски, що чекали, і дзеркала Shells старої сесії — кінець з
-            // причиною (PT-2.21).
-            self.link.session.restored();
+            // причиною (PT-2.21). Відповіді запусків приходять до замикань,
+            // що чекають старої сесії, а вікно зараз візьме нову: причину
+            // людині показує саме вікно, одним повідомленням (PT-4.6).
+            // Що саме не стартувало — окремим рядком (CE-4.5, R-509).
+            let restarted = self.link.session.restored();
+            let mut lines = Vec::new();
+            if restarted.runs > 0 {
+                lines.push(format!("The command did not start: {}", mc_session::RESTARTED));
+            }
+            if restarted.shells > 0 {
+                lines.push(format!("The shell did not start: {}", mc_session::RESTARTED));
+            }
+            if !lines.is_empty() {
+                self.startup_shell = None;
+                self.modals.error(lines.join("\n"));
+            }
             self.shells_lost(cx);
             self.runs_lost(cx);
             self.ops_lost(cx);
@@ -553,7 +635,7 @@ impl McShell {
 
     /// Події сесії (EN-8.3): дзеркала, яких вікно ще не знає. Задача живе,
     /// доки живе сесія. Подія старої сесії у вікні, що вже в новому світі,
-    /// не виконується (TS-12.3).
+    /// не виконується (TS-12.4).
     fn listen_live(&mut self, cx: &mut Context<Self>) {
         let Some(mut events) = self.link.session.events() else { return };
         let world = self.modals.world();
@@ -568,6 +650,12 @@ impl McShell {
                     }
                     mc_session::SessionEvent::Spawn(work) => cx.spawn(async move |_, _| work.await).detach(),
                     mc_session::SessionEvent::Rebound => this.live_rebound(cx),
+                    mc_session::SessionEvent::RunChanged(id) => {
+                        if let Some(run) = this.session.shell.runs.get_mut(id) {
+                            run.changed_unseen();
+                        }
+                        cx.notify();
+                    }
                 } });
                 if alive.is_err() {
                     break;
@@ -577,9 +665,11 @@ impl McShell {
         .detach();
     }
 
-    /// Своя сесія переприв'язалась (TS-12.3): панелі — перечитати, стеження
+    /// Своя сесія переприв'язалась (TS-12.4): панелі — перечитати, стеження
     /// — наново. Дзеркала Runs, полотна й документи підключились самі.
     fn live_rebound(&mut self, cx: &mut Context<Self>) {
+        // Середовище Parent — одразу, як після старту Runner (R-34).
+        self.link.session.refresh_host_env();
         for side in [Side::Left, Side::Right] {
             self.content_mut(side).watch = None;
             self.reload_panel(side, cx);
@@ -613,20 +703,23 @@ impl McShell {
             TakeError::NoSession => self.session_ended(how, SESSION_LOST, cx),
             TakeError::Version { .. } => {
                 self.forget_pending_session();
+                self.session_wont_come(mc_session::VERSION_MESSAGE);
                 self.modals.error(mc_session::VERSION_MESSAGE);
             }
             TakeError::Connect(err) => {
+                let why = format!("The host process does not answer\n{err}");
                 if let Take::Resume(id) = how {
-                    return self.reconnect_later(id, format!("The host process does not answer\n{err}"), cx);
+                    return self.reconnect_later(id, why, cx);
                 }
                 self.forget_pending_session();
-                self.modals.error(format!("The host process does not answer\n{err}"));
+                self.session_wont_come(why.clone());
+                self.modals.error(why);
             }
         }
         cx.notify();
     }
 
-    /// З'єднання з Opsbox обірвалось (обрив, смерть `attach` чи Opsbox): не
+    /// З'єднання з Opsbox обірвалось (обрив чи смерть Opsbox): не
     /// під час виходу — підключитися знову й узяти ту саму сесію.
     fn link_lost(&mut self, generation: u64, cx: &mut Context<Self>) {
         if !self.still(&crate::targets::Target::Link(generation)) {
@@ -636,11 +729,19 @@ impl McShell {
             LinkState::Held { id, .. } => {
                 self.link.session.unbind();
                 self.link.state = LinkState::Lost;
+                // Нове з'єднання дасть полотнам повний кадр: він — не вивід
+                // без людини (S-2.4, shown SH-5.1, R-112).
+                for run in &mut self.session.shell.runs.list {
+                    run.prime();
+                }
+                for shell in &mut self.session.shell.shells.list {
+                    shell.prime();
+                }
                 self.connect_link(Some(id), cx);
             }
             // Питали про покинуті сесії на з'єднанні, якого вже нема (SC-6.2):
-            // відповідь людини піде новим з'єднанням.
-            LinkState::Offering { .. } => self.link.state = LinkState::Lost,
+            // питання лишається, а відповідь людини піде новим з'єднанням.
+            LinkState::Offering { .. } => self.link.state = LinkState::Offering { camp: None },
             // Узяття ще в дорозі: про обрив скаже його відповідь.
             other => self.link.state = other,
         }
@@ -714,9 +815,9 @@ impl McShell {
     /// Своєї сесії нема й не буде — `why`: Opsbox помер разом із нею (P-4.8)
     /// чи сам її закрив (PT-5.4). Що далі — вирішує людина. Квиток — у вікні:
     /// вхід у новий табір знімає діалог (TS-10.2).
-    fn session_lost(&mut self, why: &'static str, cx: &mut Context<Self>) {
-        self.link.gone = true;
-        self.link.gone_why = why;
+    fn session_lost(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.link.gone = Some(why.to_string());
+        self.link.gone_asked = true;
         if let Some(old) = self.link.lost.take() {
             self.dismiss(old, cx);
         }
@@ -735,12 +836,17 @@ impl McShell {
     /// закривається.
     pub(crate) fn answer_session_lost(&mut self, yes: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !yes {
-            self.quit = None;
-            self.quit_now(window, cx);
+            // Сесію втрачено — вихід без питань і без leftoff (EK-4.6): той
+            // самий вхід, що й F10, а не крок виходу з питаннями (R-196).
+            self.quit_cancel();
+            self.quit_cmd(true, window, cx);
             return;
         }
-        // Той самий вхід з тим самим табором (TS-10.2).
-        let destination = Destination { camp: self.camp.clone(), valise: NewValise::Same, take: Take::New, pending: Default::default() };
+        // Той самий вхід з тим самим табором (TS-10.2): та сама валіза, тож
+        // панелі лишаються, де людина була, як на Move camp (R-108); валіза,
+        // що ще не стартувала, — у своїй точці повернення (WB-1.3).
+        let pending = self.carry_panels();
+        let destination = Destination { camp: self.camp.clone(), valise: NewValise::Same, take: Take::New, pending };
         self.enter_camp(destination, Leave::Gone, cx);
     }
 
@@ -748,14 +854,22 @@ impl McShell {
     /// new session?» (відповідь No могла скінчитися скасованим виходом);
     /// інакше сесія ще береться.
     pub(crate) fn no_session(&mut self, cx: &mut Context<Self>) {
-        if self.link.gone {
+        if let Some(why) = self.link.gone.clone() {
             if self.link.lost.is_none() {
-                self.session_lost(self.link.gone_why, cx);
+                self.session_lost(&why, cx);
             }
         } else {
             self.modals.error(NOT_READY);
         }
         cx.notify();
+    }
+
+    /// Сесії не буде без людини — `why` (CE-5.1, R-102): причину людина
+    /// вже бачить повідомленням, а перша дія, що потребує сесії, питає «Open
+    /// a new session?» з нею ж, а не «not ready yet».
+    pub(crate) fn session_wont_come(&mut self, why: impl Into<String>) {
+        self.link.gone = Some(why.into());
+        self.link.gone_asked = false;
     }
 
     /// Сесія для службового, де мовчати правильно (SO-1.4): рендер і кеш
@@ -799,9 +913,10 @@ impl McShell {
             Some(mc_session::Found { object, reply }) => (Some(crate::panelload::Opened::new(object, watch)), Some(reply)),
             None => (None, None),
         };
+        let absent = self.link.absent_text();
         let read = async move {
             let Some(reply) = reply else {
-                return Err(VfsError::Io(NOT_READY.into()));
+                return Err(VfsError::Io(absent));
             };
             Ok(panel_listing(reply.await?))
         };
@@ -826,21 +941,23 @@ impl McShell {
             // перегляду — забуває (EN-4.5).
             let forgotten = session.forget_filters();
             // Запити вже сформовано: сесію відв'язати, щоб переприв'язка, що
-            // ще йде, подій у вікно не слала (TS-12.5).
+            // ще йде, подій у вікно не слала (TS-12.4).
             session.unbind();
             Some(Box::pin(async move {
                 futures::future::join(sent, forgotten).await;
                 drop((camp, session));
             }))
         } else {
-            // Своя сесія закривається на `Session` (PT-5.14) і від'єднується
-            // лише після відповіді: Opsbox справді її закрив.
+            // Своя сесія закривається на `Session` (PT-5.14). Запит уже
+            // пішов: сесію відв'язати одразу, як для Keep, щоб переприв'язка,
+            // що ще йде, далі нічого не робила (TS-12.4, R-127); з'єднання
+            // живе до відповіді — Opsbox справді її закрив.
             let closing = session.close();
+            session.unbind();
             Some(Box::pin(async move {
                 if let Err(err) = closing.await {
                     log::warn!("close session: {err}");
                 }
-                session.unbind();
                 drop((camp, session));
             }))
         }
@@ -850,45 +967,33 @@ impl McShell {
     /// вікна (Keep, S-6.1). Вихід чекає, поки запит дійде: інакше процес Pult
     /// завершився б раніше, ніж запит пішов.
     pub(crate) fn close_link_and_quit(&mut self, keep: bool, cx: &mut Context<Self>) {
-        // Точка повернення — у валізу, поки сесія закривається (P-12.2).
-        let point = self.write_return_point();
-        // Своя сесія, якої зв'язок не тримає (вихід під час «Reconnecting»):
-        // Close закриває її коротким з'єднанням, як `enter_camp`.
-        let unheld = match self.link.state {
-            LinkState::Waiting { id } | LinkState::Connecting { how: Take::Resume(id) } if !keep => Some(id),
-            _ => None,
-        };
-        let release = self.release_link(keep);
-        let unheld = match (&release, unheld) {
-            (None, Some(id)) => Some(self.closing_unheld(self.camp.clone(), id, cx)),
-            _ => None,
-        };
+        // Точка повернення — у валізу, поки сесія закривається (P-12.2). Без
+        // зв'язку (обрив під час питання виходу) її не пишуть, а сесія
+        // лишається покинутою й підхоплюваною: пізній обрив дає той самий
+        // вихід, що й ранній (EK-4.6, P-5.8, R-171, WB-2.2). Пише окрема
+        // задача, яка починає одразу, разом із зупинкою lscode (R-461).
+        let point = self.write_return_point().map(|point| cx.spawn(async move |_, _| point.await));
+        // Процеси lscode — геть через `shutdown` і `exit`, поки зв'язок живий
+        // (LC-2.2, quit-debts QD-1.4, R-115): кожна зупинка обмежена
+        // `LSP_STOP`.
+        self.lsp_reset(cx);
+        let stopped = self.debts.settled();
         cx.spawn(async move |this, cx| {
-            if let Some(point) = point {
-                let timeout = cx.background_executor().timer(std::time::Duration::from_secs(3));
-                futures::future::select(Box::pin(point), Box::pin(timeout)).await;
-            }
+            // Зупинка lscode і точка повернення — під одним лімітом (P-12.4).
+            let both = futures::future::join(stopped, async move {
+                if let Some(point) = point {
+                    point.await;
+                }
+            });
+            let limit = cx.background_executor().timer(std::time::Duration::from_secs(3));
+            futures::future::select(Box::pin(both), Box::pin(limit)).await;
+            // Сесія відпускається лише після них: запит закриття йде, коли
+            // lscode уже зупинено (call-order CO-3.2, R-213).
+            let release = this.update(cx, |this, _| this.release_link(keep)).ok().flatten();
             if let Some(release) = release {
                 let limit = std::time::Duration::from_secs(if keep { 3 } else { 1 });
                 let timeout = cx.background_executor().timer(limit);
                 futures::future::select(release, Box::pin(timeout)).await;
-            }
-            // Її тримає вікно — людина знає про це до виходу (PT-5.5).
-            // Мережа, якої нема, не тримає вихід довше за десять секунд.
-            let held = match unheld {
-                Some(closing) => {
-                    let timeout = cx.background_executor().timer(std::time::Duration::from_secs(10));
-                    matches!(futures::future::select(closing, Box::pin(timeout)).await, futures::future::Either::Left((true, _)))
-                }
-                None => false,
-            };
-            if held {
-                this.update(cx, |this, cx| {
-                    this.modals.show(crate::query::QueryDialog::new("Session", UNHELD_NOT_CLOSED.into(), &["&OK"], 0, false, |_, _, _, cx| cx.quit()).boxed());
-                    cx.notify();
-                })
-                .ok();
-                return;
             }
             cx.update(|cx| cx.quit());
         })
@@ -926,68 +1031,72 @@ pub(crate) fn host_facts(info: &mc_session::HostInfo) -> mc_panel::HostFacts {
     }
 }
 
-/// Питання до людини від Opsbox (P-5.4) чи мультиплексора SSH (P-4.2).
-pub(crate) enum Question {
-    Trust { host: String, fingerprint: String, reply: futures::channel::oneshot::Sender<bool> },
-    Password { prompt: String, reply: futures::channel::oneshot::Sender<String> },
-}
-
-struct Asker(futures::channel::mpsc::UnboundedSender<Question>);
-
-impl mc_session::Asker for Asker {
-    fn trust_host_key(&self, host: String, fingerprint: String) -> futures::future::LocalBoxFuture<'static, bool> {
-        let (reply, answer) = futures::channel::oneshot::channel();
-        let _ = self.0.unbounded_send(Question::Trust { host, fingerprint, reply });
-        Box::pin(async move { answer.await.unwrap_or(false) })
-    }
-
-    fn password(&self, prompt: String) -> futures::future::LocalBoxFuture<'static, String> {
-        let (reply, answer) = futures::channel::oneshot::channel();
-        let _ = self.0.unbounded_send(Question::Password { prompt, reply });
-        Box::pin(async move { answer.await.unwrap_or_default() })
-    }
-}
-
 impl McShell {
-    /// Приймач питань для Opsbox і мультиплексора: питання — діалогами.
-    pub(crate) fn asker_client(&mut self, cx: &mut Context<Self>) -> Rc<dyn mc_session::Asker> {
+    /// Кому `ssh` ставить питання — свій (P-4.2) чи табору (P-5.4):
+    /// діалогам цього вікна.
+    pub(crate) fn ssh_questions(&mut self, cx: &mut Context<Self>) -> Questions {
+        self.ssh_questions_with(None, cx)
+    }
+
+    /// `ssh_questions` з паролем, набраним в адресі `server`: ним — відповідь
+    /// на перше питання пароля саме цієї машини (`ssh` називає її в питанні,
+    /// а питати може й проміжна, `ProxyJump`); решту питає людину.
+    pub(crate) fn ssh_questions_with(&mut self, password: Option<(mc_vfs::Server, String)>, cx: &mut Context<Self>) -> Questions {
         let (questions, mut incoming) = futures::channel::mpsc::unbounded::<Question>();
+        let mut password = password.and_then(|(server, password)| Some((format!("{}@{}", server.user?, server.host).to_lowercase(), password)));
         cx.spawn(async move |this, cx| {
-            use futures::StreamExt as _;
-            while let Some(question) = incoming.next().await {
-                let alive = this.update(cx, |this, cx| this.ask(question, cx));
-                if alive.is_err() {
-                    break;
+            use futures::{FutureExt as _, StreamExt as _};
+            while let Some(Question { prompt, confirm, mut reply }) = incoming.next().await {
+                let asks = prompt.to_lowercase();
+                if !confirm
+                    && asks.contains("password")
+                    && let Some((_, password)) = password.take_if(|(account, _)| asks.contains(account.as_str()))
+                {
+                    let _ = reply.send(Some(password));
+                    continue;
+                }
+                let (answer, mut answered) = futures::channel::oneshot::channel();
+                let Ok(ticket) = this.update(cx, |this, cx| this.ask_for_ssh(prompt, confirm, answer, cx)) else { break };
+                futures::select! {
+                    answer = answered => {
+                        let _ = reply.send(answer.unwrap_or_default());
+                    }
+                    // Зник Opsbox, який питав: відповідати нікому, діалог знято.
+                    _ = reply.cancellation().fuse() => {
+                        this.update(cx, |this, cx| {
+                            this.dismiss(ticket, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
                 }
             }
         })
         .detach();
-        Rc::new(Asker(questions))
+        questions
     }
 
-    fn ask(&mut self, question: Question, cx: &mut Context<Self>) {
-        match question {
-            // Діалоги asker належать спробі з'єднання, а не сесії (TS-2.2):
-            // підхоплення іншим вікном під час введення пароля їх не знімає.
-            Question::Trust { host, fingerprint, reply } => {
-                self.modals.show_window(crate::query::QueryDialog::new("SSH", format!(
-                        "The authenticity of host '{host}' can't be established.\n{fingerprint}\nAre you sure you want to continue connecting?"
-                    ), &["&Yes", "&No"], 1, false, {
-                    let reply = crate::cmd_server::InputReply::new(reply);
-                    move |_, answer, _, _| {
-                        reply.send(answer == Some(0));
-                    }
-                }).boxed());
-            }
-            Question::Password { prompt, reply } => {
-                self.modals.show_window(crate::input_dialog::InputDialog::new("Password", prompt, Input::new("", 40).masked(), {
-                    let reply = crate::cmd_server::InputReply::new(reply);
-                    move |_, value, _, _| {
-                        reply.send(value);
-                    }
-                }).boxed());
-            }
-        }
+    /// Діалоги `ssh` належать спробі з'єднання, а не сесії (TS-2.2):
+    /// підхоплення іншим вікном під час введення пароля їх не знімає.
+    /// Закритий без відповіді — відмова: відповідь зникає разом із ним.
+    fn ask_for_ssh(&mut self, prompt: String, confirm: bool, reply: futures::channel::oneshot::Sender<Option<String>>, cx: &mut Context<Self>) -> crate::modals::Ticket {
+        let reply = crate::cmd_server::InputReply::new(reply);
+        let ticket = if confirm {
+            // Як відповідати в терміналі — «(yes/no/[fingerprint])» — кнопкам
+            // не потрібно.
+            let text = match prompt.rsplit_once(" (yes/no") {
+                Some((text, _)) => format!("{text}?"),
+                None => prompt.trim().to_string(),
+            };
+            self.modals.show_window(crate::query::QueryDialog::new("SSH", text, &["&Yes", "&No"], 1, false, move |_, answer, _, _| {
+                reply.send((answer == Some(0)).then(|| "yes".to_string()));
+            }).boxed())
+        } else {
+            self.modals.show_window(crate::input_dialog::InputDialog::new("Password", prompt.trim().to_string(), Input::new("", 40).masked(), move |_, value, _, _| {
+                reply.send(Some(value));
+            }).boxed())
+        };
         cx.notify();
+        ticket
     }
 }

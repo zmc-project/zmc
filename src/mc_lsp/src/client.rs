@@ -1,4 +1,4 @@
-//! Клієнт lscode (SPEC lscode розділ 2): процес — через міст `zmc-ssh-mux`,
+//! Клієнт lscode (SPEC lscode розділ 2): процес — свій чи через `ssh`,
 //! `initialize` з можливостями ZMC і станом індексу з відповіді (поле
 //! `lscode`, контракт §4), хід індексації — подіями у канал вікна.
 
@@ -51,15 +51,6 @@ impl IndexState {
     }
 }
 
-/// Де запускати lscode.
-#[derive(Clone, Debug)]
-pub enum Place {
-    /// Локальний табір: `zmc-ssh-mux run -- …`.
-    Local,
-    /// Віддалений табір: `zmc-ssh-mux exec <машина> <команда>`.
-    Remote { machine: String },
-}
-
 /// Запущений lscode.
 pub struct Client {
     pub server: Arc<LanguageServer>,
@@ -69,23 +60,12 @@ pub struct Client {
     _subscriptions: Vec<lsp::Subscription>,
 }
 
-/// Як запустити lscode: міст і його аргументи (L-2.1). Рядок запуску
-/// виконує `sh -c` і там, і там: login shell людини на віддаленому хості
-/// може бути не POSIX. Локально міст (`run`) ставить `PR_SET_PDEATHSIG` і
-/// робить `exec` у `sh`, а той — у lscode. `wrap` — команда на хості табору
-/// так, як її виконує `attach`.
-pub fn binary(mux: &Path, place: &Place, wrap: &dyn Fn(&str) -> String, line: &str) -> LanguageServerBinary {
-    match place {
-        Place::Local => LanguageServerBinary {
-            path: mux.to_path_buf(),
-            arguments: vec!["run".into(), "--".into(), "sh".into(), "-c".into(), line.into()],
-            env: None,
-        },
-        Place::Remote { machine } => {
-            let line = wrap(&format!("sh -c {}", crate::launch::quote(line)));
-            LanguageServerBinary { path: mux.to_path_buf(), arguments: vec!["exec".into(), machine.into(), line.into()], env: None }
-        }
-    }
+/// Процес lscode — `program` з аргументами (L-2.1): `sh -c <рядок запуску>`
+/// або `ssh` з ним. `setpriv` просить ядро зупинити його разом із вікном,
+/// хоч би як воно скінчилось.
+pub fn binary(program: Vec<String>) -> LanguageServerBinary {
+    let arguments = ["--pdeathsig", "TERM", "--"].into_iter().map(Into::into).chain(program.into_iter().map(Into::into)).collect();
+    LanguageServerBinary { path: PathBuf::from("setpriv"), arguments, env: None }
 }
 
 /// Можливості клієнта ZMC (LC-2.4): лише те, що вікно обслуговує.
@@ -133,7 +113,7 @@ pub async fn start(
     cx: &mut AsyncApp,
 ) -> Result<(Client, IndexState)> {
     let stderr = Arc::new(Mutex::new(Some(String::new())));
-    // Віддалено кореня на цій машині нема: процес мосту — у `/`, а `cd` у
+    // Віддалено кореня на цій машині нема: `ssh` — у `/`, а `cd` у
     // корінь робить команда на хості.
     let working = if local_root { root.to_path_buf() } else { PathBuf::from("/") };
     let server = LanguageServer::new(stderr.clone(), LanguageServerId(id), LanguageServerName("lscode".into()), binary, &working, None, None, cx)?;
@@ -169,7 +149,9 @@ pub async fn start(
         let tail = tail[tail.len().saturating_sub(5)..].join("\n");
         if tail.is_empty() { err.context("initialize") } else { anyhow::anyhow!("{tail}") }
     })?;
-    server.notify::<lsp::notification::Initialized>(lsp::InitializedParams {})?;
+    // `initialized` — тим самим каналом, що запити: інакше перший запит
+    // після нього міг би обігнати його (LC-2.5a, R-113).
+    server.notify_ordered::<lsp::notification::Initialized>(lsp::InitializedParams {})?;
     let state = IndexState::from_reply(&reply);
     Ok((Client { server: Arc::new(server), stderr, root: root.to_path_buf(), _subscriptions: subscriptions }, state))
 }

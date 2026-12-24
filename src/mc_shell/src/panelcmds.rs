@@ -3,7 +3,7 @@
 use super::*;
 
 impl McShell {
-    /// Shift+F5 / Shift+F6 / Shift+F8: лише запис під курсором.
+    /// Sht-F5 / Sht-F6 / Sht-F8: лише запис під курсором.
     pub(crate) fn copy_single(&mut self, _: &CopySingle, _w: &mut Window, cx: &mut Context<Self>) {
         self.open_copy_dialog_for(mc_fileops::Mode::Copy, true, cx);
     }
@@ -17,10 +17,10 @@ impl McShell {
     }
 
     pub(crate) fn delete_single(&mut self, _: &DeleteSingle, _w: &mut Window, cx: &mut Context<Self>) {
-        self.delete_entries(true, cx);
+        self.delete_entries(true, false, cx);
     }
 
-    /// Shift+F3 (`view_raw_cmd`): завжди текстом — без Markdown, картинок і
+    /// Sht-F3 (`view_raw_cmd`): завжди текстом — без Markdown, картинок і
     /// дій `mc.ext.ini` (SPEC I-18.10).
     pub(crate) fn view_raw(&mut self, _: &ViewRaw, window: &mut Window, cx: &mut Context<Self>) {
         // У перегляді — відрендерене ↔ сире того самого файла.
@@ -39,7 +39,7 @@ impl McShell {
         self.open_file(crate::open::OpenRequest::new(path, crate::open::Open::Raw), window, cx);
     }
 
-    /// Ctrl+PgDn (`CK_CdChild`): у каталог під курсором.
+    /// Ctl-PgDn (`CK_CdChild`): у каталог під курсором.
     pub(crate) fn cd_child(&mut self, _: &CdChild, _w: &mut Window, cx: &mut Context<Self>) {
         if self
             .list(self.active)
@@ -51,7 +51,7 @@ impl McShell {
         }
     }
 
-    /// Alt+O (`chdir_other_panel`): сусідня панель — у каталог під курсором,
+    /// Alt-o (`chdir_other_panel`): сусідня панель — у каталог під курсором,
     /// а для файлу — у батьківський, курсор — на нижчий запис.
     pub(crate) fn panel_other_cd(&mut self, _: &PanelOtherCd, window: &mut Window, cx: &mut Context<Self>) {
         let list = self.list(self.active);
@@ -73,7 +73,7 @@ impl McShell {
         self.cursor_down(window, cx);
     }
 
-    /// Alt+L (`chdir_to_readlink`): сусідня панель — туди, куди веде
+    /// Alt-l (`chdir_to_readlink`): сусідня панель — туди, куди веде
     /// симлінк на каталог.
     pub(crate) fn panel_other_cd_link(&mut self, _: &PanelOtherCdLink, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.list(self.active).selected() else {
@@ -88,14 +88,15 @@ impl McShell {
         let link = entry.path();
         self.cursor_down(window, cx);
         // Куди веде симлінк, знає хост (Opsbox).
-        self.call_result(self.content_dir_target(self.active), crate::call::Call::action().wait(),
+        // Посилання на каталог, що не розкрилось, — з причиною, а не тиша
+        // (CE-3.1): у MC `readlink` тут не падає, бо вид каталогу вже відомий.
+        let context = format!("Cannot follow the link\n{}", link.display());
+        self.call(self.panel_in_target(self.active), crate::call::Call::action().wait().context(context),
             move |host| async move { host.files().canonicalize(&link).await },
             |this, target, cx| {
-                if let Ok(target) = target {
-                    let other = this.active.other();
-                    this.set_mode(other, PanelMode::Listing);
-                    this.load_and_select(other, target, None, cx);
-                }
+                let other = this.active.other();
+                this.set_mode(other, PanelMode::Listing);
+                this.load_and_select(other, target, None, cx);
             },
             cx,
         );
@@ -108,7 +109,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// Alt+( і Alt+) (`panel_content_scroll_left` / `_right`), `ScrollHome`,
+    /// Alt-( і Alt-) (`panel_content_scroll_left` / `_right`), `ScrollHome`,
     /// `ScrollEnd`: зсув довгих імен активної панелі.
     pub(crate) fn scroll_left(&mut self, _: &ScrollLeft, _w: &mut Window, cx: &mut Context<Self>) {
         self.active_list_mut().scroll_left();
@@ -130,7 +131,7 @@ impl McShell {
         cx.notify();
     }
 
-    /// Alt+I (`panel_sync_other`): сусідня — у той самий каталог, курсор на
+    /// Alt-i (`panel_sync_other`): сусідня — у той самий каталог, курсор на
     /// те саме ім'я.
     pub(crate) fn panel_other_sync(&mut self, _: &PanelOtherSync, _w: &mut Window, cx: &mut Context<Self>) {
         let list = self.list(self.active);
@@ -143,7 +144,7 @@ impl McShell {
         self.load_and_select(other, cwd, name, cx);
     }
 
-    /// Alt+G / Alt+R / Alt+J: курсор на перший, середній, останній видимий
+    /// Alt-g / Alt-r / Alt-j: курсор на перший, середній, останній видимий
     /// запис (`move_*_on_screen`).
     fn cursor_on_screen(&mut self, which: usize, window: &mut Window, cx: &mut Context<Self>) {
         let lines = self.panel_lines(self.active, window).max(1);
@@ -175,14 +176,14 @@ impl McShell {
         self.cursor_on_screen(2, window, cx);
     }
 
-    /// Ctrl+X Ctrl+T (`CK_PutOtherTagged`): позначені сусідньої панелі.
+    /// Ctl-x Ctl-t (`CK_PutOtherTagged`): позначені сусідньої панелі.
     pub(crate) fn put_other_tagged(&mut self, _: &PutOtherTagged, _w: &mut Window, cx: &mut Context<Self>) {
         for name in self.tagged_names(self.active.other()) {
             self.put_into_prompt(&name, true, cx);
         }
     }
 
-    /// Ctrl+X R / Ctrl+X Ctrl+R (`put_link`): ціль симлінка під курсором.
+    /// Ctl-x r / Ctl-x Ctl-r (`put_link`): ціль симлінка під курсором.
     fn put_link(&mut self, side: Side, cx: &mut Context<Self>) {
         let target = self
             .list(side)
@@ -190,7 +191,7 @@ impl McShell {
             .filter(|e| e.kind == mc_panel::EntryKind::Symlink)
             .and_then(|e| e.link_target.clone());
         if let Some(target) = target {
-            self.put_into_prompt(&target.to_string_lossy(), true, cx);
+            self.put_into_prompt(target.as_os_str(), true, cx);
         }
     }
 
@@ -202,7 +203,7 @@ impl McShell {
         self.put_link(self.active.other(), cx);
     }
 
-    /// Shift+F10 (`quit_cmd_internal (1)`): без запитання про вихід.
+    /// Sht-F10 (`quit_cmd_internal (1)`): без запитання про вихід.
     pub(crate) fn quit_quiet(&mut self, _: &QuitQuiet, window: &mut Window, cx: &mut Context<Self>) {
         if self.program_running_on_screen() {
             cx.propagate();
@@ -276,7 +277,7 @@ impl McShell {
     }
 
     pub(crate) fn sort_by_version(&mut self, _: &SortByVersion, _w: &mut Window, cx: &mut Context<Self>) {
-        self.active_list_mut().set_sort_field(mc_panel::SortField::Version);
+        self.active_list_mut().set_sort_field_key(mc_panel::SortField::Version);
         cx.notify();
     }
 }

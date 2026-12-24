@@ -2,7 +2,8 @@
 //! Перенесено з `mc_panel::prepare_panelize`: `lstat` кожного імені й
 //! розпізнавання `файл:рядок:…` потребують файлової системи хоста.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use mc_textfile::position::{Position, split_position};
@@ -19,13 +20,17 @@ pub struct Item {
 /// пропускаються (`handle_path`). Позиції — лише у виводі локальних команд.
 /// Запис, який не вдалось перевірити (сервер не відповідає), — помилка всього
 /// виклику (PT-6.9): «файла нема» і «не знаю» не зливаються.
-pub fn panelize(cwd: &VfsPath, names: Vec<String>) -> VfsResult<(VfsPath, Vec<Item>)> {
-    let names: Vec<String> = names
+pub fn panelize(cwd: &VfsPath, names: Vec<OsString>) -> VfsResult<(VfsPath, Vec<Item>)> {
+    // Імена — байтами, як на диску (SPEC path-forms PF-4.3, R-10).
+    let names: Vec<OsString> = names
         .into_iter()
-        .map(|n| n.strip_prefix("./").map(str::to_string).unwrap_or(n))
+        .map(|n| match n.as_bytes().strip_prefix(b"./") {
+            Some(rest) => OsStr::from_bytes(rest).to_os_string(),
+            None => n,
+        })
         .filter(|n| !n.is_empty())
         .collect();
-    let absolute = names.first().is_some_and(|n| n.starts_with('/'));
+    let absolute = names.first().is_some_and(|n| n.as_bytes().starts_with(b"/"));
     // Абсолютні імена — від кореня тієї машини, де панель (TS-9.1): на
     // сервері й хості `ops://` — їхнього, а не склеєні з каталогом.
     let root = match cwd {
@@ -35,19 +40,31 @@ pub fn panelize(cwd: &VfsPath, names: Vec<String>) -> VfsResult<(VfsPath, Vec<It
     };
     let local_root = root.as_local().map(Path::to_path_buf);
     let mut items = Vec::new();
-    for line in &names {
+    for line in names {
         let (name, position) = match &local_root {
-            Some(dir) => split_position(line, |name| {
-                dir.join(name.trim_start_matches('/')).symlink_metadata().is_ok()
-                    || Path::new(name).symlink_metadata().is_ok()
-            }),
-            None => (line.clone(), None),
+            // Позицію `файл:рядок:…` шукають у тексті імені, закодованому
+            // оборотно, і ім'я вертають тими самими байтами. Існування — лише
+            // від кореня списку, а не від каталогу процесу Opsbox (R-415).
+            Some(dir) => {
+                let (name, position) = split_position(&mc_vfs::name::encode(line.as_bytes()), |name| {
+                    dir.join(relative(&mc_vfs::name::to_path(name).into_os_string())).symlink_metadata().is_ok()
+                });
+                (mc_vfs::name::to_path(&name).into_os_string(), position)
+            }
+            None => (line, None),
         };
-        if let Some(entry) = entry(&root, OsString::from(name))? {
+        if let Some(entry) = entry(&root, name)? {
             items.push(Item { entry, position });
         }
     }
     Ok((root, items))
+}
+
+/// Ім'я без `/` на початку: від кореня списку.
+fn relative(name: &OsStr) -> &OsStr {
+    let bytes = name.as_bytes();
+    let start = bytes.iter().position(|b| *b != b'/').unwrap_or(bytes.len());
+    OsStr::from_bytes(bytes.get(start..).unwrap_or_default())
 }
 
 /// `reload_panelized`: записи наново; зниклі випадають, решта помилок — як у
@@ -67,7 +84,7 @@ pub fn restat(root: &VfsPath, names: Vec<(OsString, Option<Position>)>) -> VfsRe
 /// машина тут — своя. На сервері, хості `ops://` чи в архіві «нема» — лише
 /// `NotFound` і `NotADirectory`; решта — помилка (PT-6.9).
 fn entry(root: &VfsPath, name: OsString) -> VfsResult<Option<DirEntry>> {
-    let path = root.join(name.to_string_lossy().trim_start_matches('/'));
+    let path = root.join(relative(&name));
     match &path {
         VfsPath::Local(local) => Ok(mc_vfs::local_entry(name, local)),
         _ => match mc_vfs::block_on(mc_vfs::entry(name, &path)) {
@@ -108,6 +125,22 @@ mod tests {
         let root = VfsPath::Ops { server, path: "/".into() };
         assert!(restat(&root, vec![("a".into(), None)]).is_err());
         assert!(panelize(&root, vec!["a".into()]).is_err());
+    }
+
+    /// R-10, R-415: ім'я не в UTF-8 не губиться, позиція — і в ньому;
+    /// `x:12` без файла `x` у корені списку — не позиція.
+    #[test]
+    fn байти_імені_й_позиція() {
+        let dir = mc_vfs::TempDir::new().unwrap();
+        let odd = OsStr::from_bytes(b"caf\xe9");
+        std::fs::write(dir.path().join(odd), b"x").unwrap();
+        let root = VfsPath::Local(dir.path().to_path_buf());
+        let mut line = odd.to_os_string();
+        line.push(":12:text");
+        let (_, items) = panelize(&root, vec![OsStr::from_bytes(b"./caf\xe9").into(), line, "x:12".into()]).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.entry.name == odd));
+        assert_eq!(items[1].position.as_ref().map(|p| p.line), Some(12));
     }
 
     /// Локальний файл, якого нема, випадає, як у MC.

@@ -146,13 +146,12 @@ pub fn write_text_with(text: String, extra: Vec<(String, Vec<u8>)>, cx: &mut App
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
-/// Що лежить у буфері обміну, з погляду панелі.
+/// Файли, що їх поклала в буфер програма: URI як є (не лише `file://`) і чи
+/// їх вирізано.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Contents {
-    /// Файли: URI як є (не лише `file://`) і чи їх вирізано.
-    Files { uris: Vec<String>, cut: bool },
-    Text(String),
-    Empty,
+pub struct Files {
+    pub uris: Vec<String>,
+    pub cut: bool,
 }
 
 /// Подання `wanted`, якщо власник буфера його має: текст подання і його тип.
@@ -168,43 +167,26 @@ pub fn read_extra(mime: &str, cx: &mut App) -> Option<String> {
     read_format(&[mime], cx).map(|(text, _)| text)
 }
 
-/// Вміст буфера для вставки на панель: спершу списки файлів — GNOME (там
-/// видно, чи вирізано), потім `text/uri-list` з позначкою KDE, — і лише потім
-/// текст. Текст — теж файли, якщо кожен рядок — `file://` URI чи абсолютний
-/// шлях до наявного файла.
-pub fn read_for_panel(cx: &mut App) -> Contents {
-    if let Some((text, mime)) = read_format(&[GNOME_FILES, URI_LIST], cx) {
-        if mime == GNOME_FILES {
-            let mut lines = text.lines();
-            let cut = lines.next().map(str::trim) == Some("cut");
-            let uris = uri_lines(&lines.collect::<Vec<_>>().join("\n"));
-            if !uris.is_empty() {
-                return Contents::Files { uris, cut };
-            }
-        } else {
-            let uris = uri_lines(&text);
-            if !uris.is_empty() {
-                let cut = read_format(&[KDE_CUT], cx).is_some_and(|(flag, _)| flag.trim() == "1");
-                return Contents::Files { uris, cut };
-            }
-        }
+/// Файли з буфера — лише коли той, хто копіював, поклав саме файли: список
+/// GNOME (там видно, чи вирізано) або `text/uri-list` з позначкою KDE. Текст,
+/// хоч би як він нагадував шлях, — не файли (I-4.22, DR-540).
+pub fn read_files(cx: &mut App) -> Option<Files> {
+    let (text, mime) = read_format(&[GNOME_FILES, URI_LIST], cx)?;
+    let mut files = parse_files(&text, &mime)?;
+    if mime == URI_LIST {
+        files.cut = read_format(&[KDE_CUT], cx).is_some_and(|(flag, _)| flag.trim() == "1");
     }
-    let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-        return Contents::Empty;
+    Some(files)
+}
+
+/// Список файлів подання `mime`; порожній — не файли.
+fn parse_files(text: &str, mime: &str) -> Option<Files> {
+    let (cut, list) = match text.split_once('\n') {
+        Some((mode, rest)) if mime == GNOME_FILES => (mode.trim() == "cut", rest),
+        _ => (false, text),
     };
-    let lines = uri_lines(&text);
-    let all_files = !lines.is_empty()
-        && lines.iter().all(|line| {
-            uri_path(line).is_some() || (line.starts_with('/') && Path::new(line).exists())
-        });
-    if all_files {
-        let uris = lines
-            .iter()
-            .map(|line| if line.starts_with('/') { file_uri(Path::new(line)) } else { line.clone() })
-            .collect();
-        return Contents::Files { uris, cut: false };
-    }
-    Contents::Text(text)
+    let uris = uri_lines(list);
+    (!uris.is_empty()).then_some(Files { uris, cut })
 }
 
 /// Текст для вставки в текстові місця (командний рядок, поле, редактор,
@@ -246,6 +228,15 @@ mod tests {
     fn байти_не_utf8_проходять_туди_й_назад() {
         let path = PathBuf::from(OsString::from_vec(b"/tmp/a\xff.txt".to_vec()));
         assert_eq!(uri_path(&file_uri(&path)), Some(path));
+    }
+
+    #[test]
+    fn файли_з_подань_інших_програм() {
+        let files = |cut| Some(Files { uris: vec!["file:///a".into(), "file:///b".into()], cut });
+        assert_eq!(parse_files("copy\nfile:///a\nfile:///b", GNOME_FILES), files(false));
+        assert_eq!(parse_files("cut\nfile:///a\nfile:///b", GNOME_FILES), files(true));
+        assert_eq!(parse_files("file:///a\r\nfile:///b\r\n", URI_LIST), files(false));
+        assert_eq!(parse_files("# порожньо\r\n", URI_LIST), None);
     }
 
     #[test]

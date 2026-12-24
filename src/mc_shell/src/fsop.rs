@@ -13,7 +13,7 @@ pub(crate) enum FsCommand {
     /// Copy з буфера в панель (Paste), Move, Delete: джерело чи ціль — не
     /// архів.
     Write,
-    /// Shift+F6: перейменування; розділ документа — ні (MD-5.2).
+    /// Sht-F6: перейменування; розділ документа — ні (MD-5.2).
     MoveSingle,
     MkDir,
     /// Link, Symlink, Relative symlink: з документа посилання не
@@ -22,6 +22,10 @@ pub(crate) enum FsCommand {
     EditSymlink,
     /// Chmod, Chown, Advanced chown.
     Attrs,
+    /// Ціль F5 і F6, вирішена діалогом: каталог, куди вони пишуть, — не
+    /// архів (R-61).
+    CopyTo,
+    MoveTo,
 }
 
 /// Що потрібно від місця.
@@ -48,6 +52,8 @@ fn needs(command: FsCommand) -> (Need, Need) {
         FsCommand::Link => (NOT_MD, WRITE_NOT_MD),
         FsCommand::EditSymlink => (LOCAL, NONE),
         FsCommand::Attrs => (WRITE_NOT_MD, NONE),
+        FsCommand::CopyTo => (NONE, WRITE),
+        FsCommand::MoveTo => (WRITE, WRITE),
     }
 }
 
@@ -60,7 +66,7 @@ fn refusal(need: Need, path: &mc_vfs::VfsPath) -> Option<String> {
     if need.write && !mc_vfs::caps(path).write {
         return Some("Archive is read-only".into());
     }
-    if need.local && !matches!(path, mc_vfs::VfsPath::Local(_)) {
+    if need.local && path.command_dir().is_none() {
         return Some(match path {
             mc_vfs::VfsPath::Archive { .. } => "Archive is read-only".into(),
             other => format!("Not supported on\n{}", other.display()),
@@ -73,16 +79,24 @@ fn refusal(need: Need, path: &mc_vfs::VfsPath) -> Option<String> {
 /// які вона знімає, — до будь-якого `await`.
 pub(crate) struct Origin {
     pub(crate) dir: mc_vfs::VfsPath,
-    pub(crate) marks: Option<Target>,
+    pub(crate) marks: Option<Marked>,
+}
+
+/// Позначки, які знімає кінець операції (SO-5.3): панель-джерело і самі
+/// записи, позначені на старті, — позначене вже після старту лишається
+/// (R-51).
+#[derive(Clone)]
+pub(crate) struct Marked {
+    pub(crate) panel: Target,
+    pub(crate) paths: std::collections::HashSet<mc_vfs::VfsPath>,
 }
 
 /// Команда атрибутів, що йде (Chmod, Chown, Advanced chown, SO-5.6): панель,
 /// з якої почали, «Ignore all» і що вийшло — для одного кінця (`fs_finish`).
 pub(crate) struct FsOperation {
     source: Target,
-    ignore_all: bool,
-    errors: usize,
-    aborted: bool,
+    /// Облік — той самий, що в копіюванні й видаленні (archReview261122 П1).
+    tally: mc_fileops::Tally,
 }
 
 impl McShell {
@@ -99,7 +113,7 @@ impl McShell {
     }
 
     /// Звідки почалась операція над `targets`. `single` — команда лише над
-    /// записом під курсором (Shift+F5, Shift+F6): позначок вона не чіпає,
+    /// записом під курсором (Sht-F5, Sht-F6): позначок вона не чіпає,
     /// навіть коли запис серед позначених (`file.c:3655`, `!force_single`).
     pub(crate) fn fs_origin(&self, targets: &[crate::operations::Target], single: bool) -> Origin {
         Origin { dir: self.list(self.active).cwd.clone(), marks: self.marks_target(targets).filter(|_| !single) }
@@ -107,32 +121,32 @@ impl McShell {
 
     /// Початок команди атрибутів: «Ignore all» — заново.
     pub(crate) fn attrs_begin(&mut self) {
-        let source = self.content_dir_target(self.active);
-        self.session.attrs = Some(FsOperation { source, ignore_all: false, errors: 0, aborted: false });
+        let source = self.panel_in_target(self.active);
+        self.session.attrs = Some(FsOperation { source, tally: mc_fileops::Tally::default() });
     }
 
     /// «Ignore all» уже відповіли: до кінця команди помилки — без питань.
     pub(crate) fn attrs_ignore_all(&self) -> bool {
-        self.session.attrs.as_ref().is_some_and(|op| op.ignore_all)
+        self.session.attrs.as_ref().is_some_and(|op| op.tally.ignore_all())
     }
 
-    pub(crate) fn attrs_set_ignore_all(&mut self) {
-        if let Some(op) = self.session.attrs.as_mut() {
-            op.ignore_all = true;
-        }
+    /// Відповідь людини на помилку файла (`Tally::answered`): `true` —
+    /// повторити.
+    pub(crate) fn attrs_answered(&mut self, answer: mc_fileops::OnError) -> bool {
+        self.session.attrs.as_mut().is_some_and(|op| op.tally.answered(answer))
     }
 
     /// Файл не вдався (пропущено чи повідомлено).
     pub(crate) fn attrs_error(&mut self) {
         if let Some(op) = self.session.attrs.as_mut() {
-            op.errors += 1;
+            op.tally.failed();
         }
     }
 
     /// Abort, Cancel чи Esc на заглушці: решту не оброблено.
     pub(crate) fn attrs_abort(&mut self) {
         if let Some(op) = self.session.attrs.as_mut() {
-            op.aborted = true;
+            op.tally.abort();
         }
     }
 
@@ -143,20 +157,30 @@ impl McShell {
             self.refresh_both(cx);
             return;
         };
-        self.fs_finish(Some(&op.source), op.errors, op.aborted, cx);
+        self.fs_finish(Some(&op.source), None, op.tally.errors() == 0 && !op.tally.aborted(), cx);
     }
 
     /// Один кінець файлової команди (SO-5.3): позначки знімаються лише з
-    /// панелі-джерела, лише поки вона в тому самому каталозі, лише без Abort і
-    /// помилок — після них позначене лишається для повтору (MC знімає лише
-    /// оброблені, `file.c:3654`); перечитуються обидві панелі; чекачі
-    /// `zmc-cmd` відпускаються.
-    pub(crate) fn fs_finish(&mut self, marks: Option<&Target>, errors: usize, aborted: bool, cx: &mut Context<Self>) {
+    /// панелі-джерела, лише поки вона в тому самому каталозі, лише коли
+    /// оброблено все (`all_done`: без Abort, помилок і свідомого пропуску,
+    /// TA-5.3) — інакше позначене лишається для повтору (MC знімає лише
+    /// оброблені, `file.c:3654`); перечитуються обидві панелі. Відповідь
+    /// `zmc-cmd` тут не кінчається: її частину тримає сама дія — операція
+    /// (`op_finished`) чи задача з файлами (`FsTaskEnd`, AO-3.4, R-400).
+    /// `only` — записи, позначені на старті: лише з них (позначене пізніше
+    /// лишається); `None` — усі.
+    pub(crate) fn fs_finish(&mut self, marks: Option<&Target>, only: Option<&std::collections::HashSet<mc_vfs::VfsPath>>, all_done: bool, cx: &mut Context<Self>) {
         if let Some(side) = marks.and_then(|marks| self.target_side(marks))
-            && !aborted
-            && errors == 0
+            && all_done
         {
-            self.list_mut(side).marked.clear();
+            match only {
+                None => self.list_mut(side).marked.clear(),
+                Some(only) => {
+                    let list = self.list_mut(side);
+                    let kept: Vec<usize> = list.marked.iter().copied().filter(|index| list.entries().get(*index).is_none_or(|entry| !only.contains(&entry.path()))).collect();
+                    list.marked = kept.into_iter().collect();
+                }
+            }
         }
         self.refresh_both(cx);
         cx.notify();
@@ -189,7 +213,7 @@ mod tests {
         assert!(refusal(source, &markdown()).is_none() && refusal(target, &markdown()).is_none(), "F6 з документа Markdown — рушію");
         assert!(refusal(source, &archive()).is_some());
         let (source, _) = needs(FsCommand::MoveSingle);
-        assert!(refusal(source, &markdown()).is_some(), "Shift+F6 у документі — ні");
+        assert!(refusal(source, &markdown()).is_some(), "Sht-F6 у документі — ні");
         let (source, _) = needs(FsCommand::EditSymlink);
         assert!(refusal(source, &archive()).is_some());
         assert!(refusal(source, &local).is_none());

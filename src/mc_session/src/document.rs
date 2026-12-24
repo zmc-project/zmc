@@ -5,7 +5,6 @@
 use crate::asked::{Ask as _, AskStream as _};
 use crate::Deliver as _;
 use std::cell::RefCell;
-use std::future::Future;
 use std::os::unix::ffi::OsStrExt as _;
 use std::rc::Rc;
 
@@ -129,7 +128,29 @@ impl EntryKey {
     /// Файл пункту для перегляду (PT-5.10): файл — одразу, відповідь —
     /// початок файла й позиція.
     pub fn view(&self) -> Option<crate::Found<crate::ViewFile, Viewed>> {
-        self.object().map(|object| object.view())
+        self.viewer().view()
+    }
+
+    /// Пункт для показу, що питатиме його файл не раз, а ключа не тримає.
+    pub fn viewer(&self) -> EntryView {
+        EntryView { entry: self.entry, object: self.object.clone(), session: self.session.clone() }
+    }
+}
+
+/// Пункт лише для перегляду (`EntryKey::viewer`): ключ і закриття — в екрана.
+#[derive(Clone)]
+pub struct EntryView {
+    entry: u64,
+    object: Option<(Entry, u64)>,
+    session: std::rc::Weak<crate::session::Inner>,
+}
+
+impl EntryView {
+    /// Теперішній файл пункту (PT-5.10) — на поточному з'єднанні сесії;
+    /// `None` — сесії вже нема.
+    pub fn view(&self) -> Option<crate::Found<crate::ViewFile, Viewed>> {
+        let session = self.session.upgrade().map(crate::Session::from_inner)?;
+        Some(session.entry_object(self.entry, self.object.as_ref()).view())
     }
 }
 
@@ -171,7 +192,14 @@ pub struct Viewed {
     pub buffered: bool,
     /// У буфері є незбережене (`buffered`).
     pub modified: bool,
+    /// Сторінка документа (`buffered`): знімок закодовано нею; порожня —
+    /// UTF-8 (FO-2.3, FO-11.2).
+    pub codepage: String,
 }
+
+/// Відкритий пункт (`Entry::open`): знімок, об'єкт документа, приймач подій і
+/// решта подій.
+pub type EntryOpened = (Opened, Document, mpsc::UnboundedSender<Event>, mpsc::UnboundedReceiver<Event>);
 
 impl Entry {
     /// Відкриває буфер пункту в Opsbox (PT-5.9). Файл не в UTF-8 читається
@@ -183,7 +211,7 @@ impl Entry {
         &self,
         fallback: &str,
         size_limit: u64,
-    ) -> impl Future<Output = VfsResult<(Opened, Document, mpsc::UnboundedSender<Event>, mpsc::UnboundedReceiver<Event>)>> + 'static + use<> {
+    ) -> crate::Reply<VfsResult<EntryOpened>> {
         let (events, received) = mpsc::unbounded();
         let listener: document_listener::Client = capnp_rpc::new_client(Listener(events.clone()));
         let collected = Rc::new(RefCell::new(Vec::new()));
@@ -193,56 +221,50 @@ impl Entry {
         request.get().set_size_limit(size_limit);
         request.get().set_listener(listener);
         request.get().set_text(sink);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
-            let head = crate::host::take(reply.get().and_then(|r| r.get_result()), read_head)?;
-            finish_open(head, collected, events, received).await
-        }
+        let head = request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), read_head)
+        });
+        head.then(move |head| async move { finish_open(head?, collected, events, received).await })
     }
 
     /// Файл пункту для перегляду (PT-5.10, PT-6.23): файл — одразу, його
     /// методи можна кликати до відповіді.
     pub fn view(&self) -> crate::Found<crate::ViewFile, Viewed> {
-        let (pipeline, promise) = self.client.view_request().ask_with();
-        let object = crate::viewfile::from_client(pipeline.get_file());
-        crate::Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err(rpc)?;
-                crate::host::take(reply.get().and_then(|r| r.get_result()), |viewed| {
-                    Ok(Viewed { probe: crate::viewfile::read_probe(viewed.get_probe()?)?, pos: viewed.has_pos().then(|| viewed.get_pos().and_then(convert::read_file_pos)).transpose()?, buffered: viewed.get_buffered(), modified: viewed.get_modified() })
-                })
-            }),
-        }
+        let (pipeline, reply) = self.client.view_request().ask_with(|reply| {
+            let reply = reply.map_err(rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), |viewed| {
+                Ok(Viewed { probe: crate::viewfile::read_probe(viewed.get_probe()?)?, pos: viewed.has_pos().then(|| viewed.get_pos().and_then(convert::read_file_pos)).transpose()?, buffered: viewed.get_buffered(), modified: viewed.get_modified(), codepage: convert::text(viewed.get_codepage()?)? })
+            })
+        });
+        crate::Found { object: crate::viewfile::from_client(pipeline.get_file()), reply }
     }
 
     /// Інший показ пункту. Результат — черзі звільнень (PT-5.1): помилку
     /// транспорту вона відрізняє від решти.
-    pub fn set_how(&self, how: EntryHow) -> impl Future<Output = capnp::Result<()>> + 'static + use<> {
+    pub fn set_how(&self, how: EntryHow) -> crate::Reply<capnp::Result<()>> {
         let mut request = self.client.set_how_request();
         request.get().set_how(how.wire());
-        let sent = request.ask();
-        async move { sent.await.map(drop) }
+        request.ask(|reply| reply.map(drop))
     }
 
     /// Позиція у файлі без закриття (PT-5.11).
-    pub fn save_pos(&self, pos: &mc_textfile::FilePos) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn save_pos(&self, pos: &mc_textfile::FilePos) -> crate::Reply<()> {
         let mut request = self.client.save_pos_request();
         convert::write_file_pos(request.get().init_pos(), pos);
-        crate::host::fire("Entry.savePos", request.ask())
+        request.ask(crate::host::fire("Entry.savePos"))
     }
 
     /// Закрити пункт (EK-3.4) і записати позицію `pos`. Результат — як у
     /// `set_how`.
-    pub fn close(&self, discard: bool, pos: Option<&mc_textfile::FilePos>) -> impl Future<Output = capnp::Result<()>> + 'static + use<> {
+    pub fn close(&self, discard: bool, pos: Option<&mc_textfile::FilePos>) -> crate::Reply<capnp::Result<()>> {
         let mut request = self.client.close_request();
         request.get().set_discard(discard);
         if let Some(pos) = pos {
             convert::write_file_pos(request.get().init_pos(), pos);
             request.get().set_has_pos(true);
         }
-        let sent = request.ask();
-        async move { sent.await.map(drop) }
+        request.ask(|reply| reply.map(drop))
     }
 }
 
@@ -553,9 +575,13 @@ impl DocMirror {
                     this.try_open();
                 }
                 Ok(_) => {}
-                Err(VfsError::NotFound) => this.0.events.deliver(Event::Gone),
-                // Збій зв'язку — наступне з'єднання спробує знову.
-                Err(_) => {}
+                // Відмова старої спроби — уже не про цей документ (AO-1.4,
+                // R-478): новіша спроба скаже своє.
+                Err(VfsError::NotFound) if this.0.session.still(attempt) => this.0.events.deliver(Event::Gone),
+                Err(VfsError::NotFound) => {}
+                // Збій зв'язку — наступне з'єднання спробує знову (CE-1.2).
+                Err(VfsError::Lost(_)) => {}
+                Err(err) => log::warn!("document: {err}"),
             }
         })
     }
@@ -636,7 +662,7 @@ impl DocMirror {
     /// до воріт вони лишаються невідісланими й ідуть на відкритті
     /// (постачальник). Мітку дзеркало пам'ятає завжди (PT-5.2): правка, що
     /// пішла в з'єднання, яке вже мертве, теж опиниться серед невідісланих.
-    pub fn edit(&self, ops: &[text::Operation], step: u32) -> futures::future::LocalBoxFuture<'static, ()> {
+    pub fn edit(&self, ops: &[text::Operation], step: u32) -> crate::Reply<()> {
         {
             let mut tags = self.0.tags.borrow_mut();
             for op in ops {
@@ -646,8 +672,8 @@ impl DocMirror {
             }
         }
         match &*self.0.gate.borrow() {
-            Gate::Open => Box::pin(self.document().edit(ops, &vec![step; ops.len()])),
-            Gate::Closed(_) => Box::pin(async {}),
+            Gate::Open => self.document().edit(ops, &vec![step; ops.len()]),
+            Gate::Closed(_) => crate::Reply::ready(()),
         }
     }
 
@@ -658,65 +684,61 @@ impl DocMirror {
 
     /// Undo (Redo — `redo`) історії документа (DJ-3.2). Тим самим об'єктом,
     /// що й правки, — після них (DJ-3.4). Ворота зачинено — одразу відмова
-    /// (DJ-3.5); `Ok(None)` — скасовувати нічого.
-    pub fn undo(&self, redo: bool) -> impl Future<Output = VfsResult<Option<Undone>>> + 'static + use<> {
-        let undo = self.is_open().then(|| (self.document().undo(redo), self.tag_mark()));
-        async move {
-            match undo {
-                Some((undo, mark)) => {
-                    let undone = undo.await;
-                    mark.confirm(&undone);
-                    undone
-                }
-                None => Err(no_connection()),
-            }
+    /// (DJ-3.5); `Ok(None)` — скасовувати нічого, і так само, коли з'єднання
+    /// впало посеред виклику: зробив Opsbox Undo — правки прийдуть після
+    /// повторного підключення (DJ-3.7).
+    pub fn undo(&self, redo: bool) -> crate::Reply<VfsResult<Option<Undone>>> {
+        if !self.is_open() {
+            return crate::Reply::ready(Err(no_connection()));
         }
+        let mark = self.tag_mark();
+        self.document().undo(redo).map(move |undone| {
+            mark.confirm(&undone);
+            match undone {
+                Err(VfsError::Lost(_)) => Ok(None),
+                other => other,
+            }
+        })
     }
 
     /// Запис: ворота зачинено — одразу відмова (DJ-3.6).
-    pub fn save(&self, options: &SaveOptions) -> impl Future<Output = VfsResult<Saved>> + 'static + use<> {
-        let save = self.is_open().then(|| (self.document().save(options), self.tag_mark()));
-        async move {
-            match save {
-                Some((save, mark)) => {
-                    let saved = save.await;
-                    mark.confirm(&saved);
-                    saved
-                }
-                None => Err(no_connection()),
-            }
+    pub fn save(&self, options: &SaveOptions) -> crate::Reply<VfsResult<Saved>> {
+        if !self.is_open() {
+            return crate::Reply::ready(Err(no_connection()));
         }
+        let mark = self.tag_mark();
+        self.document().save(options).map(move |saved| {
+            mark.confirm(&saved);
+            saved
+        })
     }
 
     /// Save As: запис, що влився в інший документ, віддає дзеркало репліки
     /// пункту в ньому (PT-5.12).
-    pub fn save_as(&self, path: &VfsPath, line_breaks: u8, options: &SaveOptions) -> impl Future<Output = VfsResult<Saved>> + 'static + use<> {
-        let save = self.is_open().then(|| (self.document().save_as(path, line_breaks, options), self.tag_mark()));
-        let (session, entry) = (self.0.session.clone(), self.0.entry);
-        async move {
-            match save {
-                Some((save, mark)) => {
-                    let saved = save.await;
-                    mark.confirm(&saved);
-                    match saved {
-                        Ok(Saved::Joined(Joined { opening: Some(opening), .. })) => Ok(Saved::Joined(Joined { opening: None, mirror: Some(Box::new(session.mirror_of(entry, *opening))) })),
-                        other => other,
-                    }
-                }
-                None => Err(no_connection()),
-            }
+    pub fn save_as(&self, path: &VfsPath, line_breaks: u8, options: &SaveOptions) -> crate::Reply<VfsResult<Saved>> {
+        if !self.is_open() {
+            return crate::Reply::ready(Err(no_connection()));
         }
+        let mark = self.tag_mark();
+        let (session, entry) = (self.0.session.clone(), self.0.entry);
+        self.document().save_as(path, line_breaks, options).map(move |saved| {
+            mark.confirm(&saved);
+            match saved {
+                Ok(Saved::Joined(Joined { opening: Some(opening), dropped, .. })) => Ok(Saved::Joined(Joined { opening: None, mirror: Some(Box::new(session.mirror_of(entry, *opening))), dropped })),
+                other => other,
+            }
+        })
     }
 
     /// Кодова сторінка: ворота зачинено — відмова, сторінка не міняється.
-    pub fn set_charset(&self, name: &str) -> VfsResult<impl Future<Output = ()> + 'static + use<>> {
+    pub fn set_charset(&self, name: &str) -> VfsResult<crate::Reply<VfsResult<()>>> {
         if !self.is_open() {
             return Err(no_connection());
         }
         Ok(self.document().set_charset(name))
     }
 
-    pub fn set_line_breaks(&self, line_breaks: u8) -> VfsResult<impl Future<Output = ()> + 'static + use<>> {
+    pub fn set_line_breaks(&self, line_breaks: u8) -> VfsResult<crate::Reply<()>> {
         if !self.is_open() {
             return Err(no_connection());
         }
@@ -767,7 +789,7 @@ pub struct SaveOptions {
 /// Що вийшло із запису.
 #[derive(Debug)]
 pub enum Saved {
-    Saved(i64),
+    Saved(Written),
     /// Save As у файл, відкритий іншим документом без правок: екран має
     /// стати екраном того документа (SPEC §45.4); репліка пункту в ньому —
     /// у самій відповіді (PT-5.12).
@@ -775,11 +797,32 @@ pub enum Saved {
     Modified,
 }
 
+impl Saved {
+    /// Пункти сесії, зняті записом (SPEC save-end SE-4.3): Save As перевів
+    /// пункт туди, де вже стояв інший пункт сесії. Їхні екрани вікно
+    /// закриває.
+    pub fn dropped(&self) -> &[u64] {
+        match self {
+            Saved::Saved(written) => &written.dropped,
+            Saved::Joined(joined) => &joined.dropped,
+            Saved::Modified => &[],
+        }
+    }
+}
+
+/// Записано: час зміни файла й зняті пункти сесії.
+#[derive(Debug)]
+pub struct Written {
+    pub mtime: i64,
+    pub dropped: Vec<u64>,
+}
+
 /// Репліка документа, у який уллється Save As (PT-5.12): відповідь запису
 /// несе її стан, текст прийшов потоком, знімок — першою подією.
 pub struct Joined {
     opening: Option<Box<Opening>>,
     mirror: Option<Box<crate::OpenedDocument>>,
+    dropped: Vec<u64>,
 }
 
 impl Joined {
@@ -824,16 +867,12 @@ impl Documents {
         let mut request = self.client.add_request();
         convert::write_doc_place(request.get().init_place(), place);
         request.get().set_how(how.wire());
-        let (pipeline, promise) = request.ask_with();
-        let object = Entry { client: pipeline.get_entry() };
-        crate::Found {
-            object,
-            reply: Box::pin(async move {
-                let reply = promise.await.map_err(rpc)?;
-                let reply = reply.get().map_err(rpc)?;
-                Ok((reply.get_number(), reply.get_existed()))
-            }),
-        }
+        let (pipeline, reply) = request.ask_with(|reply| {
+            let reply = reply.map_err(rpc)?;
+            let reply = reply.get().map_err(rpc)?;
+            Ok((reply.get_number(), reply.get_existed()))
+        });
+        crate::Found { object: Entry { client: pipeline.get_entry() }, reply }
     }
 
     /// Пункт за номером без репліки — для черги звільнень і дій ключа після
@@ -845,47 +884,46 @@ impl Documents {
     }
 
     /// Список сесії, у порядку номерів.
-    pub fn list(&self) -> impl Future<Output = VfsResult<Vec<EntryInfo>>> + 'static + use<> {
+    pub fn list(&self) -> crate::Reply<VfsResult<Vec<EntryInfo>>> {
         let request = self.client.list_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             read_entries(reply.get().and_then(|r| r.get_entries()).map_err(rpc)?)
-        }
+        })
     }
 
     /// Пункти, незбережене яких пропаде, якщо закрити сесію (EK-4.3).
-    pub fn closing(&self) -> impl Future<Output = VfsResult<Vec<EntryInfo>>> + 'static + use<> {
+    pub fn closing(&self) -> crate::Reply<VfsResult<Vec<EntryInfo>>> {
         let request = self.client.closing_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             read_entries(reply.get().and_then(|r| r.get_entries()).map_err(rpc)?)
-        }
+        })
     }
 
     /// Репліка пункту на новому з'єднанні (P-5.8): знімок — подією в
     /// наявний канал.
-    pub(crate) fn attach_into(&self, entry: u64, version: &clock::Global, events: mpsc::UnboundedSender<Event>) -> impl Future<Output = VfsResult<Document>> + 'static + use<> {
+    pub(crate) fn attach_into(&self, entry: u64, version: &clock::Global, events: mpsc::UnboundedSender<Event>) -> crate::Reply<VfsResult<Document>> {
         self.attach_with(entry, version, capnp_rpc::new_client(Listener(events)))
     }
 
     /// Те саме з приймачем, який дав власник (дзеркало з воротами).
-    pub(crate) fn attach_with(&self, entry: u64, version: &clock::Global, listener: document_listener::Client) -> impl Future<Output = VfsResult<Document>> + 'static + use<> {
+    pub(crate) fn attach_with(&self, entry: u64, version: &clock::Global, listener: document_listener::Client) -> crate::Reply<VfsResult<Document>> {
         let mut request = self.client.attach_request();
         request.get().set_number(entry);
         textops::write_version(request.get().init_version(textops::version_len(version)), version);
         request.get().set_listener(listener);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |attached| Ok(Document { client: attached.get_document()? }))
-        }
+        })
     }
 
     /// Репліка на новому з'єднанні для клієнта з'єднання (Opsbox `ops://`,
     /// тести): об'єкт документа й канал подій, першою в якому — знімок.
-    pub fn attach(&self, entry: u64, version: &clock::Global) -> impl Future<Output = VfsResult<(Document, mpsc::UnboundedReceiver<Event>)>> + 'static + use<> {
+    pub fn attach(&self, entry: u64, version: &clock::Global) -> crate::Reply<VfsResult<(Document, mpsc::UnboundedReceiver<Event>)>> {
         let (events, received) = mpsc::unbounded();
-        let attached = self.attach_into(entry, version, events);
-        async move { Ok((attached.await?, received)) }
+        self.attach_into(entry, version, events).map(move |attached| Ok((attached?, received)))
     }
 }
 
@@ -925,6 +963,11 @@ async fn finish_open(
     Ok((Opened { replica, buffer_id, size, pos, text, ops, state }, document, events, received))
 }
 
+/// Пункти сесії, зняті записом (`Saved.dropped`).
+fn read_dropped(input: saved::Reader<'_>) -> capnp::Result<Vec<u64>> {
+    Ok(input.get_dropped()?.iter().collect())
+}
+
 fn write_options(mut out: mc_proto::opsbox_capnp::save_options::Builder<'_>, options: &SaveOptions) {
     out.set_check_modified(options.check_modified);
 }
@@ -932,16 +975,15 @@ fn write_options(mut out: mc_proto::opsbox_capnp::save_options::Builder<'_>, opt
 /// Відповідь запису; `Joined` — лише в Save As, якому є куди взяти репліку.
 fn read_saved(input: saved::Reader<'_>) -> capnp::Result<Saved> {
     Ok(match input.which()? {
-        saved::Saved(mtime) => Saved::Saved(mtime),
+        saved::Saved(mtime) => Saved::Saved(Written { mtime, dropped: read_dropped(input)? }),
         saved::Joined(_) => return Err(convert::rpc_failure(VfsError::Protocol("Save joined another document".into()))),
         saved::Modified(_) => Saved::Modified,
     })
 }
 
 impl Document {
-    /// Свої правки з мітками кроків (по одній на правку) — в Opsbox. Запит
-    /// іде одразу, у порядку викликів.
-    pub fn edit(&self, ops: &[text::Operation], steps: &[u32]) -> impl Future<Output = ()> + 'static + use<> {
+    /// Свої правки з мітками кроків (по одній на правку) — в Opsbox.
+    pub fn edit(&self, ops: &[text::Operation], steps: &[u32]) -> crate::Reply<()> {
         let mut request = self.client.edit_request();
         let mut list = request.get().init_ops(ops.len() as u32);
         for (index, op) in ops.iter().enumerate() {
@@ -949,44 +991,39 @@ impl Document {
             textops::write_op(out.reborrow(), op);
             out.set_step(u64::from(steps.get(index).copied().unwrap_or(0)));
         }
-        let sent = request.ask();
         // Обрив — у журнал: правки, яких Opsbox не прийняв, відновить
         // повторне підключення (P-5.8), людині тут нічого вирішувати.
-        async move {
-            if let Err(err) = sent.await {
-                log::warn!("document edit: {err}");
-            }
-        }
+        request.ask(crate::host::fire("document edit"))
     }
 
     /// Undo чи Redo в Opsbox (DJ-3.2).
-    pub fn undo(&self, redo: bool) -> impl Future<Output = VfsResult<Option<Undone>>> + 'static + use<> {
+    pub fn undo(&self, redo: bool) -> crate::Reply<VfsResult<Option<Undone>>> {
         let mut request = self.client.undo_request();
         request.get().set_redo(redo);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let reply = reply.get().map_err(rpc)?;
             if !reply.get_done() {
                 return Ok(None);
             }
             let ops = textops::read_ops(reply.get_ops().map_err(rpc)?).map_err(rpc)?;
             Ok(Some(Undone { ops, cursor: reply.get_cursor() as usize }))
-        }
+        })
     }
 
-    pub fn save(&self, options: &SaveOptions) -> impl Future<Output = VfsResult<Saved>> + 'static + use<> {
+    pub fn save(&self, options: &SaveOptions) -> crate::Reply<VfsResult<Saved>> {
         let mut request = self.client.save_request();
         write_options(request.get().init_options(), options);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), read_saved)
-        }
+        })
     }
 
     /// «Save As» у `path` з переносами `line_breaks` (0 — як були).
     /// Запис, що влився в документ, відкритий іншим екраном (PT-5.12), несе
     /// репліку того документа: текст — потоком, знімок — першою подією.
-    pub fn save_as(&self, path: &VfsPath, line_breaks: u8, options: &SaveOptions) -> impl Future<Output = VfsResult<Saved>> + 'static + use<> {
+    pub fn save_as(&self, path: &VfsPath, line_breaks: u8, options: &SaveOptions) -> crate::Reply<VfsResult<Saved>> {
         let (events, received) = mpsc::unbounded();
         let listener: document_listener::Client = capnp_rpc::new_client(Listener(events.clone()));
         let collected = Rc::new(RefCell::new(Vec::new()));
@@ -997,29 +1034,41 @@ impl Document {
         write_options(request.get().init_options(), options);
         request.get().set_listener(listener);
         request.get().set_text(sink);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        let read = request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let joined = crate::host::take(reply.get().and_then(|r| r.get_result()), |saved| match saved.which()? {
-                saved::Joined(state) => Ok(Some(read_head(state?)?)),
+                saved::Joined(state) => Ok(Some((read_head(state?)?, read_dropped(saved)?))),
                 _ => Ok(None),
             })?;
             match joined {
-                Some(head) => Ok(Saved::Joined(Joined { opening: Some(Box::new(finish_open(head, collected, events, received).await?)), mirror: None })),
-                None => crate::host::take(reply.get().and_then(|r| r.get_result()), read_saved),
+                Some(joined) => Ok(Err(joined)),
+                None => crate::host::take(reply.get().and_then(|r| r.get_result()), read_saved).map(Ok),
             }
-        }
+        });
+        // Запис, що влився: текст документа дочитується з потоку після відповіді.
+        read.then(move |read| async move {
+            match read? {
+                Ok(saved) => Ok(saved),
+                Err((head, dropped)) => Ok(Saved::Joined(Joined { opening: Some(Box::new(finish_open(head, collected, events, received).await?)), mirror: None, dropped })),
+            }
+        })
     }
 
-    pub fn set_charset(&self, name: &str) -> impl Future<Output = ()> + 'static + use<> {
+    /// Сторінка документа: відмова Opsbox (невідома сторінка, байти не
+    /// складаються) лишає формат тим самим (R-12).
+    pub fn set_charset(&self, name: &str) -> crate::Reply<VfsResult<()>> {
         let mut request = self.client.set_charset_request();
         request.get().set_name(name);
-        async move { crate::host::fire("document", request.ask()).await }
+        request.ask(move |reply| {
+            let reply = reply.map_err(crate::rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), |_| Ok(()))
+        })
     }
 
-    pub fn set_line_breaks(&self, line_breaks: u8) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn set_line_breaks(&self, line_breaks: u8) -> crate::Reply<()> {
         let mut request = self.client.set_line_breaks_request();
         request.get().set_line_breaks(line_breaks);
-        async move { crate::host::fire("document", request.ask()).await }
+        request.ask(crate::host::fire("document"))
     }
 }
 

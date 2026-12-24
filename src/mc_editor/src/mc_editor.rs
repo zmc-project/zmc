@@ -16,6 +16,7 @@ pub mod extensions;
 mod line_axer;
 pub mod marks;
 mod offsets;
+mod shown;
 mod syntax;
 
 pub use line_axer::{CONTINUATION_INDENT, LineAxer};
@@ -26,13 +27,32 @@ pub use editor::actions as zed;
 
 use gpui::{AppContext as _, Context, Entity, HighlightStyle, Task, Window};
 use mc_textfile::usertext::UserText as _;
+use language::language_settings::LanguageSettings;
 use multi_buffer::{MultiBufferOffset, ToOffset as _};
 
 /// Позначки переносу видимих рядків (`McEditor::wrap_marks`).
+/// Подання буфера обміну з вертикальним блоком редактора: ширина й рядки
+/// (R-152). Лише ZMC читає його; решта бачить текст.
+const COLUMN_MIME: &str = "application/x-zmc-column";
+
+/// Місце блоку якорями буфера (`McEditor::block_place`).
+#[derive(Clone, Debug)]
+pub struct BlockPlace(Vec<(Anchor, Anchor)>);
+
 pub struct WrapMarks {
     /// На яку частку рядка прокручено вище першого видимого.
     pub offset: f32,
     pub marks: Vec<WrapMark>,
+}
+
+/// Шви вигляду (`McEditor::chunk_seams`).
+pub struct Seams {
+    /// На яку частку рядка прокручено вище першого видимого.
+    pub offset: f32,
+    /// Горизонтальна прокрутка в колонках.
+    pub left: f32,
+    /// Рядок екрана від першого видимого і колонка, де кінчається його текст.
+    pub rows: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,7 +104,7 @@ pub fn set_syntax_size_limit(bytes: u64, cx: &mut gpui::App) {
     syntax::set_size_limit((bytes > 0).then_some(bytes as usize), cx)
 }
 
-/// Тема Zed змінилась (Ctrl+S, скін, конфіг): кольори мов — за нею, відкриті
+/// Тема Zed змінилась (Ctl-s, скін, конфіг): кольори мов — за нею, відкриті
 /// буфери перемальовуються.
 pub fn syntax_theme_changed(cx: &mut gpui::App) {
     syntax::theme_changed(cx)
@@ -157,7 +177,7 @@ struct Block {
     kind: MarkKind,
     start: Anchor,
     /// `None` — позначення триває, кінець іде за курсором (`mark2 = -1`):
-    /// режим Shift+F3 / Alt+F3.
+    /// режим Sht-F3 / Alt-F3.
     end: Option<Anchor>,
 }
 
@@ -175,7 +195,7 @@ enum Marks {
     Pieces(Pieces),
 }
 
-/// Закладка: поставлена рукою (Alt+K) чи «Find all» (`EDITOR_BOOKMARK_COLOR`,
+/// Закладка: поставлена рукою (Alt-k) чи «Find all» (`EDITOR_BOOKMARK_COLOR`,
 /// `EDITOR_BOOKMARK_FOUND_COLOR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookmarkKind {
@@ -272,8 +292,6 @@ impl Status {
 pub struct McEditor {
     pub path: PathBuf,
     pub editor: Entity<editor::Editor>,
-    /// «Save anyway?» уже підтверджено для цього запису.
-    pub skip_mtime_check: bool,
     /// Файл із переносами CR (старий Mac): буфер тримає `\n`, у файл —
     /// `\r`. Спільне з редактором-близнюком того самого буфера.
     cr_breaks: std::rc::Rc<std::cell::Cell<bool>>,
@@ -293,12 +311,17 @@ pub struct McEditor {
     shown_marks: RefCell<Vec<Range<usize>>>,
     /// Виділення Zed, яке вже перенесено у виділення (миша).
     mirrored: RefCell<Vec<Range<usize>>>,
+    /// Байт, звідки тягнуть мишею (I-4.17e): береться з точки натискання на
+    /// першому кроці протягування, далі текст під нею може прокрутитися.
+    drag_from: Option<usize>,
     /// Чи ввімкнено перенос (ширина переносу до показу, `prepare`).
     wrap_on: Cell<bool>,
     /// Рядків екрана в полі редактора, заданих до першого показу (`prepare`):
     /// Zed знає їх лише після першої розкладки, а прокрутка до низу й сторінки
     /// потрібні раніше (SPEC instant-open FO-9.1).
     rows: Cell<f64>,
+    /// Рух екрана: показане відстає від місця (SPEC §64).
+    slide: std::rc::Rc<RefCell<shown::Slide>>,
     /// Шматок із власним розбором, поки репліку не розібрано (FO-7.5).
     chunk: RefCell<Option<chunk_colors::ChunkColors>>,
     /// Режим заміни (Insert): набране заміняє знак під курсором.
@@ -466,23 +489,6 @@ impl McEditor {
         });
     }
 
-    /// Прокрутка на `delta` екранних рядків, без руху курсора (переглядач).
-    /// Униз — не далі останньої сторінки: низ упирається в кінець файла, а
-    /// не відкриває порожній екран (`mcview_ascii_move_down`; codeReview261009
-    /// #25).
-    pub fn scroll_lines<T: 'static>(&self, delta: f64, window: &mut Window, cx: &mut Context<T>) {
-        let rows = self.rows.get();
-        self.editor.update(cx, |editor, cx| {
-            let mut position = editor.scroll_position(cx);
-            let mut y = (position.y + delta).max(0.);
-            if delta > 0. {
-                y = y.min(last_page_y(editor, rows, window, cx).max(position.y));
-            }
-            position.y = y;
-            editor.set_scroll_position(position, window, cx);
-        });
-    }
-
     /// Прокрутка на `delta` колонок (переглядач без переносу).
     pub fn scroll_columns<T: 'static>(&self, delta: f64, window: &mut Window, cx: &mut Context<T>) {
         self.editor.update(cx, |editor, cx| {
@@ -495,6 +501,7 @@ impl McEditor {
     /// На початок чи в кінець файла (переглядач).
     pub fn scroll_edge<T: 'static>(&self, bottom: bool, window: &mut Window, cx: &mut Context<T>) {
         let rows = self.rows.get();
+        self.stop_motion();
         self.editor.update(cx, |editor, cx| {
             let y = if bottom { last_page_y(editor, rows, window, cx) } else { 0. };
             editor.set_scroll_position(gpui::point(0., y), window, cx);
@@ -517,9 +524,19 @@ impl McEditor {
     /// рядка екрана і рядка екрана під останнім видимим — без вікна GPUI (ріст
     /// вікна файла, FO-2.5; рядок стану, FO-4.4).
     pub fn visible_points<T: 'static>(&self, cx: &mut Context<T>) -> ((u32, u32), (u32, u32)) {
+        self.points_of_screens(false, cx)
+    }
+
+    /// Те саме для всього, повз що екран їде: від показаного до місця (GL-5.6).
+    fn points_in_motion<T: 'static>(&self, cx: &mut Context<T>) -> ((u32, u32), (u32, u32)) {
+        self.points_of_screens(true, cx)
+    }
+
+    fn points_of_screens<T: 'static>(&self, in_motion: bool, cx: &mut Context<T>) -> ((u32, u32), (u32, u32)) {
         let rows = self.page_rows(cx).ceil() as u32;
         self.editor.update(cx, |editor, cx| {
-            let y = editor.scroll_position(cx).y.max(0.) as u32;
+            let place = editor.scroll_position(cx).y.max(0.);
+            let shown = if in_motion { shown::top(editor, cx) } else { place };
             let snapshot = editor.display_snapshot(cx);
             let max = snapshot.max_point().row().0;
             let at = |row: u32| {
@@ -528,7 +545,7 @@ impl McEditor {
                 let p = snapshot.display_point_to_point(point, text::Bias::Left);
                 (p.row, p.column)
             };
-            (at(y), at(y + rows + 1))
+            (at(place.min(shown) as u32), at(place.max(shown) as u32 + rows + 1))
         })
     }
 
@@ -549,17 +566,8 @@ impl McEditor {
             // по словах міряв би не тим шрифтом. Стиль — той, з яким
             // `Editor::render` будує елемент.
             let style = editor.style(cx).clone();
-            editor.set_style(style.clone(), window, cx);
-            let font_id = window.text_system().resolve_font(&style.text.font());
-            let font_size = style.text.font_size.to_pixels(window.rem_size());
-            let Ok(em_width) = window.text_system().em_width(font_id, font_size) else { return };
-            let em_layout_width = window.text_system().em_layout_width(font_id, font_size);
-            let gutter = editor.snapshot(window, cx).gutter_dimensions(font_id, font_size, &style, window, cx);
-            let wrap = if wrap_on {
-                width - gutter.width - gutter.margin - em_width * 2.
-            } else {
-                (em_layout_width * 512.).ceil()
-            };
+            editor.set_style(style, window, cx);
+            let Some(wrap) = wrap_width(editor, wrap_on, width, window, cx) else { return };
             editor.display_map.update(cx, |map, cx| {
                 map.set_wrap_width(Some(wrap), cx);
             });
@@ -568,6 +576,11 @@ impl McEditor {
 
     /// Чекає кінця фонового переносу Zed (FO-9.2): редактор стає на екран
     /// лише перенесеним, а доти на екрані лишається попередній кадр.
+    /// Перенос іде: розклад ще не відповідає ширині й налаштуванням.
+    pub fn is_wrapping<T: 'static>(&self, cx: &Context<T>) -> bool {
+        self.editor.read(cx).display_map.read(cx).is_rewrapping(cx)
+    }
+
     pub fn wrap_done<T: 'static>(&self, cx: &mut Context<T>) -> Task<()> {
         let editor = self.editor.downgrade();
         cx.spawn(async move |_, cx| {
@@ -586,9 +599,16 @@ impl McEditor {
     pub fn show_point_at_top<T: 'static>(&self, pos: mc_text::column::TextPos, window: &mut Window, cx: &mut Context<T>) {
         let line = self.line_text(pos.row, cx);
         let byte = mc_text::column::byte_col(&line, pos.column).get() as u32;
+        self.show_byte_at_top(pos.row, byte, window, cx);
+    }
+
+    /// Байт `byte` рядка буфера `row` — у першому рядку екрана: посеред
+    /// довгого рядка видно саме його, а не початок рядка (SS-2.5, R-65).
+    pub fn show_byte_at_top<T: 'static>(&self, row: u32, byte: u32, window: &mut Window, cx: &mut Context<T>) {
+        self.stop_motion();
         self.editor.update(cx, |editor, cx| {
             let snapshot = editor.display_snapshot(cx);
-            let point = snapshot.point_to_display_point(language::Point::new(pos.row, byte), text::Bias::Left);
+            let point = snapshot.point_to_display_point(language::Point::new(row, byte), text::Bias::Left);
             editor.set_scroll_position(gpui::point(0., f64::from(point.row().0)), window, cx);
         });
     }
@@ -628,6 +648,22 @@ impl McEditor {
         snapshot.text_for_range(language::Point::new(row, 0)..end).collect()
     }
 
+    /// Перший непорожній рядок тексту, не довший за `columns` знакомісць;
+    /// `None` — тексту нема.
+    pub fn first_words<T: 'static>(&self, columns: usize, cx: &Context<T>) -> Option<String> {
+        let snapshot = self.snapshot(cx);
+        let line: String = snapshot
+            .text_for_range(language::Point::new(0, 0)..snapshot.max_point())
+            .flat_map(str::chars)
+            .skip_while(|ch| ch.is_whitespace())
+            .take_while(|ch| *ch != '\n')
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(columns + 1)
+            .collect();
+        let line = mc_text::truncate_right(line.trim_end(), columns);
+        (!line.is_empty()).then_some(line)
+    }
+
     /// Каретка на місце `pos`, з прокруткою до нього.
     pub fn goto_pos<T: 'static>(&self, pos: mc_text::column::TextPos, window: &mut Window, cx: &mut Context<T>) {
         let line = self.line_text(pos.row, cx);
@@ -657,6 +693,7 @@ impl McEditor {
     /// переносом (у щойно створеного редактора його ще нема). Каретка — на
     /// цей рядок, а з `keep_caret` — лишається, якщо її рядок видно.
     fn scroll_line_to_top<T: 'static>(&self, line: u32, keep_caret: bool, window: &mut Window, cx: &mut Context<T>) {
+        self.stop_motion();
         let (caret_line, _) = self.caret_bytes(cx);
         let rows = self.page_rows(cx).max(1.) as u32;
         let move_caret = !keep_caret || caret_line < line || caret_line >= line + rows;
@@ -709,12 +746,14 @@ impl McEditor {
         cx: &mut Context<T>,
     ) -> Self {
         let saved = buffer.read(cx).version();
+        let slide = Default::default();
         // I-19.4: project = None.
         let editor = cx.new(|cx| {
             let mut editor = editor::Editor::for_buffer(buffer, None, window, cx);
-            // Виділення блоку не йде в PRIMARY: туди пише лише Shift+миша
+            // Виділення блоку не йде в PRIMARY: туди пише лише Sht-миша
             // (B-071).
             editor.set_selection_to_primary(false);
+            editor.shown_scroll = Some(shown::hook(&slide));
             // Як у MC: без номерів рядків (`line_state` вимкнено), без смуг
             // прокрутки й мінікарти.
             editor.set_show_gutter(false, cx);
@@ -740,7 +779,6 @@ impl McEditor {
         Self {
             path,
             editor,
-            skip_mtime_check: false,
             cr_breaks: Default::default(),
             charset: Default::default(),
             view_wrap: false,
@@ -749,8 +787,10 @@ impl McEditor {
             marks: None,
             shown_marks: RefCell::new(Vec::new()),
             mirrored: RefCell::new(Vec::new()),
+            drag_from: None,
             wrap_on: Cell::new(false),
             rows: Cell::new(0.),
+            slide,
             chunk: RefCell::new(None),
             overwrite: false,
             bookmarks: RefCell::new(Vec::new()),
@@ -891,13 +931,12 @@ impl McEditor {
     }
 
 
-    /// Alt+N (`ShowNumbers`): номери рядків у гуттері.
+    /// Alt-n (`ShowNumbers`): номери рядків у гуттері.
     /// Позначки переносу для видимих екранних рядків: `rows` рядків від
     /// першого видимого (плюс один на дробову прокрутку). Кожен — чи він
     /// продовження (гачок ↪ на початку) і чи розірваний (гачок ↩ у кінці).
     pub fn wrap_marks<T: 'static>(&self, rows: usize, window: &Window, cx: &mut Context<T>) -> WrapMarks {
-        let snapshot = self.editor.update(cx, |editor, cx| editor.snapshot(window, cx));
-        let scroll = snapshot.scroll_position().y;
+        let (snapshot, scroll) = self.editor.update(cx, |editor, cx| (editor.snapshot(window, cx), shown::top(editor, cx)));
         let first = scroll.floor().max(0.);
         // Продовження і чи з відступом: рядок на межі шматка — продовження
         // без відступу, і ↪ на ньому нема (FO-9.8).
@@ -923,11 +962,50 @@ impl McEditor {
         }
     }
 
+    /// Шви вигляду (FO-9.6, B-190): видимі рядки екрана, що обриваються
+    /// межею шматка там, де перенос по словах рядка не рвав би, — без
+    /// позначки такий рядок не відрізнити від кінця рядка файла. Перенос по
+    /// словах рве рядок, лише коли перше слово наступного рядка екрана не
+    /// влазить; влазить — рядок обірвала межа шматка. Межа, що збіглася зі
+    /// звичайним переносом, шва не дає. Колонки — ті самі, що в переносника
+    /// (`LineAxer::columns`), і з переносом, і без нього (512 колонок).
+    pub fn chunk_seams<T: 'static>(&self, rows: usize, window: &mut Window, cx: &mut Context<T>) -> Seams {
+        let wrap_on = self.wrap_on.get();
+        let (snapshot, wrap, top) = self.editor.update(cx, |editor, cx| {
+            let width = editor.last_bounds().map(|bounds| bounds.size.width);
+            let wrap = width.and_then(|width| wrap_width(editor, wrap_on, width, window, cx));
+            (editor.snapshot(window, cx), wrap, shown::top(editor, cx))
+        });
+        let first = top.floor().max(0.) as u32;
+        let mut seams = Seams { offset: (top - f64::from(first)) as f32, left: snapshot.scroll_position().x as f32, rows: Vec::new() };
+        let Some(columns) = wrap.map(LineAxer::columns) else { return seams };
+        let continuation: Vec<bool> = snapshot
+            .row_infos(editor::display_map::DisplayRow(first))
+            .take(rows + 2)
+            .map(|info| info.buffer_row.is_none() && info.wrapped_buffer_row.is_some())
+            .collect();
+        let line = |n: usize| snapshot.display_snapshot.line(editor::display_map::DisplayRow(first + n as u32));
+        let width = mc_textfile::column::display_width;
+        for i in 0..continuation.len().saturating_sub(1).min(rows + 1) {
+            if !continuation[i + 1] {
+                continue;
+            }
+            let (row, next) = (line(i), line(i + 1));
+            let used = width(&row);
+            if used + width(next.split(' ').next().unwrap_or_default()) <= columns {
+                seams.rows.push((i, used));
+            }
+        }
+        seams
+    }
+
     /// Перенос рядків (`LineAxer`): по колонці — або ніякого. Режим задається
     /// явно для кожного файла, тож власний перенос Zed для Markdown не діє.
     pub fn set_wrap<T: 'static>(&self, wrap: bool, cx: &mut Context<T>) {
         use language::language_settings::SoftWrap;
         self.wrap_on.set(wrap);
+        // Рядки екрана стають інші (GL-2.6).
+        self.stop_motion();
         self.editor.update(cx, |editor, cx| {
             editor.set_soft_wrap_mode(if wrap { SoftWrap::EditorWidth } else { SoftWrap::None }, cx);
         });
@@ -993,10 +1071,16 @@ impl McEditor {
         self.charset.borrow().as_ref().map_or_else(|| "UTF-8".to_string(), |c| c.name.clone())
     }
 
-    /// Інше кодування файла (Alt+E, `edit_select_codepage_cmd`): ті самі байти
+    /// Інше кодування файла (Alt-e, `edit_select_codepage_cmd`): ті самі байти
     /// читаються новою сторінкою. Незмінений буфер лишається незміненим,
     /// курсор — на тому самому байті файла.
     /// `false` — байти не складаються в UTF-8, лишається попереднє.
+    /// Лише сторінка, без перекодування тексту: текст незміненого буфера
+    /// перечитує новою сторінкою Opsbox (R-16).
+    pub fn set_charset_only(&mut self, charset: Option<Charset>) {
+        *self.charset.borrow_mut() = charset;
+    }
+
     pub fn set_charset<T: 'static>(&mut self, charset: Option<Charset>, window: &mut Window, cx: &mut Context<T>) -> bool {
         let text = self.text(cx);
         let bytes = self.charset_bytes(&text);
@@ -1132,7 +1216,7 @@ impl McEditor {
         self.show_bookmarks(cx);
     }
 
-    /// Alt+K (`CK_Bookmark`): закладка «Find all» на рядку знімається, а
+    /// Alt-k (`CK_Bookmark`): закладка «Find all» на рядку знімається, а
     /// своя ставиться чи знімається.
     pub fn toggle_bookmark<T: 'static>(&self, cx: &mut Context<T>) {
         let (row, _) = self.caret_bytes(cx);
@@ -1145,7 +1229,7 @@ impl McEditor {
         self.show_bookmarks(cx);
     }
 
-    /// Alt+O (`CK_BookmarkFlush`): усі закладки геть.
+    /// Alt-o (`CK_BookmarkFlush`): усі закладки геть.
     pub fn flush_bookmarks<T: 'static>(&self, cx: &mut Context<T>) {
         self.bookmarks.borrow_mut().clear();
         self.show_bookmarks(cx);
@@ -1161,7 +1245,7 @@ impl McEditor {
         self.show_bookmarks(cx);
     }
 
-    /// Alt+J / Alt+I (`CK_BookmarkNext`, `CK_BookmarkPrev`): на наступну чи
+    /// Alt-j / Alt-i (`CK_BookmarkNext`, `CK_BookmarkPrev`): на наступну чи
     /// попередню закладку; колонка лишається, рядок поза екраном — посередині.
     pub fn bookmark_step<T: 'static>(&self, next: bool, window: &mut Window, cx: &mut Context<T>) {
         // Колонка — екранна, як `edit_move_to_line` MC (`edit.c:3071`): байт
@@ -1188,7 +1272,7 @@ impl McEditor {
         }
     }
 
-    /// Alt+[ / Alt+] (B-118, PRD §22.5): каретка — на відкривну чи закривну
+    /// Alt-[ / Alt-] (B-118, PRD §22.5): каретка — на відкривну чи закривну
     /// дужку найменшого блоку, що її охоплює (дужки — з синтаксичного дерева
     /// мови). Каретка на дужці блоку — до парної; уже на тій дужці, куди
     /// веде клавіша, — до охопного блоку, тож повтор клавіші йде назовні.
@@ -1199,12 +1283,21 @@ impl McEditor {
             let buffer = editor.buffer().read(cx).snapshot(cx);
             // `bracket_ranges`, а не `enclosing_bracket_ranges`: той лишає пари
             // лише найглибшого шару, а `token_tree` кожного макросу Rust —
-            // окремий шар, і з `format!(…)` Alt+[ далі не пішов би. Охопні
+            // окремий шар, і з `format!(…)` Alt-[ далі не пішов би. Охопні
             // пари з усіх шарів відбирає фільтр нижче.
             let Some(pairs) = buffer.bracket_ranges(head..head) else {
                 return;
             };
+            // Блок — лише пара `()`, `[]` чи `{}`: лапки рядка, `|…|`
+            // замикання й `<…>` запит дужок мови теж дає, але блоку вони не
+            // відкривають (I-19.16, R-93).
+            let block = |open: &std::ops::Range<MultiBufferOffset>, close: &std::ops::Range<MultiBufferOffset>| {
+                let open: String = buffer.text_for_range(open.clone()).collect();
+                let close: String = buffer.text_for_range(close.clone()).collect();
+                matches!((open.as_str(), close.as_str()), ("(", ")") | ("[", "]") | ("{", "}"))
+            };
             let target = pairs
+                .filter(|(open, close)| block(open, close))
                 .filter(|(open, close)| if end { open.start <= head && head < close.start } else { open.start < head && head <= close.start })
                 .min_by_key(|(open, close)| offsets::byte(close.end) - offsets::byte(open.start))
                 .map(|(open, close)| if end { close.start } else { open.start });
@@ -1239,10 +1332,10 @@ impl McEditor {
                 include_gutter: true,
             };
             for range in &user {
-                editor.highlight_rows::<UserBookmarkRows>(range.clone(), |cx| bookmark_bg(cx, BookmarkKind::User), options.clone(), cx);
+                editor.highlight_rows::<UserBookmarkRows>(range.clone(), |cx| bookmark_bg(cx, BookmarkKind::User), options, cx);
             }
             for range in &found {
-                editor.highlight_rows::<FoundBookmarkRows>(range.clone(), |cx| bookmark_bg(cx, BookmarkKind::Found), options.clone(), cx);
+                editor.highlight_rows::<FoundBookmarkRows>(range.clone(), |cx| bookmark_bg(cx, BookmarkKind::Found), options, cx);
             }
             let fg = |color| HighlightStyle { color: Some(color), ..Default::default() };
             if !user.is_empty() {
@@ -1420,11 +1513,13 @@ impl McEditor {
         snapshot.anchor_before(offsets::at(&snapshot, offset))
     }
 
-    fn tab_size<T: 'static>(&self, cx: &Context<T>) -> usize {
-        self.snapshot(cx)
-            .language_settings_at(MultiBufferOffset::default(), cx)
-            .tab_size
-            .get() as usize
+    /// Ширина табуляції редактора в знакомісцях: нею рахується колонка
+    /// `filepos` (SS-1.3). За мовою буфера, як у рушія (`DisplayMap::tab_size`), а
+    /// не за місцем у ньому: пошук мови місця перебирає всі вкладені діапазони
+    /// файла, а рядок стану питає ширину щокадру.
+    pub fn tab_size<T: 'static>(&self, cx: &Context<T>) -> usize {
+        // Редактор завжди над одним буфером (`Editor::for_buffer`).
+        self.editor.read(cx).buffer().read(cx).as_singleton().map_or(8, |buffer| LanguageSettings::for_buffer(buffer.read(cx), cx).tab_size.get() as usize)
     }
 
     /// Курсор на байт `byte` (на межі знака не далі нього), з прокруткою.
@@ -1496,6 +1591,33 @@ impl McEditor {
     }
 
     /// Шматки виділення в байтах — пошук і заміна «In selection» по них.
+    /// Місце блоку (без блоку — курсора) якорями: результат команди меню
+    /// лягає саме сюди, хоч би людина за час Run пішла курсором чи зняла
+    /// виділення (TS-11.1, R-06).
+    pub fn block_place<T: 'static>(&self, cx: &mut Context<T>) -> BlockPlace {
+        let snapshot = self.snapshot(cx);
+        let ranges = self.mark_ranges(cx);
+        if ranges.is_empty() {
+            let at = snapshot.anchor_before(MultiBufferOffset(self.cursor(cx)));
+            return BlockPlace(vec![(at, at)]);
+        }
+        BlockPlace(ranges.into_iter().map(|range| (snapshot.anchor_before(MultiBufferOffset(range.start)), snapshot.anchor_after(MultiBufferOffset(range.end)))).collect())
+    }
+
+    /// Шматки місця `place` зараз, байтами.
+    pub fn place_ranges<T: 'static>(&self, place: &BlockPlace, cx: &mut Context<T>) -> Vec<Range<usize>> {
+        let snapshot = self.snapshot(cx);
+        place.0.iter().map(|(start, end)| {
+            let (start, end) = (start.to_offset(&snapshot).0, end.to_offset(&snapshot).0);
+            start..end.max(start)
+        }).collect()
+    }
+
+    /// Виділення — шматки («Select all» над збігами, I-19.8a).
+    pub fn pieces_marked(&self) -> bool {
+        matches!(self.marks, Some(Marks::Pieces(_)))
+    }
+
     pub fn mark_ranges<T: 'static>(&self, cx: &mut Context<T>) -> Vec<Range<usize>> {
         self.ranges(false, cx)
     }
@@ -1531,24 +1653,25 @@ impl McEditor {
         mc_textfile::decode_output(bytes, &self.format(cx))
     }
 
-    /// Вивід програми (Alt+U) — у курсор, як `insert_text`.
+    /// Вивід програми (Alt-u) — у курсор, як `insert_text`.
     pub fn insert_output<T: 'static>(&mut self, bytes: Vec<u8>, after: bool, window: &mut Window, cx: &mut Context<T>) {
         let text = self.output_text(bytes, cx);
         self.insert_text(&text, after, window, cx);
     }
 
     /// Вивід програми на місце шматків `ranges` (Sort, `%b`): лягає на місце
-    /// першого, решта видаляються; повертає початок виводу.
-    pub fn replace_output<T: 'static>(&mut self, ranges: Vec<Range<usize>>, bytes: Vec<u8>, cx: &mut Context<T>) -> usize {
+    /// першого, решта видаляються; повертає, де тепер вивід.
+    pub fn replace_output<T: 'static>(&mut self, ranges: Vec<Range<usize>>, bytes: Vec<u8>, cx: &mut Context<T>) -> Range<usize> {
         let text = self.output_text(bytes, cx);
         let at = ranges.first().map_or(0, |range| range.start);
+        let len = text.len();
         let edits = ranges
             .into_iter()
             .enumerate()
             .map(|(index, range)| (range, if index == 0 { text.clone() } else { String::new() }))
             .collect();
         self.apply_edits(edits, cx);
-        at
+        at..at + len
     }
 
     /// Текст виділення (`edit_get_block`): вертикальний блок і шматки —
@@ -1582,6 +1705,7 @@ impl McEditor {
             return;
         }
         let rows = self.rows.get().max(1.);
+        let turn = self.turn();
         self.editor.update(cx, |editor, cx| match motion {
             Motion::Left => editor.move_left(&e::MoveLeft, window, cx),
             Motion::Right => editor.move_right(&e::MoveRight, window, cx),
@@ -1604,6 +1728,8 @@ impl McEditor {
                 window,
                 cx,
             ),
+            Motion::PageUp if let Some(shown::Turn { rows: lines, .. }) = turn => editor.move_up_by_lines(&e::MoveUpByLines { lines }, window, cx),
+            Motion::PageDown if let Some(shown::Turn { rows: lines, .. }) = turn => editor.move_down_by_lines(&e::MoveDownByLines { lines }, window, cx),
             Motion::PageUp => editor.move_page_up(&e::MovePageUp::default(), window, cx),
             Motion::PageDown => editor.move_page_down(&e::MovePageDown::default(), window, cx),
             Motion::Top => editor.move_to_beginning(&e::MoveToBeginning, window, cx),
@@ -1640,6 +1766,7 @@ impl McEditor {
                 }
             }
         });
+        self.turned(cx);
     }
 
     /// Рух курсора без позначки (`CK_TopOnScreen`, `CK_BottomOnScreen`, R-34).
@@ -1647,9 +1774,9 @@ impl McEditor {
         self.move_cursor(motion, window, cx);
     }
 
-    /// Shift+рух / Alt+рух (`CK_Mark*`, `CK_MarkColumn*`): курсор на кінці
+    /// Sht-рух / Alt-рух (`CK_Mark*`, `CK_MarkColumn*`): курсор на кінці
     /// блоку — блок росте; інакше новий блок від курсора (`edit.c:3425`).
-    /// У режимі Shift+F3 / Alt+F3 кінець і так іде за курсором.
+    /// У режимі Sht-F3 / Alt-F3 кінець і так іде за курсором.
     pub fn mark_move<T: 'static>(&mut self, kind: MarkKind, motion: Motion, window: &mut Window, cx: &mut Context<T>) {
         let cursor = self.cursor(cx);
         let snapshot = self.snapshot(cx);
@@ -1674,7 +1801,7 @@ impl McEditor {
         }
     }
 
-    /// Shift+F3 / Alt+F3: режим позначки без Shift — почати блок від курсора;
+    /// Sht-F3 / Alt-F3: режим позначки без Sht — почати блок від курсора;
     /// удруге — зафіксувати кінець (`edit_mark_cmd`).
     pub fn mark_toggle<T: 'static>(&mut self, kind: MarkKind, cx: &mut Context<T>) {
         let cursor = self.cursor(cx);
@@ -1737,7 +1864,7 @@ impl McEditor {
         }));
     }
 
-    /// Alt+\*: інверсія — виділено все, чого не було, у межах пошуку
+    /// Alt-\*: інверсія — виділено все, чого не було, у межах пошуку
     /// (шматки) або всього файла.
     pub fn invert_marks<T: 'static>(&mut self, cx: &mut Context<T>) {
         let ranges = self.ranges(false, cx);
@@ -1812,8 +1939,50 @@ impl McEditor {
         };
         let cursor = self.cursor(cx);
         let len = text.len();
-        self.edit(vec![(cursor..cursor, text)], window, cx);
+        self.insert_ahead(cursor, text, window, cx);
         self.set_cursor(if after { cursor + len } else { cursor }, window, cx);
+    }
+
+    /// Вставка, що лягає перед межею виділення, яка стоїть рівно в точці
+    /// вставки (`edit_insert_ahead` MC зсуває марки за `>=`): межа йде за
+    /// вставлене, і блок не розтягується на нього (R-153). Набір звичайним
+    /// `edit` межі не чіпає.
+    fn insert_ahead<T: 'static>(&mut self, at: usize, text: String, window: &mut Window, cx: &mut Context<T>) {
+        let len = text.len();
+        let snapshot = self.snapshot(cx);
+        let here = |anchor: &Anchor| anchor.to_offset(&snapshot).0 == at;
+        let (block_start, block_end) = match &self.marks {
+            Some(Marks::Block(block)) => (here(&block.start), block.end.as_ref().is_some_and(here)),
+            _ => (false, false),
+        };
+        let pieces: Vec<(bool, bool)> = match &self.marks {
+            Some(Marks::Pieces(p)) => p.pieces.iter().map(|r| (here(&r.start), here(&r.end))).collect(),
+            _ => Vec::new(),
+        };
+        self.edit(vec![(at..at, text)], window, cx);
+        let snapshot = self.snapshot(cx);
+        let moved = snapshot.anchor_before(MultiBufferOffset(at + len));
+        match &mut self.marks {
+            Some(Marks::Block(block)) => {
+                if block_start {
+                    block.start = moved;
+                }
+                if block_end {
+                    block.end = Some(moved);
+                }
+            }
+            Some(Marks::Pieces(p)) => {
+                for (range, (start, end)) in p.pieces.iter_mut().zip(pieces) {
+                    if start {
+                        range.start = moved;
+                    }
+                    if end {
+                        range.end = moved;
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// F6 (`edit_block_move_cmd`): виділення переїжджає до курсора й там
@@ -1894,26 +2063,42 @@ impl McEditor {
         }
     }
 
-    /// Alt+Delete: виділене геть без кліпборда; нема — нічого.
+    /// Alt-Del: виділене геть без кліпборда; нема — нічого.
     pub fn block_delete<T: 'static>(&mut self, window: &mut Window, cx: &mut Context<T>) {
         self.delete_marked(window, cx);
     }
 
-    /// Ctrl+Insert / Shift+Delete: виділене в кліпборд; вирізати — ще й
+    /// Ctl-Ins / Sht-Del: виділене в кліпборд; вирізати — ще й
     /// видалити.
     pub fn store<T: 'static>(&mut self, cut: bool, window: &mut Window, cx: &mut Context<T>) {
         let Some(text) = self.block_text(cx) else {
             return;
         };
-        mc_clipboard::write_text(text, cx);
+        // Вертикальний блок — ще й поданням з ознакою колонки, як
+        // `VERTICAL_MAGIC` у clipfile MC (`editcmd.c:1585`): Sht-Ins
+        // покладе його знову колонкою (R-152). Інші програми бачать текст.
+        match self.column_block(cx) {
+            Some((_, _, width, pieces)) => {
+                let column = format!("{width}\n{}", pieces.join("\n"));
+                mc_clipboard::write_text_with(text, vec![(COLUMN_MIME.to_string(), column.into_bytes())], cx);
+            }
+            None => mc_clipboard::write_text(text, cx),
+        }
         if cut {
             self.delete_marked(window, cx);
         }
     }
 
-    /// Shift+Insert: текст кліпборда в курсор як є — без переставляння
-    /// відступів Zed.
+    /// Sht-Ins: текст кліпборда в курсор як є — без переставляння
+    /// відступів Zed; вертикальний блок з Ctl-Ins — колонкою
+    /// (`edit.c:2057`).
     pub fn paste<T: 'static>(&mut self, after: bool, window: &mut Window, cx: &mut Context<T>) {
+        if let Some(column) = mc_clipboard::read_extra(COLUMN_MIME, cx)
+            && let Some((width, pieces)) = column.split_once('\n').and_then(|(width, rest)| Some((width.parse::<usize>().ok()?, rest.split('\n').map(str::to_string).collect::<Vec<_>>())))
+        {
+            self.insert_column(&pieces, width, window, cx);
+            return;
+        }
         let Some(text) = mc_clipboard::read_text(cx) else {
             return;
         };
@@ -1929,7 +2114,7 @@ impl McEditor {
     /// курсор за вставленим («Cursor after inserted block»), інакше на місці.
     pub fn insert_text<T: 'static>(&mut self, text: &str, after: bool, window: &mut Window, cx: &mut Context<T>) {
         let cursor = self.cursor(cx);
-        self.edit(vec![(cursor..cursor, text.to_string())], window, cx);
+        self.insert_ahead(cursor, text.to_string(), window, cx);
         self.set_cursor(if after { cursor + text.len() } else { cursor }, window, cx);
     }
 
@@ -1957,8 +2142,36 @@ impl McEditor {
         self.mirrored.borrow_mut().clear();
     }
 
-    /// Виділення Zed (миша) стає нашим: одне — блоком, кілька (Alt+протягування)
-    /// — вертикальним блоком.
+    /// Ліву кнопку натиснуто в `at`: протягування, якщо буде, почнеться з того
+    /// знака, що був під мишею тепер, — текст міг саме їхати.
+    pub fn drag_start<T: 'static>(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<T>) {
+        self.drag_from = self.offset_under(at, cx);
+    }
+
+    /// Протягування мишею (I-4.17e): жест розпізнало вікно, тож це не клік —
+    /// редактор лише позначає блок від точки натискання (`drag_start`) до миші
+    /// `head`, а каретка стоїть. `column` — вертикальний блок (Alt). Поки миша за
+    /// краєм, вікно гортає текст до неї й повторює виклик.
+    pub fn drag_block<T: 'static>(&mut self, head: gpui::Point<gpui::Pixels>, column: bool, cx: &mut Context<T>) {
+        let Some(from) = self.drag_from else { return };
+        let Some(to) = self.offset_under(head, cx) else { return };
+        self.new_block(if column { MarkKind::Column } else { MarkKind::Stream }, from, Some(to), cx);
+        self.mirrored.borrow_mut().clear();
+    }
+
+    /// Байт тексту під точкою вікна — за останньою намальованою розкладкою.
+    fn offset_under<T: 'static>(&self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<T>) -> Option<usize> {
+        self.editor.update(cx, |editor, cx| {
+            let (point, _) = editor.display_point_at(position)?;
+            let display = editor.display_snapshot(cx);
+            let point = display.display_point_to_point(point, text::Bias::Left);
+            Some(offsets::byte(display.buffer_snapshot().point_to_offset(point)))
+        })
+    }
+
+    /// Виділення Zed стає нашим: одне — блоком, кілька — вертикальним блоком.
+    /// Протягування мишею сюди не доходить (I-4.17e); виділення Zed дає
+    /// подвійний і потрійний клік — слово й рядок.
     fn mirror_zed_selection<T: 'static>(&mut self, cx: &mut Context<T>) {
         let selections = self.editor.update(cx, |editor, cx| {
             let display = editor.display_snapshot(cx);
@@ -2075,4 +2288,62 @@ fn last_page_y(editor: &mut editor::Editor, rows: f64, window: &mut Window, cx: 
         last.0 -= 1;
     }
     (last.0 as f64 + 1. - rows).max(0.)
+}
+
+/// Видимий текст тіла для сітки екрана (I-4.25, grid-twin GT-1.2):
+/// `rows` екранних рядків від першого видимого, з горизонтальної
+/// прокрутки, не довші за `columns` клітинок; і відступ тексту від
+/// лівого краю редактора — ширина гуттера. Довгий рядок не копіюється
+/// далі видимого.
+pub fn visible_lines(editor: &Entity<editor::Editor>, rows: usize, columns: usize, window: &mut Window, cx: &mut gpui::App) -> (gpui::Pixels, Vec<String>) {
+    editor.update(cx, |editor, cx| {
+        let style = editor.style(cx).clone();
+        let font_id = window.text_system().resolve_font(&style.text.font());
+        let font_size = style.text.font_size.to_pixels(window.rem_size());
+        let snapshot = editor.snapshot(window, cx);
+        let gutter = snapshot.gutter_dimensions(font_id, font_size, &style, window, cx);
+        let scroll = snapshot.scroll_position();
+        let first = shown::top(editor, cx).max(0.).floor() as u32;
+        let skip = scroll.x.max(0.).floor() as usize;
+        let mut lines = vec![String::new()];
+        let mut used = 0;
+        'chunks: for chunk in snapshot.display_snapshot.text_chunks(editor::display_map::DisplayRow(first)) {
+            for (i, part) in chunk.split('\n').enumerate() {
+                if i > 0 {
+                    if lines.len() >= rows {
+                        break 'chunks;
+                    }
+                    lines.push(String::new());
+                    used = 0;
+                }
+                for (cell, width) in mc_text::column::cells(part) {
+                    if used >= skip + columns {
+                        break;
+                    }
+                    if used >= skip {
+                        lines.last_mut().expect("рядок").push_str(cell);
+                    }
+                    used += width;
+                }
+            }
+        }
+        (gutter.full_width(), lines)
+    })
+}
+
+/// Ширина переносу редактора з полем шириною `width` — та сама формула, що
+/// й розкладка Zed (`element.rs`, `prepaint`): поле мінус смуга номерів з її
+/// відступом і мінус дві колонки запасу справа; без переносу —
+/// `MAX_LINE_LEN / 2` колонок. Смуг прокрутки й мінікарти наші редактори не
+/// мають.
+fn wrap_width(editor: &mut editor::Editor, wrap_on: bool, width: gpui::Pixels, window: &mut Window, cx: &mut Context<editor::Editor>) -> Option<gpui::Pixels> {
+    let style = editor.style(cx).clone();
+    let font_id = window.text_system().resolve_font(&style.text.font());
+    let font_size = style.text.font_size.to_pixels(window.rem_size());
+    let em_width = window.text_system().em_width(font_id, font_size).ok()?;
+    if !wrap_on {
+        return Some((window.text_system().em_layout_width(font_id, font_size) * 512.).ceil());
+    }
+    let gutter = editor.snapshot(window, cx).gutter_dimensions(font_id, font_size, &style, window, cx);
+    Some(width - gutter.width - gutter.margin - em_width * 2.)
 }

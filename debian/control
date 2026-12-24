@@ -19,9 +19,11 @@ Package: zmc
 Architecture: amd64
 Depends: ${shlibs:Depends}, ${misc:Depends},
  mesa-vulkan-drivers | vulkan-icd
-Recommends: file, xdg-utils, libglib2.0-bin, xz-utils, zstd, python3,
+Recommends: file, openssh-client (>= 1:8.4), xdg-utils, libglib2.0-bin, xz-utils, zstd, python3,
  fonts-noto-mono, fonts-noto-core, fonts-noto-color-emoji
 Suggests: lz4, lzip, lzop
+Conflicts: zedmc
+Replaces: zedmc
 Description: two-panel file manager in the spirit of Midnight Commander
  ZMC reproduces the ergonomics and look of GNU Midnight Commander: two
  file panels, the same key bindings, menus and dialogs, file operations

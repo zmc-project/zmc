@@ -7,6 +7,7 @@ pub mod chunk;
 pub mod column;
 pub mod fileoffset;
 pub mod usertext;
+pub mod place;
 pub mod position;
 pub mod search;
 
@@ -97,12 +98,15 @@ impl Charset {
         }
     }
 
-    /// Сторінка за іменем iconv; `None` — UTF-8, порожнє чи невідоме iconv.
-    pub fn named(name: &str) -> Option<Self> {
+    /// Сторінка за іменем iconv: `Ok(None)` — UTF-8 (порожнє ім'я теж),
+    /// `Ok(Some)` — сторінка, `Err` — iconv такої не знає. Невідома назва не
+    /// стає UTF-8 мовчки: формат документа міняється лише разом із вдалим
+    /// перетворенням (R-12).
+    pub fn named(name: &str) -> Result<Option<Self>, String> {
         if name.is_empty() || name.eq_ignore_ascii_case("UTF-8") {
-            return None;
+            return Ok(None);
         }
-        codepage_chars(name).map(|chars| Self::new(name, &chars))
+        codepage_chars(name).map(|chars| Some(Self::new(name, &chars))).ok_or_else(|| format!("Unknown codepage: {name}"))
     }
 
     pub fn decode(&self, bytes: &[u8]) -> String {
@@ -155,7 +159,7 @@ pub enum Reading<'a> {
 
 /// Уміст файла як текст буфера. Створює його лише `decode`: текст файла
 /// документ приймає тільки так, і обійти перетворювач не скомпілюється
-/// (OP-3.3). Вивід програми (Sort, Alt+U, `%b`) — інший вхід: його
+/// (OP-3.3). Вивід програми (Sort, Alt-u, `%b`) — інший вхід: його
 /// декодує `decode_output` форматом документа, а що `mc_shell` не робить
 /// цього сам (`from_utf8_lossy`), тримає перевірка приймання OP-10, а не
 /// компілятор (OP-3.6).

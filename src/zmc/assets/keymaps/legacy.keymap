@@ -1,0 +1,529 @@
+# Keymap legacy — найближчий до MC: прив'язки
+# mc/misc/mc.default.keymap (K-1) і відхилення ZMC (SPEC §26.1).
+# Розділ — контекст інтерфейсу, рядок — Команда = клавіша; клавіша; клавіші
+# записані за PRD §7.4 (Ctl, Alt, Sht, Win; регістр літери — це Sht). Імена
+# команд — з lib/keybind.c (додаток A). Робочий keymap — ~/.config/zmc/keymap,
+# зазвичай symlink на цей файл чи його копію під своєю назвою (SPEC I-6.8a).
+
+# Буфер обміну (SPEC I-4.20, bigjob marked-copy MK-2.4): три команди вікна — копіювати
+# позначене, вирізати, вставити — на найзовнішньому рівні, тож діють скрізь, і над
+# діалогом та меню. Режими додають свої клавіші; назви MC (Store, Cut, Paste, Copy)
+# ведуть у ті самі команди. Нема чого копіювати чи нікуди вставляти — клавіша йде далі.
+[zmc]
+ClipboardCopy = Ctl-Ins
+ClipboardCut = Sht-Del
+ClipboardPaste = Sht-Ins
+
+# Переходи — однакові звідусіль у Code layer і Shell layer (SPEC §35.3);
+# режими нижче перекривають їх своїми клавішами.
+[code || shell]
+FreshPrompt = F12
+SuperFreshPrompt = Sht-F12
+ShowPanels = F1
+ShowShell = F2
+ViewLast = F3
+EditLast = F4
+Quit = F10
+QuitQuiet = Sht-F10
+UserMenu = F11
+Shell = Ctl-o
+ScreenPrev = Ctl-[
+ScreenNext = Ctl-]
+ScreenList = Alt-`
+# Палітра команд (B-215, DR-522).
+CommandPalette = Ctl-F9
+
+[filemanager]
+Up = Up; Ctl-p
+Down = Down; Ctl-n
+Left = Left
+Right = Right
+PageUp = PgUp; Alt-v
+PageDown = PgDn
+Top = Alt-<; Home
+Bottom = Alt->; End
+Enter = Enter
+# Команди Prompt — у [prompt] (SL-5.10): там вони стоять глибше за панелі.
+# Буфер обміну як задумано в ОС (B-071): Ctl-v — вставка, а не PgDn MC.
+ClipboardCopy = Ctl-Ins; Ctl-c; Ctl-C
+ClipboardCut = Sht-Del
+ClipboardPaste = Sht-Ins; Ctl-v; Ctl-V
+CdParent = Ctl-PgUp
+# Tab на порожньому Prompt — панелям (SH-7.2): Complete з [prompt] відмовляється.
+ChangePanel = Tab; Ctl-i
+Mark = Ins; Ctl-t
+MarkUp = Sht-Up
+MarkDown = Sht-Down
+ShowHidden = Alt-.
+SplitVertHoriz = Alt-,
+SplitEqual = Alt-=
+SplitMore = Alt-Sht-Right
+SplitLess = Alt-Sht-Left
+Search = Ctl-s; Alt-s
+Select = Num+; Alt-+
+Unselect = Num-; Alt--
+SelectInvert = Num*; Alt-*
+CycleListingFormat = Alt-t
+DirSize = Ctl-Space
+Reread = Ctl-r
+Swap = Ctl-u
+# Сортування на Ctl-F3…Ctl-F6 — з Far Manager; у MC SortBy… без клавіш.
+SortByName = Ctl-F3
+SortByExt = Ctl-F4
+SortByMTime = Ctl-F5
+SortBySize = Ctl-F6
+PanelInfo = Ctl-x i
+VfsList = Ctl-x a
+PanelQuickView = Ctl-x q
+Link = Ctl-x l
+LinkSymbolic = Ctl-x s
+LinkSymbolicRelative = Ctl-x v
+ChangeMode = Ctl-x c
+ChangeOwn = Ctl-x o
+HistoryPrev = Alt-y
+HistoryNext = Alt-u
+History = F1; Alt-H
+HotList = Ctl-\
+# Діалог валіз і Move camp (SPEC pult-opsbox P-13.2, P-13.5): вільні і в
+# MC, і в ZMC.
+# Валізи й проєкти поточної валізи — одне вікно: теж меню, тож поряд із F9
+# (doc/zmcergo.md). Сесії табору — лише в меню: покинута сесія — аварійний
+# стан, її список з'являється сам (PRD §36.3.5).
+ValiseList = Alt-F9
+MoveCamp = Alt-F6
+# Новий chat Claude Code у каталозі панелі (bigjob claude-code-acp).
+AgentNew = Alt-F12
+# Позначені файли — згадками в chat Claude Code їхнього проєкту (bigjob
+# claude-code-support CS-11.2).
+ClaudeMention = Ctl-x Ctl-a
+HotListAdd = Ctl-x h
+Find = Alt-?
+EditorViewerHistory = Alt-E
+View = F3
+Edit = F4
+# Альтернатива F4 (DR-520): посилання — саме посилання, решта — дія Edit
+# з mc.ext.ini.
+EditAlternative = Alt-F4
+CompareFiles = Ctl-x Ctl-d
+CompareDirs = Ctl-x d
+ExternalPanelize = Ctl-x !
+Jobs = Ctl-x j
+ViewFiltered = Alt-!
+Copy = F5
+Move = F6
+MakeDir = F7
+Delete = F8
+# Альтернатива F8 (DR-521): назовсім, повз кошик.
+DeletePermanent = Alt-F8
+ShowMenu = F9
+MenuLastSelected = Sht-F9
+ViewRaw = Sht-F3
+EditNew = Sht-F4
+CopySingle = Sht-F5
+MoveSingle = Sht-F6
+DeleteSingle = Sht-F8
+CdChild = Ctl-PgDn
+PanelOtherCd = Alt-o
+PanelOtherCdLink = Alt-l
+PanelOtherSync = Alt-i
+ScrollLeft = Alt-(
+ScrollRight = Alt-)
+# ScrollHome =
+# ScrollEnd =
+TopOnScreen = Alt-g
+MiddleOnScreen = Alt-r
+BottomOnScreen = Alt-j
+PutOtherTagged = Ctl-x Ctl-t
+PutCurrentLink = Ctl-x r
+PutOtherLink = Ctl-x Ctl-r
+
+[findresults]
+# Решту — Enter, Esc, Tab, стрілки списку й гарячі літери кнопок — веде база
+# діалогу (bigjob dialog-base DB-2.1).
+Panelize = Alt-p
+View = F3
+Edit = F4
+
+[editor]
+# Клавіші — з [editor] mc.default.keymap; команди MC переведено на дії
+# редактора Zed (main.rs, editor_action).
+Store = Ctl-Ins
+Paste = Sht-Ins
+Cut = Sht-Del
+Up = Up
+Down = Down
+Left = Left
+Right = Right
+WordLeft = Ctl-Left
+WordRight = Ctl-Right; Ctl-x
+Enter = Enter
+Return = Sht-Enter; Ctl-Enter; Ctl-Sht-Enter
+BackSpace = BkSp; Ctl-h
+Delete = Del; Ctl-d
+PageUp = PgUp
+PageDown = PgDn
+TopOnScreen = Ctl-PgUp
+BottomOnScreen = Ctl-PgDn
+Complete = Alt-Tab
+Home = Home
+End = End
+Tab = Tab; Sht-Tab; Ctl-Tab; Ctl-Sht-Tab
+Undo = Ctl-z; Ctl-u
+Redo = Ctl-Z; Alt-r
+Top = Ctl-Home; Alt-<
+Bottom = Ctl-End; Alt->
+ScrollUp = Ctl-Up
+ScrollDown = Ctl-Down
+DeleteToWordBegin = Alt-BkSp
+DeleteToWordEnd = Alt-d
+DeleteLine = Ctl-y
+DeleteToEnd = Ctl-k
+MarkPageUp = Sht-PgUp
+MarkPageDown = Sht-PgDn
+MarkLeft = Sht-Left
+MarkRight = Sht-Right
+MarkToWordBegin = Ctl-Sht-Left
+MarkToWordEnd = Ctl-Sht-Right
+MarkUp = Sht-Up
+MarkDown = Sht-Down
+MarkToHome = Sht-Home
+MarkToEnd = Sht-End
+MarkToFileBegin = Ctl-Sht-Home
+MarkToFileEnd = Ctl-Sht-End
+MarkToPageBegin = Ctl-Sht-PgUp
+MarkToPageEnd = Ctl-Sht-PgDn
+MarkScrollUp = Ctl-Sht-Up
+MarkScrollDown = Ctl-Sht-Down
+InsertOverwrite = Ins
+SelectCodepage = Alt-e
+Bookmark = Alt-k
+BookmarkFlush = Alt-o
+BookmarkNext = Alt-j
+BookmarkPrev = Alt-i
+# Вертикальне виділення — `MarkColumn*` MC (SPEC I-19.8).
+MarkColumnLeft = Alt-Left
+MarkColumnRight = Alt-Right
+MarkColumnUp = Alt-Up
+MarkColumnDown = Alt-Down
+MarkColumnPageUp = Alt-PgUp
+MarkColumnPageDown = Alt-PgDn
+MatchBracket = Alt-b
+# До дужок блоку, що охоплює курсор, — нашого (PRD §22.5, B-118).
+BlockOpenBracket = Alt-[
+BlockCloseBracket = Alt-]
+ShowMenu = F9
+EditNew = Ctl-n
+Refresh = Ctl-l
+ShowNumbers = Alt-n
+# Перенос рядків по колонці — нашого (у mcedit переносу нема), DR-051.
+WrapMode = Ctl-w
+SyntaxOnOff = Ctl-s
+InsertLiteral = Ctl-q
+ParagraphFormat = Alt-p
+Sort = Alt-t
+ExternalCommand = Alt-u
+Goto = Alt-l
+SaveAs = Ctl-F2
+InsertFile = Sht-F5
+BlockSave = Ctl-f
+# Різниця буфера з файлом на диску — нашого (у mcedit нема), B-079.
+CompareWithDisk = Alt-D
+History = Alt-E
+# Туди, звідки стрибнули (пошук, край файла, Goto, визначення), і знову вперед.
+JumpBack = Alt--
+JumpForward = Alt-+
+# lscode (bigjob lscode): визначення — як Find declaration mcedit;
+# використання, тип, реалізації й символи — нашого.
+Find = Alt-Enter
+FindUsages = Alt-Sht-Enter
+TypeInfo = Alt-h
+FindImplementations = Alt-I
+FindSymbol = Alt-f
+FileSymbols = Alt-O
+# Режим позначки без Sht: Sht-F3 — звичайне виділення, Alt-F3 —
+# вертикальне. F3 — переглядач того самого файла (SPEC I-18.11).
+View = F3
+Mark = Sht-F3
+MarkColumn = Alt-F3
+# Видалити виділене без кліпборда; інверсія виділення — нашого, у MC нема.
+DeleteBlock = Alt-Del
+SelectInvert = Alt-*
+# Replace у MC — F4, у нас F4 — список екранів; Ctl-F7 — родина пошуку
+# F7 (DR-236).
+Replace = Ctl-F7
+ReplaceContinue = Sht-F4
+Search = F7
+SearchContinue = Sht-F7
+Copy = F5
+Move = F6
+Remove = F8
+SaveModified = F2
+ScreenList = F4
+ScreenClose = F10; Esc
+
+[diffviewer]
+# Клавіші — з [diffviewer] mc.default.keymap. Нема: Goto, Search,
+# SearchContinue, Options, Help, SelectCodepage (SPEC §26.1).
+# Перенос рядків — Ctl-w, як у редакторі; у MC переносу тут нема.
+WrapMode = Ctl-w
+ShowSymbols = Alt-s; s
+ShowNumbers = Alt-n; l
+SplitFull = f
+SplitEqual = =
+SplitMore = >
+SplitLess = <
+Tab2 = 2
+Tab3 = 3
+Tab4 = 4
+Tab8 = 8
+Swap = Ctl-u
+Redo = Ctl-r
+HunkNext = n; Enter; Space
+HunkPrev = p; BkSp
+Save = F2
+Edit = F4
+EditOther = Sht-F4
+Merge = F5
+MergeOther = Sht-F5
+Top = Ctl-Home
+Bottom = Ctl-End
+Down = Down
+Up = Up
+LeftQuick = Ctl-Left
+RightQuick = Ctl-Right
+Left = Left
+Right = Right
+PageDown = PgDn
+PageUp = PgUp
+Home = Home
+ScreenClose = F10; q; Q; Esc
+
+[terminal]
+ScreenList = F2
+# RunToPanels без клавіші: Ctl-z — програмі, як у Shell (DR-524); на панелі —
+# F1 і Ctl-o.
+TerminalPageUp = Sht-PgUp
+TerminalPageDown = Sht-PgDn
+Paste = Sht-Ins; Ctl-V
+Copy = Ctl-C; Ctl-Ins
+
+# Runs (SL-10, SH-9.6): Prompt унизу, як під Panels; ↑ ↓ — історія, як у
+# subshell MC. Решта команд Prompt — у [prompt] (SL-5.10).
+[runs]
+ScreenList = F2
+ScreenClose = Ctl-W
+CommandHistoryPrev = Up
+CommandHistoryNext = Down
+RunsPrev = Alt-[
+RunsNext = Alt-]
+RunsView = F3
+RunsSearch = F7
+
+# Питання програми на місці Prompt (SH-8.8) — накладка над Panels і Main
+# log: Enter — відповідь, Esc — звичайний Prompt. Tab — далі, як на
+# порожньому Prompt.
+[question]
+# Вставка — у відповідь і тоді, коли Prompt схований (DC-3.3).
+ClipboardPaste = Sht-Ins; Ctl-v; Ctl-V
+AnswerQuestion = Enter; Sht-Enter
+DismissQuestion = Esc
+QuestionLeft = Left
+QuestionRight = Right
+QuestionHome = Home
+QuestionEnd = End
+
+[viewer]
+# Вивід Run: вивід попереднього чи наступного Run (SH-9.8).
+RunsPrev = Alt-[
+RunsNext = Alt-]
+# Відрендерене (Markdown, картинка) ↔ сирий файл, як Sht-F3 з панелі.
+ViewRaw = Sht-F3
+# Вид Markdown: наступна тема зі списку `[Markdown] themes` (DR-096).
+MarkdownStyle = Alt-m
+MarkdownFontBigger = Ctl-=; Ctl-+; Ctl-Num+
+MarkdownFontSmaller = Ctl--; Ctl-Num-
+# Клавіші — з [viewer] mc.default.keymap для команд, які переглядач уміє.
+SelectCodepage = Alt-e
+Up = k; y; Ins; Up; Ctl-p
+Down = j; e; Del; Down; Enter; Ctl-n
+PageUp = b; PgUp; Alt-v; BkSp
+PageDown = f; Space; PgDn; Ctl-v
+HalfPageDown = d
+HalfPageUp = u
+Top = Home; Ctl-Home; Ctl-PgUp; Alt-<; g
+Bottom = End; Ctl-End; Ctl-PgDn; Alt->; G
+# Перенос — Ctl-w, як у редакторі; F2 (Wrap у MC) не переносить.
+WrapMode = Ctl-w
+# F4 — редактор того самого файла; hex — Sht-F4 (SPEC I-18.4).
+Edit = F4
+HexMode = Sht-F4
+NroffMode = F9
+Store = Ctl-Ins; Ctl-c
+Goto = F5
+Search = F7
+SearchForward = /
+SearchBackward = ?
+SearchContinue = Sht-F7; n
+SearchForwardContinue = Ctl-s
+SearchBackwardContinue = Ctl-r
+SearchOppositeContinue = N
+Home = Ctl-a
+End = Ctl-e
+Left = h; Left
+Right = l; Right
+LeftQuick = Ctl-Left
+RightQuick = Ctl-Right
+FileNext = Ctl-f
+FilePrev = Ctl-b
+# Туди, звідки стрибнули (пошук, край файла, Goto, посилання), і знову вперед.
+JumpBack = Alt--
+JumpForward = Alt-+
+History = Alt-E
+# Пошук символу в проєкті lscode — і з перегляду (SPEC lscode LC-5.4).
+FindSymbol = Alt-f
+# View (F3) над файлом у перегляді — закрити файл (SPEC I-18.11).
+View = F3
+# Згадати файл перегляду в chat Claude Code (CS-11.2): Ctl-x у переглядачі
+# вільна, на відміну від редактора (R-182).
+ClaudeMention = Ctl-x Ctl-a
+ScreenClose = F10; q; Esc
+[dialog]
+# Клавіші бази діалогу (bigjob dialog-base DB-2.1) — для всіх діалогів: власні
+# розділи лише додають те, чого тут нема. Стрілки й гарячі літери віджетів
+# розбирає база, вони не прив'язки.
+DialogOk = Enter
+DialogCancel = Esc; F10
+DialogNext = Tab
+DialogPrev = Sht-Tab
+DialogToggle = Space
+# Позначене в полі — у буфер обміну, Sht-Del ще й вирізає (ClipSel, SPEC I-4.20); файлів
+# під діалогом команда не бере. Вставка — у поле з фокусом.
+ClipboardCopy = Ctl-Ins; Ctl-c
+ClipboardCut = Sht-Del
+ClipboardPaste = Ctl-V
+
+[quicksearch]
+Search = Ctl-s
+DialogCancel = Esc
+
+[chmod]
+# Позначити біт для кнопок «marked» (`chmod_callback`); решту — Enter, Esc,
+# Tab, стрілки, пробіл і гарячі літери — веде база діалогу.
+ChmodMark = t; Ins
+
+[menu]
+MenuNext = Down; Ctl-n
+MenuPrev = Up; Ctl-p
+MenuFirst = Home; Alt-<; Ctl-a
+MenuLast = End; Alt->; Ctl-e
+MenuRight = Right; Ctl-f
+MenuLeft = Left; Ctl-b
+MenuRun = Enter
+DialogCancel = Esc; F9; F10; Ctl-g
+
+# Screen Shell (shell-layer SL-5, SL-12.4): клавіші термінала, окремі від
+# [terminal]: різниця з Run screen — F10 і звідси на панелі (SL-12.4).
+[shellterm]
+ScreenList = F2
+TerminalPageUp = Sht-PgUp
+TerminalPageDown = Sht-PgDn
+Paste = Sht-Ins; Ctl-V
+Copy = Ctl-C; Ctl-Ins
+ScreenClose = Ctl-W
+CommandHistoryPrev = Up
+CommandHistoryNext = Down
+
+# Поля вводу діалогів і Prompt (SPEC I-6.17): клавіші [input] MC з Ctl і Alt.
+# DeleteToEnd кладе стерте в kill buffer, Yank його вертає. Стрілки, Home, End,
+# Ctl-←/→, BkSp і Del поле знає саме.
+[input]
+Home = Ctl-a; Alt-<
+End = Ctl-e; Alt->
+Left = Ctl-b; Alt-Left
+Right = Ctl-f; Alt-Right
+WordLeft = Alt-b
+WordRight = Alt-f
+Backspace = Ctl-h
+Delete = Ctl-d
+DeleteToWordBegin = Alt-BkSp
+DeleteToWordEnd = Alt-d
+DeleteToEnd = Ctl-k
+Yank = Ctl-y
+
+# Prompt (shell-layer SL-5.10): усі команди Prompt в одному контексті, що діє
+# під Panels, у Runs і на screen вільного Shell. Команда, якій нема чого
+# робити, відмовляється — і клавіша йде господареві місця.
+[prompt]
+# Ctl-c — копіювання позначеного (SL-5.9a); нема чого — клавіша йде Prompt, і той
+# відкидає рядок, а під Panels — панелям.
+ClipboardCopy = Ctl-c
+ClipboardPaste = Sht-Ins; Ctl-v; Ctl-V
+CommandRun = Enter
+Complete = Alt-Tab; Tab
+CommandHistory = Alt-h
+CommandHistoryPrev = Alt-p
+CommandHistoryNext = Alt-n
+PutCurrentSelected = Alt-Enter; Ctl-Enter
+PutCurrentFullSelected = Ctl-Sht-Enter
+PutCurrentPath = Alt-a; Ctl-x p
+PutOtherPath = Alt-A; Ctl-x Ctl-p
+PutCurrentTagged = Ctl-x t
+PromptKillLine = Ctl-u
+PromptWordRubout = Ctl-w
+PromptUndo = Ctl-_
+PromptHistorySearch = Ctl-r
+PromptTransposeChars = Ctl-t
+PromptTransposeWords = Alt-t
+PromptUpcaseWord = Alt-u
+PromptDowncaseWord = Alt-l
+PromptCapitalizeWord = Alt-c
+PromptYankLastArg = Alt-.
+PromptLeft = Left
+PromptRight = Right
+PromptHome = Home
+PromptEnd = End
+# Вільний Shell гортається PgUp і PgDn без Sht (B-188); під Panels і в
+# Runs клавіша йде їм.
+PromptPageUp = PgUp
+PromptPageDown = PgDn
+
+# Шпаргалка оверлея підказок клавіш — тримати Ctl і Alt (SPEC KH-3.4). Рядок —
+# блок, значення — команди в потрібному порядку; той самий блок у кількох рядках —
+# продовження. Блоки: File, Directory, Other panel, Command line — біля своїх речей
+# на панелях; Everywhere — у кутку. Поза панелями все, що діє на екрані, — у кутку.
+# Чого тут нема, оверлей не показує: лиши те, що забуваєш.
+[hints]
+File = CdChild; ChangeMode; ChangeOwn; ClaudeMention; ClipboardCopy; ClipboardCut
+File = ClipboardPaste; CompareFiles; Copy; CopySingle; Delete; DeleteSingle
+File = DirSize; Edit; EditAlternative; Link; LinkSymbolic; LinkSymbolicRelative
+File = Mark; MarkDown; MarkUp; Move; MoveSingle; PanelQuickView
+File = UserMenu; View; ViewFiltered; ViewRaw
+Directory = AgentNew; CdParent; CycleListingFormat; EditNew; ExternalPanelize
+Directory = Find; History; HistoryNext; HistoryPrev; HotList; HotListAdd
+Directory = MakeDir; PanelInfo; Reread; Search; Select; SelectInvert
+Directory = ShowHidden; SortByExt; SortByMTime; SortByName; SortBySize; Unselect
+Directory = VfsList
+Other panel = ChangePanel; CompareDirs; PanelOtherCd; PanelOtherCdLink; PanelOtherSync; PutOtherLink
+Other panel = PutOtherPath; PutOtherTagged; SplitEqual; SplitLess; SplitMore; SplitVertHoriz
+Other panel = Swap
+Command line = CommandHistory; CommandRun; Complete; PromptCapitalizeWord; PromptDowncaseWord; PromptHistorySearch
+Command line = PromptKillLine; PromptTransposeChars; PromptTransposeWords; PromptUpcaseWord; PromptYankLastArg; PutCurrentFullSelected
+Command line = PutCurrentLink; PutCurrentPath; PutCurrentSelected; PutCurrentTagged
+Everywhere = AnswerQuestion; BlockCloseBracket; BlockOpenBracket; BlockSave; Bookmark; BookmarkFlush
+Everywhere = BookmarkNext; BookmarkPrev; ChmodMark; CommandPalette; CompareWithDisk; Cut; DeleteBlock
+Everywhere = DeleteLine; DeleteToEnd; DeleteToWordBegin; DeleteToWordEnd; DialogCancel; DialogOk
+Everywhere = DialogToggle; DismissQuestion; EditLast; EditOther; EditorViewerHistory; ExternalCommand
+Everywhere = FileNext; FilePrev; FileSymbols; FindImplementations; FindSymbol; FindUsages
+Everywhere = FreshPrompt; FullScreen; Goto; HexMode; HunkNext; HunkPrev
+Everywhere = InsertFile; InsertLiteral; InsertOverwrite; Jobs; JumpBack; JumpForward; MarkColumn; MarkdownFontBigger
+Everywhere = MarkdownFontSmaller; MarkdownStyle; MatchBracket; MenuLastSelected; MenuRun; Merge
+Everywhere = MergeOther; MoveCamp; NroffMode; Panelize; ParagraphFormat; Paste
+Everywhere = PromptPageDown; PromptPageUp; Quit; QuitQuiet; Redo
+Everywhere = Refresh; Remove; Replace; ReplaceContinue; RunsNext
+Everywhere = RunsPrev; RunsSearch; RunsView; Save; SaveAs; SaveModified
+Everywhere = ScreenClose; ScreenList; ScreenNext; ScreenPrev; SearchBackward; SearchBackwardContinue
+Everywhere = SearchContinue; SearchForward; SearchForwardContinue; SearchOppositeContinue; SelectCodepage
+Everywhere = Shell; ShowMenu; ShowNumbers; ShowPanels; ShowShell; ShowSymbols
+Everywhere = Sort; SplitFull; Store; SuperFreshPrompt; SyntaxOnOff; Tab2
+Everywhere = Tab3; Tab4; Tab8; TerminalPageDown; TerminalPageUp; TypeInfo
+Everywhere = Undo; ValiseList; ViewLast; WrapMode

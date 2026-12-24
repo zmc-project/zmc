@@ -19,9 +19,9 @@ if [[ $# -ne 2 || -z $1 || -z $2 || $1 != /* || $2 != /* ]]; then
 fi
 config=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 projects=$config/projects
-# Claude Code пише справжній шлях: OLD — як є, якщо його вже нема.
-old=$1
-[[ -d $old ]] && old=$(realpath -- "$old")
+# Claude Code пише справжній шлях: OLD без каталогу — розгорнуто наявного
+# предка, решта як є (те саме правило, що `claude::real`, R-110).
+old=$(realpath -m -- "$1")
 old=${old%/}
 new=$(realpath -m -- "$2")
 [[ $old == "$new" ]] && exit 0
@@ -36,9 +36,15 @@ regex() { printf '%s' "$1" | sed 's/[][\.*^$(){}+?|]/\\&/g'; }
 replacement() { printf '%s' "$1" | sed 's/[\&]/\\&/g'; }
 d=$'\001'
 # Лише цілий шлях (A-3.10): перед ним — не знак шляху й не «/», після — не
-# знак імені; байти не-ASCII — теж знаки імені (`projект`). Цикл — бо
-# сусідні входження ділять межовий знак.
-script=":a;s${d}(^|[^A-Za-z0-9._/\x80-\xff-])$(regex "$old")([^A-Za-z0-9._\x80-\xff-]|\$)${d}\\1$(replacement "$new")\\2${d};ta"
+# знак імені; байти не-ASCII — теж знаки імені (`projект`). Межа — й
+# екранована керівна послідовність JSON (`\n`, `\t`, `\r`, кольорова
+# `\u001b[…m`): перед шляхом на початку рядка виводу інструмента в сирих
+# байтах стоїть літера `n` (R-111). Цикл — бо
+# сусідні входження ділять межовий знак. Цикл ставить замість OLD маркер
+# \002, якого в JSON бути не може і який OLD не містить, тож він кінчається
+# й тоді, коли NEW лежить усередині OLD; маркер стає NEW одним проходом.
+m=$'\002'
+script=":a;s${d}(^|[^A-Za-z0-9._/\x80-\xff-]|\\\\[nrt]|\\\\u001b\\[[0-9;]*m)$(regex "$old")([^A-Za-z0-9._\x80-\xff-]|\$)${d}\\1${m}\\2${d};ta;s${d}${m}${d}$(replacement "$new")${d}g"
 
 # Чи жива сесія: процес із реєстру є і стартував тоді, коли записано.
 live() {
@@ -59,6 +65,8 @@ for transcript in "$projects"/*/*.jsonl; do
     [[ -f $transcript ]] || continue
     cwd=$(grep -m1 -o '"cwd":"[^"]*"' "$transcript" | cut -d'"' -f4)
     [[ $cwd == "$old" || $cwd == "$old"/* ]] || continue
+    # NEW усередині OLD: chat, що вже під NEW, не переноситься вдруге.
+    [[ $cwd == "$new" || $cwd == "$new"/* ]] && continue
     session=$(basename "$transcript" .jsonl)
     folder=$(dirname "$transcript")
     target=$projects/$(encode "$new${cwd#"$old"}")
@@ -67,7 +75,20 @@ for transcript in "$projects"/*/*.jsonl; do
         skipped=1
         continue
     fi
+    # Код каталогу той самий (`my_proj` → `my-proj`): переносити нікуди,
+    # але cwd у транскрипті й файлах сесії — новий, на місці (CS-7.1 п. 3).
     if [[ $folder == "$target" ]]; then
+        tmp=$folder/.$session.zmc.jsonl
+        if ! sed -E "$script" "$transcript" > "$tmp" || ! chmod --reference="$transcript" "$tmp"; then
+            rm -f "$tmp"
+            echo "skipped $session: cannot write $folder"
+            skipped=1
+            continue
+        fi
+        [[ -d $folder/$session ]] && find "$folder/$session" -type f -exec sed -E -i "$script" {} +
+        touch -r "$transcript" "$tmp"
+        mv "$tmp" "$transcript"
+        echo "moved $session"
         continue
     fi
     if [[ -e $target/$session.jsonl || -e $target/$session ]]; then
@@ -111,4 +132,15 @@ for transcript in "$projects"/*/*.jsonl; do
     rmdir --ignore-fail-on-non-empty "$folder" 2>/dev/null
     echo "moved $session"
 done
+# Пам'ять проєкту без chats (CS-7.1 п. 6, R-113): Claude Code вичищає старі
+# транскрипти, а `memory/` лишає — вона переїжджає й тоді, з тією самою
+# заміною OLD, якщо в новому каталозі пам'яті ще нема.
+folder=$projects/$(encode "$old")
+target=$projects/$(encode "$new")
+if [[ -d $folder/memory && ! -e $target/memory ]] && ! compgen -G "$folder/*.jsonl" > /dev/null; then
+    mkdir -p "$target"
+    mv "$folder/memory" "$target/memory" && find "$target/memory" -type f -exec sed -E -i "$script" {} +
+    rmdir --ignore-fail-on-non-empty "$folder" 2>/dev/null
+    echo "moved memory"
+fi
 exit $skipped

@@ -81,6 +81,7 @@ impl Modals {
     /// підхоплено чи запущено під діалогами, — діалоги лишаються над ним
     /// (SPEC transitions TS-14).
     pub(crate) fn show_beneath(&mut self, dialog: Box<dyn Dialog>) -> Ticket {
+        crate::moves::event(format!("dialog {} opened beneath", dialog.journal_name()));
         let ticket = self.ticket();
         let base = crate::dialog::initial_base(&*dialog);
         self.stack.insert(0, Entry { ticket, dialog: Some(dialog), world: Some(self.world), base });
@@ -94,6 +95,7 @@ impl Modals {
     }
 
     fn push(&mut self, dialog: Box<dyn Dialog>, world: Option<u64>) -> Ticket {
+        crate::moves::event(format!("dialog {} opened", dialog.journal_name()));
         let ticket = self.ticket();
         let base = crate::dialog::initial_base(&*dialog);
         self.stack.push(Entry { ticket, dialog: Some(dialog), world, base });
@@ -131,8 +133,15 @@ impl Modals {
     /// Заглушка очікування (O-1.4): тримає клавіші, поки дія чекає;
     /// `notice` — її очікування на обліку вікна, видне блоком;
     /// `cancelled` — прапорець задачі з файлами, який ставить Esc.
-    pub(crate) fn wait(&mut self, notice: Option<crate::waits::WaitGuard>, cancelled: Option<std::rc::Rc<std::cell::Cell<bool>>>) -> Ticket {
+    pub(crate) fn wait(&mut self, notice: Option<crate::waits::WaitGuard>, cancelled: Option<std::rc::Rc<crate::call::FsTaskEnd>>) -> Ticket {
         self.show(Box::new(crate::messages::WaitDialog { cancelled, on_cancel: None, _notice: notice, work: None }))
+    }
+
+    /// Заглушка очікування, яку Esc знімає з дією `on_cancel` (SPEC
+    /// first-stage-edit FS-3.5): скасування — справжнє, а не лише зникнення
+    /// блоку.
+    pub(crate) fn wait_cancel(&mut self, notice: crate::waits::WaitGuard, on_cancel: crate::messages::OnCancel) -> Ticket {
+        self.show(Box::new(crate::messages::WaitDialog { cancelled: None, on_cancel: Some(on_cancel), _notice: Some(notice), work: None }))
     }
 
     /// Заглушка вікна (`wait_for`, SO-1.8): Esc — `on_cancel`. Зміна сесії
@@ -205,11 +214,21 @@ impl Modals {
         }
     }
 
-    /// Поле у фокусі діалогу `ticket` (вставка, голос, `zmc-cmd`, Alt+H).
+    /// Поле у фокусі діалогу `ticket` (вставка, голос, `zmc-cmd`, Alt-h).
     pub(crate) fn current_field(&mut self, ticket: Ticket) -> Option<&mut crate::Input> {
         let entry = self.stack.iter_mut().find(|entry| entry.ticket == ticket)?;
         let focus = entry.base.focus;
         crate::dialog::current_field(&mut **entry.dialog.as_mut()?, focus)
+    }
+
+    /// Фокус верхнього діалогу — на полі вводу (оверлей, SPEC key-place
+    /// KP-2.6).
+    pub(crate) fn top_field_focused(&self) -> bool {
+        let Some(entry) = self.stack.last() else { return false };
+        let Some(dialog) = entry.dialog.as_deref() else { return false };
+        let widgets = dialog.widgets();
+        let focus = crate::dialog_base::settle(&widgets, entry.base.focus, dialog.initial_focus());
+        focus.and_then(|id| crate::dialog_base::find(&widgets, id)).is_some_and(|widget| widget.kind == crate::dialog_base::WidgetKind::Field)
     }
 
     /// Діалог за квитком — для малювання.
@@ -236,11 +255,6 @@ impl Modals {
         self.stack.iter().any(|entry| entry.dialog.as_ref().is_some_and(|dialog| !dialog.as_any().is::<crate::messages::WaitDialog>()))
     }
 
-    /// Діалог виду `T` є в стеку, хоч і під іншими.
-    pub(crate) fn contains<T: 'static>(&self) -> bool {
-        self.stack.iter().any(|entry| entry.dialog.as_ref().is_some_and(|dialog| dialog.as_any().is::<T>()))
-    }
-
     /// Верхній — діалог виду `T`.
     pub(crate) fn top_is<T: 'static>(&self) -> bool {
         self.top_as::<T>().is_some()
@@ -249,11 +263,6 @@ impl Modals {
     /// Верхній діалог виду `T`.
     pub(crate) fn top_as<T: 'static>(&self) -> Option<&T> {
         self.top_dialog()?.as_any().downcast_ref::<T>()
-    }
-
-    /// Верхній діалог виду `T`, для зміни.
-    pub(crate) fn top_as_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        self.stack.last_mut()?.dialog.as_mut()?.as_any_mut().downcast_mut::<T>()
     }
 
     pub(crate) fn top_ticket(&self) -> Option<Ticket> {

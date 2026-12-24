@@ -21,7 +21,7 @@ const CM_CANCEL: WidgetId = 9;
 pub(crate) struct CopyMoveDialog {
     pub mode: mc_fileops::Mode,
     pub sources: Vec<crate::operations::Target>,
-    /// Shift+F5 / Shift+F6: лише запис під курсором, позначки не чіпаються.
+    /// Sht-F5 / Sht-F6: лише запис під курсором, позначки не чіпаються.
     pub single: bool,
     /// Маска джерела (F-3.4).
     pub source_mask: Input,
@@ -188,6 +188,12 @@ impl Dialog for CopyMoveDialog {
     fn finish(self: Box<Self>, end: DialogEnd, shell: &mut McShell, _: &mut Window, cx: &mut Context<McShell>) {
         let CopyMoveDialog { mode, sources, single, source_mask, options, background, target, .. } = *self;
         let (DialogEnd::Done, Some((path, raw))) = (end, target) else { return };
+        // Ціль, куди писати не можна (архів), — відмова до операції, а не
+        // помилка на першому ж файлі (SO-5.2, R-61).
+        let command = if mode == mc_fileops::Mode::Move { crate::fsop::FsCommand::MoveTo } else { crate::fsop::FsCommand::CopyTo };
+        if !shell.fs_allowed(command, Some(&path), cx) {
+            return;
+        }
         // Останній сегмент шляху з маскою — маска призначення, як у MC
         // (`/tmp/dst/*.bak`); ціль вирішується до запуску задачі — у фоні,
         // щоб обрив з'єднання не заморозив вікно.
@@ -199,9 +205,31 @@ impl Dialog for CopyMoveDialog {
         // лягає, хоч би зв'язок за цей час перепідключився; інакше після OK
         // чи Background операція тихо не стартувала б. Шляхи джерел і цілі
         // від покоління зв'язку не залежать.
+        // `zmc-cmd Copy x` чекає кінця операції, що стартує вже після
+        // перевірки цілі: частину відповіді несе продовження (AO-3.3, PT-7.6).
+        let part = shell.command_part();
         shell.call_result(crate::targets::Target::Window, crate::call::Call::action().wait(),
-            move |host| async move { host.files().metadata(&probe, true).await.is_ok_and(|m| m.is_dir()) },
-            move |this, is_dir, cx| this.copy_to_target(mode, sources, path, &raw, is_dir, source_mask, options, background, origin, cx),
+            // Ціль, якої нема, — ім'я; ціль, що не відповіла, — не «нема»:
+            // операція не стартує наосліп (archReview261124 Н6).
+            move |host| async move { mc_vfs::FoundOr::found(host.files().metadata(&probe, true).await).map(|meta| meta.is_some_and(|m| m.is_dir())) },
+            move |this, is_dir, cx| {
+                let mut shown = None;
+                let is_dir = is_dir.or(|err| {
+                    let text = format!("Cannot stat target\n{}\n{err}", path.display());
+                    this.modals.message(if mode == mc_fileops::Mode::Move { "Move" } else { "Copy" }, text.clone());
+                    shown = Some(text);
+                    cx.notify();
+                    crate::call::Handled::Shown
+                });
+                match is_dir {
+                    Some(is_dir) => this.within_command(part, |this| this.copy_to_target(mode, sources, path, &raw, is_dir, source_mask, options, background, origin, cx)),
+                    None => {
+                        if let Some(part) = part {
+                            part.fail(shown.unwrap_or_else(|| "the operation did not start".to_string()));
+                        }
+                    }
+                }
+            },
             cx,
         );
     }

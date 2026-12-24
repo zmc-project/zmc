@@ -3,7 +3,6 @@
 
 use crate::asked::{Ask as _, AskStream as _};
 use crate::Deliver as _;
-use std::future::Future;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
@@ -114,6 +113,20 @@ impl RunEvent {
     }
 }
 
+/// Розбір рядка з Prompt (`Runner::parse`, SPEC prompt-commitment PC-4.2):
+/// рядок після розширення історії й що з ним робити.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// Повний — віддати Run.
+    Complete(String),
+    /// Неповний — лишити в Prompt, чекати продовження.
+    Incomplete(String),
+    /// `:p` — лише показати розширений рядок.
+    Print(String),
+    /// Розширення не вдалось — текст bash.
+    Failed(String),
+}
+
 /// Невдале повернення копії: місце, помилка, де лишено копію.
 #[derive(Clone, Debug)]
 pub struct CopyFailure {
@@ -122,9 +135,40 @@ pub struct CopyFailure {
     pub kept: PathBuf,
 }
 
+/// Чим скінчився Run (CE-4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Код, який дав Opsbox (сигнал — `128 + n`, TM-2.2).
+    Code(i32),
+    /// Run скінчився не сам: загинув разом із процесом Opsbox (PT-2.21);
+    /// причина — словами. Живе лише в Pult, протоколом не їздить.
+    Lost(String),
+}
+
+impl Default for Exit {
+    fn default() -> Self {
+        Exit::Code(0)
+    }
+}
+
+impl Exit {
+    /// Не успіх: код не 0 чи Run загинув.
+    pub fn failed(&self) -> bool {
+        !matches!(self, Exit::Code(0))
+    }
+
+    /// Код виходу; загиблий Run коду не має.
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            Exit::Code(code) => Some(*code),
+            Exit::Lost(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Finished {
-    pub exit: i32,
+    pub exit: Exit,
     pub ended_at: i64,
     /// Рядків виводу (SH-4.7).
     pub lines: u32,
@@ -154,6 +198,8 @@ pub struct RunInfo {
     pub chat: String,
     /// Ключ запиту `run` (PT-4.1).
     pub key: crate::RequestKey,
+    /// Змінене без вікна (S-2.4): у chat без вікна закінчився хід.
+    pub changed: bool,
 }
 
 /// Що запустити.
@@ -293,7 +339,6 @@ pub(crate) enum Link {
 enum Queued {
     Input(Vec<u8>),
     Signal(Signal),
-    Release,
 }
 
 /// Полотно Run screen: постійний канал кадрів і остання палітра —
@@ -315,6 +360,9 @@ pub(crate) struct RunMirrorInner {
     lost_in_gap: std::cell::Cell<bool>,
     /// Останній розмір: шлеться після підключення.
     size: std::cell::Cell<Option<(u16, u16)>>,
+    /// Запит розміру в дорозі: новий розмір лише запам'ятовується, і по
+    /// відповіді йде останній (SH-10.5, R-177).
+    resizing: std::cell::Cell<bool>,
     canvas: std::cell::RefCell<Option<Canvas>>,
     /// Ті, хто чекає підключення (`lines`).
     waiters: std::cell::RefCell<Vec<oneshot::Sender<()>>>,
@@ -331,6 +379,7 @@ impl RunMirror {
             queue: Default::default(),
             lost_in_gap: std::cell::Cell::new(false),
             size: std::cell::Cell::new(None),
+            resizing: std::cell::Cell::new(false),
             canvas: Default::default(),
             waiters: Default::default(),
             spawner,
@@ -365,19 +414,18 @@ impl RunMirror {
 
     /// Те саме Run на новому з'єднанні спроби `attempt`: події — у той самий
     /// канал; підміна handle, черга, розмір і полотно — одним кроком.
-    pub(crate) fn rebind(&self, runner: &RunnerHandle, session: &crate::Session, attempt: u64) -> impl Future<Output = ()> + 'static + use<> {
+    pub(crate) fn rebind(&self, runner: &RunnerHandle, session: &crate::Session, attempt: u64) -> crate::Reply<()> {
         let this = self.clone();
         let session = session.clone();
         let found = runner.get_into(self.0.id, self.0.events.clone());
-        async move {
-            match found.await {
-                Ok(handle) if session.still(attempt) => this.live(handle),
-                Ok(_) => {}
-                Err(VfsError::NotFound) => this.0.events.deliver(RunEvent::Gone),
-                // Збій зв'язку — наступне з'єднання спробує знову.
-                Err(_) => {}
-            }
-        }
+        found.map(move |found| match found {
+            Ok(handle) if session.still(attempt) => this.live(handle),
+            Ok(_) => {}
+            Err(VfsError::NotFound) => this.0.events.deliver(RunEvent::Gone),
+            // Збій зв'язку — наступне з'єднання спробує знову (CE-1.2).
+            Err(VfsError::Lost(_)) => {}
+            Err(err) => log::warn!("run {}: {err}", this.0.id),
+        })
     }
 
     /// Новий handle: з цієї миті — напряму; черга того самого проміжку —
@@ -388,20 +436,16 @@ impl RunMirror {
         let lost = self.0.lost_in_gap.replace(false);
         self.0.link.set(Link::Live);
         let handle = self.handle();
-        let mut sent: Vec<futures::future::LocalBoxFuture<'static, ()>> = Vec::new();
+        let mut sent: Vec<crate::Reply<()>> = Vec::new();
         if let Some((cols, rows)) = self.0.size.get() {
-            sent.push(Box::pin(handle.resize(cols, rows)));
+            sent.push(handle.resize(cols, rows));
         }
         if let Some(canvas) = self.0.canvas.borrow().as_ref() {
-            sent.push(Box::pin(handle.attach_into(canvas.frames.clone(), canvas.palette.as_ref())));
+            sent.push(handle.attach_into(canvas.frames.clone(), canvas.palette.as_ref()));
         }
         if !lost {
             for queued in queue {
-                sent.push(match queued {
-                    Queued::Input(data) => Box::pin(handle.input(&data)),
-                    Queued::Signal(signal) => Box::pin(handle.signal(signal)),
-                    Queued::Release => Box::pin(handle.release()),
-                });
+                sent.push(Self::direct(&handle, queued));
             }
         }
         for waiter in self.0.waiters.borrow_mut().drain(..) {
@@ -413,43 +457,53 @@ impl RunMirror {
         }));
     }
 
-    /// Дія вікна: напряму, у черзі чи загублена — за станом з'єднання.
-    fn send(&self, queued: Queued) -> futures::future::LocalBoxFuture<'static, ()> {
-        match self.0.link.get() {
-            Link::Live => {
-                let handle = self.handle();
-                match queued {
-                    Queued::Input(data) => Box::pin(handle.input(&data)),
-                    Queued::Signal(signal) => Box::pin(handle.signal(signal)),
-                    Queued::Release => Box::pin(handle.release()),
-                }
-            }
-            Link::Connecting => {
-                self.0.queue.borrow_mut().push(queued);
-                Box::pin(async {})
-            }
-            Link::Gone => {
-                self.0.lost_in_gap.set(true);
-                Box::pin(async {})
-            }
+    fn direct(handle: &RunHandle, queued: Queued) -> crate::Reply<()> {
+        match queued {
+            Queued::Input(data) => handle.input(&data),
+            Queued::Signal(signal) => handle.signal(signal),
         }
     }
 
-    pub fn input(&self, data: &[u8]) -> impl Future<Output = ()> + 'static + use<> {
-        self.send(Queued::Input(data.to_vec()))
+    /// Дія вікна: напряму, у черзі чи загублена — за станом з'єднання. Запит
+    /// іде у виклику, відповідь тримає сесія (bigjob call-order CO-2.1).
+    fn send(&self, queued: Queued) {
+        match self.0.link.get() {
+            Link::Live => self.0.spawner.spawn(Box::pin(Self::direct(&self.handle(), queued))),
+            Link::Connecting => self.0.queue.borrow_mut().push(queued),
+            Link::Gone => self.0.lost_in_gap.set(true),
+        }
     }
 
-    pub fn signal(&self, signal: Signal) -> impl Future<Output = ()> + 'static + use<> {
-        self.send(Queued::Signal(signal))
+    pub fn input(&self, data: &[u8]) {
+        self.send(Queued::Input(data.to_vec()));
+    }
+
+    pub fn signal(&self, signal: Signal) {
+        self.send(Queued::Signal(signal));
     }
 
     /// Розмір: дзеркало пам'ятає останній і шле його й після підключення.
-    pub fn resize(&self, cols: u16, rows: u16) -> futures::future::LocalBoxFuture<'static, ()> {
+    /// Шторм змін згортається до останньої (SH-10.5, R-177): перший запит іде
+    /// у виклику, а поки він у дорозі, нові розміри лише запам'ятовуються.
+    pub fn resize(&self, cols: u16, rows: u16) {
         self.0.size.set(Some((cols, rows)));
-        match self.0.link.get() {
-            Link::Live => Box::pin(self.handle().resize(cols, rows)),
-            _ => Box::pin(async {}),
+        if self.0.link.get() != Link::Live || self.0.resizing.replace(true) {
+            return;
         }
+        let first = self.handle().resize(cols, rows);
+        let mirror = self.clone();
+        self.0.spawner.spawn(Box::pin(async move {
+            first.await;
+            let mut sent = (cols, rows);
+            loop {
+                match mirror.0.size.get() {
+                    Some(size) if size != sent && mirror.0.link.get() == Link::Live => sent = size,
+                    _ => break,
+                }
+                mirror.handle().resize(sent.0, sent.1).await;
+            }
+            mirror.0.resizing.set(false);
+        }));
     }
 
     /// Полотно Run screen: постійний канал кадрів — він переживає з'єднання,
@@ -464,49 +518,57 @@ impl RunMirror {
     }
 
     /// Run скінчився: полотно більше не підключається.
+    /// Нова мітка chat у Opsbox (PJ-1.4): вікно, що підхопить сесію, знатиме
+    /// chat під новою назвою проєкту. Без зв'язку — нічого.
+    pub fn relabel(&self, chat: &str) {
+        if self.0.link.get() == Link::Live {
+            self.0.spawner.spawn(Box::pin(self.handle().relabel(chat)));
+        }
+    }
+
     pub fn canvas_done(&self) {
         self.0.canvas.borrow_mut().take();
     }
 
-    pub fn release(&self) -> impl Future<Output = ()> + 'static + use<> {
-        self.send(Queued::Release)
-    }
-
     /// Рядки виводу: під час повернення чекають підключення.
-    pub fn lines(&self, from: u32, count: u32) -> impl Future<Output = VfsResult<(Vec<Vec<u8>>, u32)>> + 'static + use<> {
-        let this = self.clone();
-        async move {
-            match this.0.link.get() {
-                Link::Live => {}
-                Link::Connecting => {
-                    let (tx, rx) = oneshot::channel();
-                    this.0.waiters.borrow_mut().push(tx);
+    /// Живе — запит іде у виклику; підключається — після підключення.
+    pub fn lines(&self, from: u64, count: u32) -> futures::future::LocalBoxFuture<'static, VfsResult<DocLines>> {
+        match self.0.link.get() {
+            Link::Live => Box::pin(self.handle().lines(from, count)),
+            Link::Connecting => {
+                let (tx, rx) = oneshot::channel();
+                self.0.waiters.borrow_mut().push(tx);
+                let this = self.clone();
+                Box::pin(async move {
                     rx.await.map_err(|_| VfsError::Lost("the host process is not connected".into()))?;
-                }
-                Link::Gone => return Err(VfsError::Lost("the host process is not connected".into())),
+                    this.handle().lines(from, count).await
+                })
             }
-            this.handle().lines(from, count).await
+            Link::Gone => Box::pin(std::future::ready(Err(VfsError::Lost("the host process is not connected".into())))),
         }
     }
 }
+
+/// Запущений Run (`RunnerHandle::run`): об'єкт, номер, чи зберігається вивід
+/// і події.
+pub type RunStarted = (RunHandle, u64, bool, mpsc::UnboundedReceiver<RunEvent>);
 
 impl RunnerHandle {
     /// Запустити Run: об'єкт, номер і події.
     /// Запустити Run: об'єкт, номер, чи зберігається вивід (вирішує Opsbox,
     /// SH-9.4) і події.
-    pub fn run(&self, spec: &RunSpec) -> impl Future<Output = VfsResult<(RunHandle, u64, bool, mpsc::UnboundedReceiver<RunEvent>)>> + 'static + use<> {
+    pub fn run(&self, spec: &RunSpec) -> crate::Reply<VfsResult<RunStarted>> {
         let (events, received) = mpsc::unbounded();
-        let started = self.run_into(crate::next_key(), spec, &[], events);
-        async move {
-            let (handle, id, keep) = started.await?;
+        self.run_into(crate::next_key(), spec, &[], events).map(move |started| {
+            let (handle, id, keep) = started?;
             Ok((handle, id, keep, received))
-        }
+        })
     }
 
     /// Запустити Run, чиї події йдуть у наявний канал.
     /// Копії вікна `copies` переходять до Run (EN-4.3).
     /// `key` — ключ запиту (PT-4.1): повтор віддає той самий Run.
-    pub fn run_into(&self, key: crate::RequestKey, spec: &RunSpec, copies: &[mc_proto::opsbox_capnp::copy::Client], events: mpsc::UnboundedSender<RunEvent>) -> impl Future<Output = VfsResult<(RunHandle, u64, bool)>> + 'static + use<> {
+    pub fn run_into(&self, key: crate::RequestKey, spec: &RunSpec, copies: &[mc_proto::opsbox_capnp::copy::Client], events: mpsc::UnboundedSender<RunEvent>) -> crate::Reply<VfsResult<(RunHandle, u64, bool)>> {
         let mut request = self.client.run_request();
         {
             let mut params = request.get();
@@ -532,18 +594,18 @@ impl RunnerHandle {
             }
             convert::write_key(params.init_key(), key);
         }
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let (client, id, keep) = crate::host::take(reply.get().and_then(|r| r.get_result()), |started| Ok((started.get_run()?, started.get_id(), started.get_keep_output())))?;
             Ok((RunHandle::new(client), id, keep))
-        }
+        })
     }
 
     /// Runs сесії.
-    pub fn list(&self) -> impl Future<Output = VfsResult<Vec<RunInfo>>> + 'static + use<> {
+    pub fn list(&self) -> crate::Reply<VfsResult<Vec<RunInfo>>> {
         let request = self.client.list_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let mut out = Vec::new();
             for info in reply.get().and_then(|r| r.get_runs()).map_err(rpc)?.iter() {
                 out.push(RunInfo {
@@ -562,82 +624,121 @@ impl RunnerHandle {
                     log: os_path(info.get_log().map_err(rpc)?),
                     chat: convert::text(info.get_chat().map_err(rpc)?).unwrap_or_default(),
                     key: convert::read_key(info.get_key()),
+                    changed: info.get_changed(),
                 });
             }
             Ok(out)
-        }
+        })
     }
 
     /// Run `id` після обриву — новий приймач подій.
-    pub fn get(&self, id: u64) -> impl Future<Output = VfsResult<(RunHandle, mpsc::UnboundedReceiver<RunEvent>)>> + 'static + use<> {
+    pub fn get(&self, id: u64) -> crate::Reply<VfsResult<(RunHandle, mpsc::UnboundedReceiver<RunEvent>)>> {
         let (events, received) = mpsc::unbounded();
-        let found = self.get_into(id, events);
-        async move { Ok((found.await?, received)) }
+        self.get_into(id, events).map(move |found| Ok((found?, received)))
     }
 
     /// Run `id` з приймачем, що пише в наявний канал.
-    pub(crate) fn get_into(&self, id: u64, events: mpsc::UnboundedSender<RunEvent>) -> impl Future<Output = VfsResult<RunHandle>> + 'static + use<> {
+    pub(crate) fn get_into(&self, id: u64, events: mpsc::UnboundedSender<RunEvent>) -> crate::Reply<VfsResult<RunHandle>> {
         let mut request = self.client.get_request();
         request.get().set_id(id);
         request.get().set_sink(capnp_rpc::new_client(RunSinkImpl(events)));
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let client = crate::host::take(reply.get().and_then(|r| r.get_result()), |found| found.get_run())?;
             Ok(RunHandle::new(client))
-        }
+        })
     }
 
     /// Доповнення рядка; кинуте майбутнє скасовує запит (Opsbox убиває форк).
     /// Parent не стартував — `NotStarted` з причиною (PT-4.1).
-    pub fn complete(&self, line: &str, cursor: usize, dir: &Path) -> impl Future<Output = VfsResult<Completion>> + 'static + use<> {
+    pub fn complete(&self, line: &str, cursor: usize, dir: &Path) -> crate::Reply<VfsResult<Completion>> {
         let mut request = self.client.complete_request();
         request.get().set_line(line);
         request.get().set_cursor(cursor as u32);
         request.get().set_dir(dir.as_os_str().as_bytes());
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        // Доповнення меж часу не має — його тривалість робота, а не
+        // очікування хоста: без обліку (O-1.4a), як доповнення Shell.
+        request.long(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |answer| Ok(Completion::parse(answer)))
-        }
+        })
     }
 
     /// Пошук у виводі Runs: (Run, рядок); `None` — не знайдено.
-    pub fn search(&self, text: &str, from_run: u64, from_line: u32) -> impl Future<Output = VfsResult<Option<(u64, u32)>>> + 'static + use<> {
+    pub fn search(&self, text: &str, from_run: u64, from_line: u32) -> crate::Reply<VfsResult<Option<(u64, u32)>>> {
         let mut request = self.client.search_request();
         request.get().set_text(text);
         request.get().set_from_run(from_run);
         request.get().set_from_line(from_line);
-        async move {
-            let reply = request.long().await.map_err(rpc)?;
+        request.long(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let reply = reply.get().map_err(rpc)?;
             Ok(reply.get_found().then(|| (reply.get_run(), reply.get_line())))
-        }
+        })
     }
 
-    /// Чи рядок повний (SL-5.6): неповний лишається в Prompt. Parent не
-    /// стартував — `NotStarted` з причиною (PT-4.1).
-    pub fn parse(&self, line: &str) -> impl Future<Output = VfsResult<bool>> + 'static + use<> {
+    /// Розбір рядка з Prompt (SL-5.6, SPEC prompt-commitment PC-4.2):
+    /// розширення історії й повнота — від bash Parent. Parent не стартував —
+    /// `NotStarted` з причиною (PT-4.1).
+    pub fn parse(&self, line: &str) -> crate::Reply<VfsResult<Parsed>> {
         let mut request = self.client.parse_request();
         request.get().set_line(line);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
-            crate::host::take(reply.get().and_then(|r| r.get_result()), |parsed| Ok(parsed.get_complete()))
-        }
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
+            crate::host::take(reply.get().and_then(|r| r.get_result()), |parsed| {
+                let failure = parsed.get_failure()?.to_string().unwrap_or_default();
+                if !failure.is_empty() {
+                    return Ok(Parsed::Failed(failure));
+                }
+                let line = parsed.get_line()?.to_string().unwrap_or_default();
+                Ok(match (parsed.get_print(), parsed.get_complete()) {
+                    (true, _) => Parsed::Print(line),
+                    (false, true) => Parsed::Complete(line),
+                    (false, false) => Parsed::Incomplete(line),
+                })
+            })
+        })
     }
 
     /// Runs закрито (SL-10.2): Run'ам, що працюють, — SIGHUP, скінчені — геть.
-    pub fn close_runs(&self) -> impl Future<Output = ()> + 'static + use<> {
-        let request = self.client.close_runs_request();
-        async move {
-            let _ = request.ask().await;
+    /// Runs закрито (SL-10.2); `keep` — Run'и не з Prompt, що працюють
+    /// (SL-10.3).
+    pub fn close_runs(&self, keep: &[u64]) -> crate::Reply<()> {
+        let mut request = self.client.close_runs_request();
+        {
+            let mut list = request.get().init_keep(keep.len() as u32);
+            for (index, id) in keep.iter().enumerate() {
+                list.set(index as u32, *id);
+            }
         }
+        request.ask(fire())
+    }
+
+    /// Новий бюджет виводу Runs (SH-4.8, R-87).
+    pub fn set_log_limit(&self, log_limit: u64) -> crate::Reply<()> {
+        let mut request = self.client.set_log_limit_request();
+        request.get().set_log_limit(log_limit);
+        request.ask(fire())
+    }
+
+    /// Скінчені Run'и `ids`, які вікно відпустило, — забути в Opsbox (R-178).
+    pub fn forget(&self, ids: &[u64]) -> crate::Reply<()> {
+        let mut request = self.client.forget_request();
+        {
+            let mut list = request.get().init_ids(ids.len() as u32);
+            for (index, id) in ids.iter().enumerate() {
+                list.set(index as u32, *id);
+            }
+        }
+        request.ask(fire())
     }
 
     /// Змінні Parent shell (SPEC §43.4). Parent не стартував — `NotStarted`
     /// з причиною, не відповів — `Io` (PT-4.1).
-    pub fn environment(&self) -> impl Future<Output = VfsResult<Vec<(String, String)>>> + 'static + use<> {
+    pub fn environment(&self) -> crate::Reply<VfsResult<Vec<(String, String)>>> {
         let request = self.client.environment_request();
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             crate::host::take(reply.get().and_then(|r| r.get_result()), |environment| {
                 let mut vars = Vec::new();
                 for var in environment.get_vars()? {
@@ -647,12 +748,12 @@ impl RunnerHandle {
                 }
                 Ok(vars)
             })
-        }
+        })
     }
 }
 
-/// Сигнал Run чи Shell (SH-4.9). `Interrupt`, `Quit`, `Suspend` — Ctrl+C,
-/// Ctrl+\, Ctrl+Z: Opsbox робить те, що драйвер термінала (PT-2.39).
+/// Сигнал Run чи Shell (SH-4.9). `Interrupt`, `Quit`, `Suspend` — Ctl-c,
+/// Ctl-\, Ctl-z: Opsbox робить те, що драйвер термінала (PT-2.39).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     Interrupt,
@@ -676,73 +777,91 @@ impl Signal {
 
 /// Шматок потоку вводу (PT-2.38): запит іде одразу, тож порядок — порядок
 /// викликів; майбутнє кінчається, коли ввід дописано в pty.
-pub(crate) fn write_input(input: &mc_proto::opsbox_capnp::input::Client, data: &[u8], what: &'static str) -> impl Future<Output = ()> + 'static + use<> {
+pub(crate) fn write_input(input: &mc_proto::opsbox_capnp::input::Client, data: &[u8], what: &'static str) -> crate::Reply<()> {
     let mut request = input.write_request();
     request.get().set_data(data);
-    let sent = request.long();
-    async move {
-        if let Err(err) = sent.await {
-            log::warn!("{what}: {err}");
-        }
-    }
+    request.long(crate::host::fire(what))
 }
 
-async fn fire<T: capnp::traits::Owned + 'static>(promise: impl Future<Output = capnp::Result<capnp::capability::Response<T>>>) {
-    crate::host::fire("run", promise).await
+/// Читач відповіді виклику Run без відповіді для людини (SC-8.3).
+fn fire<A: 'static>() -> impl FnOnce(capnp::Result<A>) + 'static {
+    crate::host::fire("run")
 }
 
 impl RunHandle {
-    pub fn input(&self, data: &[u8]) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn input(&self, data: &[u8]) -> crate::Reply<()> {
         write_input(&self.input, data, "run")
     }
 
     /// Сигнал поза потоком вводу (PT-2.39).
-    pub fn signal(&self, signal: Signal) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn signal(&self, signal: Signal) -> crate::Reply<()> {
         let mut request = self.client.signal_request();
         request.get().set_sig(signal.wire());
-        fire(request.ask())
+        request.ask(fire())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> impl Future<Output = ()> + 'static + use<> {
+    pub fn relabel(&self, chat: &str) -> crate::Reply<()> {
+        let mut request = self.client.relabel_request();
+        request.get().set_chat(chat);
+        request.ask(fire())
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> crate::Reply<()> {
         let mut request = self.client.resize_request();
         request.get().set_cols(cols);
         request.get().set_rows(rows);
-        fire(request.ask())
+        request.ask(fire())
     }
 
     /// Полотно Run screen: кадри — у `sink`.
     /// Полотно Run screen (SC-2.2): кадри — у повернутий канал, кожен з
     /// відповіддю «застосовано». Друге — сам запит.
-    pub fn attach(&self, palette: Option<&Palette>) -> (Frames, impl Future<Output = ()> + 'static + use<>) {
+    pub fn attach(&self, palette: Option<&Palette>) -> (Frames, crate::Reply<()>) {
         let (sender, frames) = mpsc::unbounded();
         (frames, self.attach_into(sender, palette))
     }
 
     /// Полотно в наявний канал кадрів (дзеркало, TS-13.2).
-    pub(crate) fn attach_into(&self, sender: mpsc::UnboundedSender<(crate::frame::Frame, oneshot::Sender<()>)>, palette: Option<&Palette>) -> impl Future<Output = ()> + 'static + use<> {
+    pub(crate) fn attach_into(&self, sender: mpsc::UnboundedSender<(crate::frame::Frame, oneshot::Sender<()>)>, palette: Option<&Palette>) -> crate::Reply<()> {
         let mut request = self.client.attach_request();
         request.get().set_sink(capnp_rpc::new_client(crate::frame::ScreenSinkImpl(sender)));
         if let Some(palette) = palette {
             write_palette(request.get().init_palette(), palette);
         }
-        fire(request.ask())
+        request.ask(fire())
     }
 
-    pub fn release(&self) -> impl Future<Output = ()> + 'static + use<> {
-        fire(self.client.release_request().ask())
-    }
-
-    /// Рядки виводу з SGR і скільки їх усього.
-    pub fn lines(&self, from: u32, count: u32) -> impl Future<Output = VfsResult<(Vec<Vec<u8>>, u32)>> + 'static + use<> {
+    /// Рядки виводу з SGR з номерами `from..from + count`, що ще є
+    /// (`DocLines`).
+    pub fn lines(&self, from: u64, count: u32) -> crate::Reply<VfsResult<DocLines>> {
         let mut request = self.client.lines_request();
         request.get().set_from(from);
         request.get().set_count(count);
-        async move {
-            let reply = request.ask().await.map_err(rpc)?;
+        request.ask(move |reply| {
+            let reply = reply.map_err(rpc)?;
             let reply = reply.get().map_err(rpc)?;
             let lines = reply.get_lines().map_err(rpc)?.iter().map(|l| l.map(<[u8]>::to_vec)).collect::<capnp::Result<Vec<_>>>().map_err(rpc)?;
-            Ok((lines, reply.get_total()))
-        }
+            Ok(DocLines::new(from, lines, reply.get_first(), reply.get_end()))
+        })
+    }
+}
+
+/// Відповідь запиту рядків документа термінала (`Run.lines`, `Shell.lines`):
+/// рядки з номера `at`, і номери, що є, — `first..end`. Номери наскрізні:
+/// новий вивід їх не зсуває, а рядків, що випали, у відповіді нема (TM-3.6,
+/// DR-431).
+#[derive(Clone, Debug, Default)]
+pub struct DocLines {
+    pub lines: Vec<Vec<u8>>,
+    /// Номер першого рядка `lines`.
+    pub at: u64,
+    pub first: u64,
+    pub end: u64,
+}
+
+impl DocLines {
+    pub(crate) fn new(from: u64, lines: Vec<Vec<u8>>, first: u64, end: u64) -> Self {
+        Self { lines, at: from.max(first), first, end }
     }
 }
 
@@ -811,7 +930,7 @@ impl run_sink::Server for RunSinkImpl {
     async fn finished(self: capnp::capability::Rc<Self>, params: run_sink::FinishedParams, _: run_sink::FinishedResults) -> Result<(), capnp::Error> {
         let params = params.get()?;
         self.0.deliver(RunEvent::Finished(Finished {
-            exit: params.get_exit(),
+            exit: Exit::Code(params.get_exit()),
             ended_at: params.get_ended_at(),
             lines: params.get_lines(),
             leftovers: params.get_leftovers()?.iter().collect(),
@@ -836,16 +955,16 @@ mod tests {
         let (events, _) = futures::channel::mpsc::unbounded();
         let mirror = RunMirror::new(1, broken_handle(), events, crate::Session::new().spawner());
         mirror.lost();
-        drop(mirror.input(b"ec"));
+        mirror.input(b"ec");
         mirror.connecting();
-        drop(mirror.input(b"ho\n"));
+        mirror.input(b"ho\n");
         assert_eq!(mirror.0.queue.borrow().len(), 1, "у черзі повернення");
         mirror.live(broken_handle());
         assert!(mirror.0.queue.borrow().is_empty() && !mirror.0.lost_in_gap.get(), "черга скинута разом із втратою");
 
         mirror.connecting();
-        drop(mirror.input(b"ls\n"));
-        drop(mirror.resize(80, 24));
+        mirror.input(b"ls\n");
+        mirror.resize(80, 24);
         assert_eq!(mirror.0.size.get(), Some((80, 24)), "розмір пам'ятається");
         mirror.live(broken_handle());
         assert!(mirror.0.queue.borrow().is_empty(), "черга пішла");
