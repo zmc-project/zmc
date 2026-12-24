@@ -158,7 +158,7 @@ fn main() {
         // Елемент редактора звертається до активної теми Zed при кожному кадрі.
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         // Крейти Zed беруть звідси версію застосунку (`AppVersion`).
-        release_channel::init("0.21.0".parse().expect("версія"), cx);
+        release_channel::init("0.21.1".parse().expect("версія"), cx);
 
         // Symlink робочого keymap — лише тут, на старті (SPEC key-place
         // KP-3.1); keymap, що не читається разом із `legacy` пакета, — пакет

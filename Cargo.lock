@@ -5371,7 +5371,7 @@ dependencies = [
 
 [[package]]
 name = "mc_agent"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "mc_paths",
  "serde",
@@ -5381,21 +5381,21 @@ dependencies = [
 
 [[package]]
 name = "mc_clipboard"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "gpui",
 ]
 
 [[package]]
 name = "mc_cmd"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "mc_config"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "log",
  "mc_paths",
@@ -5406,7 +5406,7 @@ dependencies = [
 
 [[package]]
 name = "mc_diff"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "imara-diff",
  "tempfile",
@@ -5414,7 +5414,7 @@ dependencies = [
 
 [[package]]
 name = "mc_editor"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "clock",
@@ -5442,7 +5442,7 @@ dependencies = [
 
 [[package]]
 name = "mc_ext"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "log",
  "mc_paths",
@@ -5452,7 +5452,7 @@ dependencies = [
 
 [[package]]
 name = "mc_fileops"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "futures",
  "libc",
@@ -5464,7 +5464,7 @@ dependencies = [
 
 [[package]]
 name = "mc_find"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "futures",
  "mc_vfs",
@@ -5474,18 +5474,18 @@ dependencies = [
 
 [[package]]
 name = "mc_frame"
-version = "0.21.0"
+version = "0.21.1"
 
 [[package]]
 name = "mc_keymap"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "mc_lsp"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -5499,7 +5499,7 @@ dependencies = [
 
 [[package]]
 name = "mc_markdown"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "linkify",
  "mc_textfile",
@@ -5508,7 +5508,7 @@ dependencies = [
 
 [[package]]
 name = "mc_opsbox"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "capnp",
@@ -5544,7 +5544,7 @@ dependencies = [
 
 [[package]]
 name = "mc_panel"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5560,7 +5560,7 @@ dependencies = [
 
 [[package]]
 name = "mc_paths"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "libc",
  "log",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "mc_proto"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "capnp",
  "capnp-futures",
@@ -5585,21 +5585,21 @@ dependencies = [
 
 [[package]]
 name = "mc_proto_gen"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "capnpc",
 ]
 
 [[package]]
 name = "mc_scroll"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "mc_session"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-compression",
  "capnp",
@@ -5621,7 +5621,7 @@ dependencies = [
 
 [[package]]
 name = "mc_shell"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -5667,7 +5667,7 @@ dependencies = [
 
 [[package]]
 name = "mc_subshell"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "mc_paths",
  "tempfile",
@@ -5675,7 +5675,7 @@ dependencies = [
 
 [[package]]
 name = "mc_term"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "alacritty_terminal",
  "libc",
@@ -5684,7 +5684,7 @@ dependencies = [
 
 [[package]]
 name = "mc_termview"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "collections",
@@ -5698,7 +5698,7 @@ dependencies = [
 
 [[package]]
 name = "mc_text"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "gpui",
  "gpui_wgpu",
@@ -5711,7 +5711,7 @@ dependencies = [
 
 [[package]]
 name = "mc_textfile"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "libc",
  "regex",
@@ -5723,7 +5723,7 @@ dependencies = [
 
 [[package]]
 name = "mc_theme"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "gpui",
  "log",
@@ -5734,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "mc_valise"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "mc_paths",
  "tempfile",
@@ -5742,7 +5742,7 @@ dependencies = [
 
 [[package]]
 name = "mc_vfs"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -5762,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "mc_viewer"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -5774,7 +5774,7 @@ dependencies = [
 
 [[package]]
 name = "mc_widget"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "gpui",
  "mc_paths",
@@ -12761,7 +12761,7 @@ dependencies = [
 
 [[package]]
 name = "zmc"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "assets",
  "editor",
@@ -12786,11 +12786,11 @@ dependencies = [
 
 [[package]]
 name = "zmc_cmd"
-version = "0.21.0"
+version = "0.21.1"
 
 [[package]]
 name = "zmc_opsbox"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "capnp",
