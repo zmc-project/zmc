@@ -245,7 +245,7 @@ impl McShell {
             if let (true, Some(keys), Some(window)) = (applied, keys, window) {
                 cx.update_window(window, |_, window, cx| {
                     for key in keys {
-                        window.dispatch_keystroke(key, cx);
+                        crate::keypress::resend(key, window, cx);
                     }
                 })
                 .ok();

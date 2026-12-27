@@ -6,13 +6,14 @@ use crate::Ini;
 
 pub const PROJECTS: &str = "projects.conf";
 
-/// Проєкт: назва, директорія (шлях VFS відносно табору), git repo
-/// (doc/SPEC-zmc.md §30.17 розділ 4).
+/// Проєкт: назва, директорія (шлях VFS відносно табору), URL і назва одного
+/// git remote — звідки директорію клонувати (doc/SPEC-zmc.md §30.17 розділ 4).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Project {
     pub name: String,
     pub dir: String,
     pub git: String,
+    pub remote: String,
 }
 
 const PROJECT_SECTION: &str = "project:";
@@ -25,8 +26,8 @@ fn project_dir(dir: &str) -> String {
     if trimmed.is_empty() && !dir.is_empty() { "/".to_string() } else { trimmed.to_string() }
 }
 
-/// Проєкти з `projects.conf`: рядок `назва; директорія; git` (VL-4.1). Назва —
-/// перше поле, git — останнє, директорія — усе між ними (VL-4.2). Файл старого
+/// Проєкти з `projects.conf`: рядок `назва; директорія; URL; назва remote`
+/// (VL-4.1), поля — зліва направо, яких нема — порожні (VL-4.2). Файл старого
 /// формату — секції `[project:НАЗВА]` з `dir` і `git` (VL-4.3).
 pub fn parse_projects(text: &str) -> Vec<Project> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).peekable();
@@ -39,21 +40,22 @@ pub fn parse_projects(text: &str) -> Vec<Project> {
                 name: name.to_string(),
                 dir: project_dir(ini.get(section, "dir").unwrap_or_default()),
                 git: ini.get(section, "git").unwrap_or_default().to_string(),
+                remote: String::new(),
             })
             .collect();
     }
     lines
         .filter_map(|line| {
-            let (name, rest) = line.split_once(';').unwrap_or((line, ""));
-            let (dir, git) = rest.rsplit_once(';').unwrap_or((rest, ""));
-            let name = name.trim();
-            (!name.is_empty()).then(|| Project { name: name.to_string(), dir: project_dir(dir), git: git.trim().to_string() })
+            let mut fields = line.split(';').map(str::trim);
+            let mut next = || fields.next().unwrap_or_default();
+            let (name, dir, git, remote) = (next(), next(), next(), next());
+            (!name.is_empty()).then(|| Project { name: name.to_string(), dir: project_dir(dir), git: git.to_string(), remote: remote.to_string() })
         })
         .collect()
 }
 
 pub fn render_projects(projects: &[Project]) -> String {
-    projects.iter().map(|p| format!("{}; {}; {}\n", p.name, p.dir, p.git)).collect()
+    projects.iter().map(|p| format!("{}; {}; {}; {}\n", p.name, p.dir, p.git, p.remote)).collect()
 }
 
 /// Зміна списку проєктів — поверх свіжого вмісту валізи, як hotlist (P-12.2).
@@ -89,26 +91,35 @@ pub fn valid_project_name(name: &str) -> bool {
         && name != ".."
 }
 
+/// Поле рядка `projects.conf` — каталог, URL, назва remote: без роздільника й
+/// перенесень (VL-4.2).
+pub fn valid_project_field(value: &str) -> bool {
+    !value.contains([';', '\n', '\r', '\0'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn проєкти_туди_й_назад() {
-        let text = "# мої проєкти\nzmc; /home/u/zmc; git@x:zmc.git\n\nempty; ; \nodd; /a;b/c; \n";
+        let text = "# мої проєкти\nzmc; /home/u/zmc/; git@x:zmc.git; forge\n\nempty; ; \nold; /a/b; git@x:b.git\n";
         let projects = parse_projects(text);
         assert_eq!(projects.len(), 3);
-        assert_eq!(projects[0], Project { name: "zmc".into(), dir: "/home/u/zmc".into(), git: "git@x:zmc.git".into() });
+        assert_eq!(projects[0], Project { name: "zmc".into(), dir: "/home/u/zmc".into(), git: "git@x:zmc.git".into(), remote: "forge".into() });
         assert_eq!(projects[1], Project { name: "empty".into(), ..Default::default() });
-        assert_eq!(projects[2].dir, "/a;b/c", "`;` у шляху — частина шляху");
+        assert_eq!(projects[2].git, "git@x:b.git");
+        assert_eq!(projects[2].remote, "", "у рядку на три поля назви remote нема");
         assert_eq!(parse_projects(&render_projects(&projects)), projects);
+        assert!(valid_project_field("/a b"));
+        assert!(!valid_project_field("/a;b"));
     }
 
     #[test]
     fn старий_формат_читається() {
         let projects = parse_projects("[project:zmc]\ndir=/home/u/zmc\ngit=g\nnote=x\n\n[project:empty]\n");
         assert_eq!(projects, vec![
-            Project { name: "zmc".into(), dir: "/home/u/zmc".into(), git: "g".into() },
+            Project { name: "zmc".into(), dir: "/home/u/zmc".into(), git: "g".into(), ..Default::default() },
             Project { name: "empty".into(), ..Default::default() },
         ]);
     }

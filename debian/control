@@ -24,12 +24,19 @@ Recommends: file, openssh-client (>= 1:8.4), xdg-utils, libglib2.0-bin, xz-utils
 Suggests: lz4, lzip, lzop
 Conflicts: zedmc
 Replaces: zedmc
-Description: two-panel file manager in the spirit of Midnight Commander
- ZMC reproduces the ergonomics and look of GNU Midnight Commander: two
- file panels, the same key bindings, menus and dialogs, file operations
- with masks, progress and conflict handling, a viewer, a diff viewer and a
- built-in terminal with subshell.
+Description: graphical two-panel file manager in the spirit of Midnight Commander
+ ZMC has the panels, keys, menus and dialogs of GNU Midnight Commander, but
+ it is not a terminal program: it runs in its own GPU-rendered window built
+ on the engines of the Zed editor.
  .
- It is not a terminal program: it runs in its own GPU-rendered window built
- on the engines of the Zed editor (GPUI, the text editor and the terminal),
- with full keyboard access, truecolor themes and native desktop integration.
+  * the editor of Zed with syntax highlighting and the mcedit keys;
+  * a viewer that shows images and formatted Markdown, and a diff viewer;
+  * a full terminal under the panels, and more shells when one is busy;
+  * remote machines over SSH: panels, terminals and file operations run
+    there and survive a dropped connection;
+  * Claude Code chats next to the panels, in the project you are in;
+  * scripts drive a running window through zmc-cmd or Python.
+ .
+ Hold Ctl and Alt to see the keys of the current screen; press Ctl-F9 for
+ the list of commands. ZMC installs next to mc and does not touch its
+ settings.

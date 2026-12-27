@@ -434,13 +434,13 @@ impl McShell {
 mod tests {
     use super::*;
 
-    /// Розділи keymap `legacy`, крім шпаргалки `[hints]` і розділу диктування (він — дія для всіх
+    /// Розділи keymap `legacy`, крім розділу диктування (він — дія для всіх
     /// контекстів, а не розділ режиму).
     fn sections() -> Vec<Vec<String>> {
         include_str!("../../../zmc/assets/keymaps/legacy.keymap")
             .lines()
             .filter_map(|line| line.trim().strip_prefix('[')?.strip_suffix(']').map(str::to_string))
-            .filter(|section| section != "hints" && section != "input")
+            .filter(|section| section != "input")
             .map(|section| section.split("||").map(|part| part.trim().to_string()).collect::<Vec<_>>())
             .filter(|parts| parts.len() < 10)
             .collect()

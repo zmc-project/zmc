@@ -179,7 +179,7 @@ impl Hub {
         }
     }
 
-    /// Ідентифікатори розпакованих валіз (позначка ● у діалозі валіз).
+    /// Ідентифікатори розпакованих валіз (P-13.2).
     pub fn unpacked_valises(&self) -> Vec<String> {
         let mut valises: Vec<String> = self
             .sessions

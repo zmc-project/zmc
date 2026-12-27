@@ -184,4 +184,20 @@ impl McShell {
         let file = Self::config_dir().join(mc_ext::FILE_NAME);
         self.edit_rules_file(&file, &mc_ext::ExtIni::builtin_text(), window, cx);
     }
+
+    /// Своя шпаргалка клавіш (KH-3.5): нема її — копія файла пакета, як
+    /// `check_for_default` у MC.
+    pub(crate) fn edit_key_hints_file(&mut self, _: &EditKeyHintsFile, window: &mut Window, cx: &mut Context<Self>) {
+        let file = Self::config_dir().join(crate::keyhints::FILE_NAME);
+        let package = crate::keyhints::package_file();
+        match std::fs::read_to_string(&package) {
+            Ok(text) => self.edit_rules_file(&file, &text, window, cx),
+            // Своя копія вже є — файл пакета не потрібен.
+            Err(_) if file.fs_path().exists() => self.edit_rules_file(&file, "", window, cx),
+            Err(err) => {
+                self.modals.error(format!("Cannot read \"{}\"\n{}", package.display(), mc_fileops::unix_error_string(&err)));
+                cx.notify();
+            }
+        }
+    }
 }

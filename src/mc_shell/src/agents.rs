@@ -1,5 +1,5 @@
-//! Проєкти й chats Claude Code (doc/SPEC-zmc.md §31): діалоги проєктів і
-//! chats, chat screen — Run з терміналом, у якому `claude` (SH-14.4). Chats — ті, що
+//! Проєкти й chats Claude Code (doc/SPEC-zmc.md §31): зміни проєктів, діалоги
+//! chats (вікна Project і Clone — `projects.rs`), chat screen — Run з терміналом, у якому `claude` (SH-14.4). Chats — ті, що
 //! Claude Code тримає на хості табору (CS-5, CS-6); сам агент — термінальний
 //! Claude Code: ZMC не відтворює роботи з ним.
 
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use gpui::{Context, Window};
 use mc_widget::Input;
 
-use crate::{AgentNew, McShell};
+use crate::{ChatList, McShell};
 use crate::valises::Show;
 use mc_session::agent::ClaudeChat as Chat;
 use mc_valise::agents::{Project, ProjectOp};
@@ -16,24 +16,6 @@ use mc_valise::agents::{Project, ProjectOp};
 /// Назва діалогу chats (Chooser).
 pub(crate) const CHATS_TITLE: &str = "Chats";
 const NEW_CHAT: &str = "<New chat>";
-
-/// Проєкт, що його створюють чи правлять, — поле за полем.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ProjectDraft {
-    /// Назва проєкту, що правиться; `None` — новий.
-    old: Option<String>,
-    project: Project,
-    field: ProjectField,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ProjectField {
-    /// Першим — каталог: назву пропонують за ним (PJ-3.3).
-    #[default]
-    Dir,
-    Name,
-    Git,
-}
 
 /// Chat screen: Run, у якому ZMC запустив `claude` chat (CS-4).
 #[derive(Clone, Debug)]
@@ -74,13 +56,13 @@ enum ChatCheck {
 impl McShell {
     /// Alt-F12 (PJ-2.1): chats поточного проєкту; поточного нема — вікно
     /// валіз і проєктів, і вибраний там стає поточним.
-    pub(crate) fn agent_new(&mut self, _: &AgentNew, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_chat_list(&mut self, _: &ChatList, window: &mut Window, cx: &mut Context<Self>) {
         if self.no_valise_for_projects(cx) {
             return;
         }
         match self.current_project().map(|p| p.name.clone()) {
             Some(project) => self.chat_list(project, window, cx),
-            None => self.valise_list_at(Show::Projects(None), window, cx),
+            None => self.valise_list_at(Show::Chats, window, cx),
         }
     }
 
@@ -142,21 +124,82 @@ impl McShell {
     }
 
     /// Рядок проєкту `name` у колонці проєктів; нема — поточний.
-    fn project_row(&self, name: Option<&str>) -> Option<usize> {
+    pub(crate) fn project_row(&self, name: Option<&str>) -> Option<usize> {
         name.and_then(|name| self.projects.iter().position(|p| p.name == name))
     }
 
-    /// Вибір у колонці проєктів: вибраний стає поточним, далі його chats
-    /// (PJ-1.3); `None` — новий проєкт.
-    pub(crate) fn project_chosen(&mut self, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        match name {
-            Some(name) if self.project_gone(&name) => {}
-            Some(name) => {
-                self.set_current_project(&name);
-                self.chat_list(name, window, cx)
-            }
-            None => self.project_edit(None, window, cx),
+    /// Проєкт вибрано чи створено: він стає поточним (PJ-1.3), а активна панель
+    /// іде в його каталог (PJ-3.1). `chats` — людина прийшла по chats (PJ-2.1).
+    pub(crate) fn project_chosen(&mut self, name: String, chats: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_gone(&name) {
+            return;
         }
+        self.set_current_project(&name);
+        cx.notify();
+        if chats {
+            self.chat_list(name, window, cx);
+        } else {
+            self.enter_project(name, window, cx);
+        }
+    }
+
+    /// Активна панель — у каталог проєкту, далі звірка його git remotes (A-7.4).
+    /// Каталогу нема — питання про клон, як і на старті chat (A-7.3).
+    fn enter_project(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.iter().find(|p| p.name == name).filter(|p| !p.dir.is_empty()) else { return };
+        let shown = project.dir.clone();
+        let path = match mc_vfs::VfsPath::parse(&shown) {
+            Some(mc_vfs::VfsPath::Local(path)) => path,
+            other => return self.cd_place(other, &shown, cx),
+        };
+        let link = self.link_target();
+        let probe = mc_vfs::VfsPath::Local(path.clone());
+        self.call_result_in(
+            link,
+            crate::call::Call::action(),
+            move |host| async move {
+                match host.files().metadata(&probe, true).await {
+                    Ok(_) => Ok(true),
+                    Err(mc_vfs::VfsError::NotFound) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            },
+            move |this, there, window, cx| {
+                let Some(there) = there.or(|err| {
+                    this.modals.error(format!("Cannot change directory to\n{shown}\n{err}"));
+                    crate::call::Handled::Shown
+                }) else {
+                    return;
+                };
+                if !there {
+                    this.project_dir_missing("Projects", name, &path, cx);
+                    return;
+                }
+                // Панель уже там — курсор лишається на місці.
+                if this.list(this.active).local_cwd().is_none_or(|cwd| cwd != path) {
+                    this.cd_place(Some(mc_vfs::VfsPath::Local(path)), &shown, cx);
+                }
+                this.check_remotes(&name, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Каталогу проєкту нема — запропонувати клон (A-7.3).
+    fn project_dir_missing(&mut self, title: &'static str, project: String, dir: &Path, cx: &mut Context<Self>) {
+        let text = format!("There is no directory\n{}", dir.display());
+        self.modals.show(crate::query::QueryDialog::new(title, text, &["C&lone...", "&Cancel"], 0, false, move |this, answer, window, cx| {
+            // Проєкт — який він зараз: поки стояло питання, його
+            // могли змінити.
+            if answer == Some(0)
+                && let Some(old) = this.projects.iter().find(|p| p.name == project).cloned()
+            {
+                let from = crate::projects::CloneFrom { name: Some(old.name.clone()), dir: Some(old.dir.clone()), old: Some(old), window: None };
+                this.clone_open(from, window, cx);
+            }
+        }).boxed());
+        cx.notify();
     }
 
     /// Проєкту, який людина бачила в списку, уже нема (прибрали в іншому
@@ -170,30 +213,13 @@ impl McShell {
     }
 
     /// Edit (F4) у колонці проєктів; проєкту вже нема — сказати (R-40).
-    pub(crate) fn project_edit_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn project_edit_named(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.project_gone(name) {
             cx.notify();
             return;
         }
         let project = self.projects.iter().find(|p| p.name == name).cloned();
-        self.project_edit(project, window, cx);
-    }
-
-    /// Code index (F5) і Reindex (F6) у колонці проєктів — поверх вікна
-    /// (SPEC lscode LC-3.1, LC-4.1).
-    pub(crate) fn project_index(&mut self, name: &str, reindex: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_gone(name) {
-            cx.notify();
-            return;
-        }
-        match self.project_camp_dir(name) {
-            Ok(root) if !reindex => self.code_index_open(root, window, cx),
-            Ok(root) => self.lscode_reindex(root, None, window, cx),
-            Err(text) => {
-                self.modals.message("Projects", text);
-                cx.notify();
-            }
-        }
+        self.project_edit(project, false, cx);
     }
 
     /// Remove (F8): питання, далі назад до вікна з курсором на рядку, що став
@@ -222,131 +248,6 @@ impl McShell {
             }
         }).boxed());
         cx.notify();
-    }
-
-    /// Новий проєкт (`None`) чи правка наявного: каталог, назва, git — по
-    /// черзі (PJ-3.3); назву пропонують за каталогом.
-    pub(crate) fn project_edit(&mut self, project: Option<Project>, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = match project {
-            Some(project) => ProjectDraft { old: Some(project.name.clone()), project, field: ProjectField::Dir },
-            None => ProjectDraft {
-                // Каталог проєкту — абсолютний шлях на хості табору (A-7.2):
-                // панель із протоколом пропозиції не дає (R-337).
-                project: Project { dir: self.list(self.active).local_cwd().map(|dir| dir.display().to_string()).unwrap_or_default(), ..Default::default() },
-                ..Default::default()
-            },
-        };
-        self.project_ask(draft, window, cx);
-    }
-
-    fn project_ask(&mut self, draft: ProjectDraft, window: &mut Window, cx: &mut Context<Self>) {
-        let (label, value) = match draft.field {
-            ProjectField::Name => ("Project name:", draft.project.name.clone()),
-            ProjectField::Dir => ("Project directory:", draft.project.dir.clone()),
-            ProjectField::Git => ("Git repository (may be empty):", draft.project.git.clone()),
-        };
-        let width = (self.window_columns(window) / 2).max(40);
-        // Esc на будь-якому полі — назад до вікна, нічого не змінено.
-        let back = self.project_row(draft.old.as_deref());
-        let mut dialog = crate::input_dialog::InputDialog::new("Project", label.into(), Input::new(value, width), {
-            let draft = Box::new(draft.clone());
-            move |this, value, window, cx| {
-                this.project_field(*draft, value, window, cx);
-            }
-        })
-        .on_cancel(move |this, window, cx| this.valise_list_at(Show::Projects(back), window, cx));
-        if draft.field == ProjectField::Name && draft.old.is_none() {
-            dialog = dialog.note(self.chats_note(&draft.project.dir, cx));
-        }
-        self.modals.show(dialog.boxed());
-        cx.notify();
-    }
-
-    /// Рядок про chats, які Claude Code уже має в каталозі нового проєкту
-    /// (PJ-3.4): з'являється, коли відповість Opsbox; поле на нього не чекає.
-    fn chats_note(&mut self, dir: &str, cx: &mut Context<Self>) -> std::rc::Rc<std::cell::RefCell<String>> {
-        let note = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-        let chats = match (mc_vfs::VfsPath::parse(dir), self.quiet()) {
-            (Some(mc_vfs::VfsPath::Local(dir)), Some(host)) => host.claude().chats(&dir),
-            _ => return note,
-        };
-        let fill = note.clone();
-        cx.spawn(async move |this, cx| {
-            let count = chats.await.map(|chats| chats.len()).unwrap_or(0);
-            if count > 0 {
-                *fill.borrow_mut() = format!("Claude Code has {count} chats in this directory: they become the project's chats.");
-                this.update(cx, |_, cx| cx.notify()).ok();
-            }
-        })
-        .detach();
-        note
-    }
-
-    /// Поле з помилкою — повідомлення над тим самим полем з набраним
-    /// значенням (PJ-3.2).
-    fn project_retry(&mut self, mut draft: ProjectDraft, value: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        match draft.field {
-            ProjectField::Name => draft.project.name = value,
-            ProjectField::Dir => draft.project.dir = value,
-            ProjectField::Git => draft.project.git = value,
-        }
-        self.project_ask(draft, window, cx);
-        self.modals.message("Project", text);
-        cx.notify();
-    }
-
-    /// Відповідь на поле проєкту: далі наступне поле чи запис.
-    pub(crate) fn project_field(&mut self, mut draft: ProjectDraft, value: String, window: &mut Window, cx: &mut Context<Self>) {
-        let value = value.trim().to_string();
-        match draft.field {
-            ProjectField::Dir => {
-                // Каталог — на хості табору, і `~` там ніхто не розгорне: інакше
-                // старт chat шукав би буквальний `~/proj`, а клон створив би
-                // `./~/proj` (codeReview261002 #28).
-                if !value.is_empty() && !value.starts_with('/') {
-                    let text = format!("The project directory must be an absolute path: \"{value}\"");
-                    self.project_retry(draft, value, text, window, cx);
-                    return;
-                }
-                if draft.old.is_none() && draft.project.name.is_empty() {
-                    draft.project.name = name_of_dir(&value);
-                }
-                draft.project.dir = value;
-                draft.field = ProjectField::Name;
-                self.project_ask(draft, window, cx);
-            }
-            ProjectField::Name => {
-                if !mc_valise::agents::valid_project_name(&value) {
-                    let text = format!("Bad project name \"{value}\"");
-                    self.project_retry(draft, value, text, window, cx);
-                    return;
-                }
-                let taken = self.projects.iter().any(|p| p.name == value) && draft.old.as_deref() != Some(value.as_str());
-                if taken {
-                    let text = format!("Project \"{value}\" already exists");
-                    self.project_retry(draft, value, text, window, cx);
-                    return;
-                }
-                draft.project.name = value;
-                draft.field = ProjectField::Git;
-                self.project_ask(draft, window, cx);
-            }
-            ProjectField::Git => {
-                draft.project.git = value;
-                let name = draft.project.name.clone();
-                let new = draft.old.is_none();
-                let op = ProjectOp::Put { old: draft.old, project: draft.project };
-                self.save_project_op(op, cx);
-                if new {
-                    // Новий проєкт — поточний, далі його chats (PJ-3.5).
-                    self.set_current_project(&name);
-                    self.chat_list(name, window, cx);
-                } else {
-                    let at = self.project_row(Some(&name));
-                    self.valise_list_at(Show::Projects(at), window, cx);
-                }
-            }
-        }
     }
 
     /// Проєкти — у валізі (A-7.1): без неї їх нема, як і всього, що від них
@@ -508,7 +409,7 @@ impl McShell {
     }
 
     /// Директорія проєкту на хості табору — для всього, що працює з нею там:
-    /// chat (DR-127), корінь lscode (LC-2.1), Code index і Reindex (R-40).
+    /// chat (DR-127), корінь lscode (LC-2.1), звірка git remotes (A-7.4).
     /// Нема директорії чи вона не на хості табору — текст людині.
     pub(crate) fn project_camp_dir(&self, project: &str) -> Result<PathBuf, String> {
         let dir = self.projects.iter().find(|p| p.name == project).map(|p| p.dir.as_str()).unwrap_or_default();
@@ -523,14 +424,16 @@ impl McShell {
     /// Діалог chats проєкту (CS-5.1): новий chat першим, далі chats Claude
     /// Code директорії проєкту на хості табору, від свіжих.
     fn chat_list(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat_list_at(project, None, window, cx);
+        self.chat_list_at(project, None, true, window, cx);
     }
 
     /// Chats проєкту, перечитані з хоста, з курсором на рядку `at` (PJ-4.1).
     /// Список chats проєкту з курсором на chat `keep` (PJ-4.1, R-49): за
     /// сесією, а не за номером рядка — порядок і звуження F7 номер міняють.
-    /// `None` чи такого chat нема — перший рядок.
-    fn chat_list_at(&mut self, project: String, keep: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `None` чи такого chat нема — перший рядок. `opened` — людина щойно
+    /// відкрила chats проєкту: далі звірка його git remotes (A-7.4), на яку
+    /// список не чекає.
+    fn chat_list_at(&mut self, project: String, keep: Option<String>, opened: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.project_local_dir(&project) else {
             self.show_chats(project, Vec::new(), 0, window, cx);
             return;
@@ -539,7 +442,11 @@ impl McShell {
         let link = self.link_target();
         self.call_in(link, crate::call::Call::action().context("Cannot read Claude Code chats"), move |host| host.claude().chats(&dir), move |this, chats, window, cx| {
             let at = keep.and_then(|session| chats.iter().position(|chat| chat.session == session)).map_or(0, |index| index + 1);
+            let name = opened.then(|| project.clone());
             this.show_chats(project, chats, at, window, cx);
+            if let Some(name) = name {
+                this.check_remotes(&name, window, cx);
+            }
         }, window, cx);
     }
 
@@ -576,7 +483,7 @@ impl McShell {
     pub(crate) fn chat_chosen(&mut self, project: String, chats: Vec<mc_session::agent::ClaudeChat>, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         match index.checked_sub(1).and_then(|i| chats.get(i).cloned()) {
             Some(chat) => self.chat_open_check(project, chat.session, chat.title, window, cx),
-            None => self.start_chat(project, None, "New chat".into(), false, None, window, cx),
+            None => self.start_chat(project, None, "New chat".into(), false, window, cx),
         }
     }
 
@@ -588,7 +495,7 @@ impl McShell {
                 let live = live.into_iter().any(|l| l.session == session);
                 let shell = this.session.shell.runs.list.iter().find(|run| run.running() && run.chat().is_some_and(|chat| chat.session == session)).map(|run| run.id());
                 if !live && shell.is_none() {
-                    this.start_chat(project, Some(session), title, false, None, window, cx);
+                    this.start_chat(project, Some(session), title, false, window, cx);
                     return;
                 }
                 let buttons: &'static [&'static str] =
@@ -613,7 +520,7 @@ impl McShell {
                 self.show_shell_screen(crate::runs::ShellScreen::Run(id));
                 cx.notify();
             }
-            (Some(1), Some(_)) | (Some(0), None) => self.start_chat(project, Some(session), title, true, None, window, cx),
+            (Some(1), Some(_)) | (Some(0), None) => self.start_chat(project, Some(session), title, true, window, cx),
             _ => {}
         }
     }
@@ -709,7 +616,7 @@ impl McShell {
                 stripped => {
                     // Свій список — наново, лише якщо він ще є (O-2.2).
                     if this.dismiss(list, cx) {
-                        this.chat_list_at(project, keep.clone(), window, cx);
+                        this.chat_list_at(project, keep.clone(), false, window, cx);
                     }
                     if let Some(Err(err)) = stripped {
                         this.notice(format!("Claude Code chat: {err}"), cx);
@@ -750,7 +657,7 @@ impl McShell {
                 Some(deleted) => {
                     // Свій список — наново, лише якщо він ще є (O-2.2, R-109).
                     if this.dismiss(list, cx) {
-                        this.chat_list_at(project, keep.clone(), window, cx);
+                        this.chat_list_at(project, keep.clone(), false, window, cx);
                     }
                     if let Err(err) = deleted {
                         this.notice(format!("Claude Code chat: {err}"), cx);
@@ -761,10 +668,8 @@ impl McShell {
 
     /// Chat `session` проєкту (`None` — новий) у каталозі проєкту на хості
     /// табору (CS-5.2). Каталог на іншому хості — людині сказано, як бути
-    /// (D7). `prompt` — перше повідомлення нового chat (доручення агентові,
-    /// SPEC lscode LC-3.7).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_chat(&mut self, project: String, session: Option<String>, title: String, fork: bool, prompt: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// (D7).
+    fn start_chat(&mut self, project: String, session: Option<String>, title: String, fork: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.projects.iter().any(|p| p.name == project) {
             return;
         }
@@ -779,7 +684,6 @@ impl McShell {
         };
         // Табір на іншому хості: логін Claude Code — з цієї машини (A-6.2, CS-4.5).
         let login = self.camp.claude_login_from_pult().then(claude_credentials);
-        let git = self.projects.iter().find(|p| p.name == project).map(|p| p.git.clone()).unwrap_or_default();
         let machine = self.camp.machine_name();
         let probe = cwd.clone();
         // Перевірки йдуть до хоста цього зв'язку: chat після перепідключення
@@ -787,7 +691,7 @@ impl McShell {
         let link = self.link_target();
         self.call_result_in(link, crate::call::Call::action(),
             move |host| async move {
-                // Директорії ще нема: з git repo — запропонувати клон (A-7.3).
+                // Директорії ще нема — запропонувати клон (A-7.3).
                 // Інший збій перевірки — не «нема» і не «не встановлено»:
                 // помилка виклику (CE-3.4, R-111).
                 match host.files().metadata(&mc_vfs::VfsPath::Local(probe), true).await {
@@ -814,18 +718,7 @@ impl McShell {
                     return;
                 };
                 match check {
-                    ChatCheck::NoDir => {
-                        this.modals.show(if git.is_empty() {
-                            crate::messages::message("Claude Code", format!("There is no directory {}", cwd.display()))
-                        } else {
-                            crate::query::QueryDialog::new("Claude Code", format!("There is no directory\n{}\nClone {git} into it?", cwd.display()), &["&Yes", "&No"], 0, false, {
-                                let project = project.clone();
-                                move |this, answer, _, cx| {
-                                    if answer == Some(0) { this.clone_project(&project, cx); }
-                                }
-                            }).boxed()
-                        });
-                    }
+                    ChatCheck::NoDir => this.project_dir_missing("Claude Code", project, &cwd, cx),
                     ChatCheck::NotInstalled => {
                         this.modals.message("Claude Code", format!("Claude Code is not installed on {machine}:\ninstall it there (see claude.ai/code)"));
                     }
@@ -833,7 +726,7 @@ impl McShell {
                         if let Some(err) = login {
                             this.notice(format!("Claude Code login: {err}"), cx);
                         }
-                        this.open_chat_shell(project, cwd, session, title, fork, prompt, cx);
+                        this.open_chat_shell(project, cwd, session, title, fork, cx);
                     }
                 }
             },
@@ -844,8 +737,7 @@ impl McShell {
 
     /// Chat screen (CS-4.1, SH-14.4): Run з терміналом, у якому `claude`
     /// продовжує chat `session` чи починає новий із наперед відомою сесією.
-    #[allow(clippy::too_many_arguments)]
-    fn open_chat_shell(&mut self, project: String, cwd: PathBuf, session: Option<String>, title: String, fork: bool, prompt: Option<String>, cx: &mut Context<Self>) {
+    fn open_chat_shell(&mut self, project: String, cwd: PathBuf, session: Option<String>, title: String, fork: bool, cx: &mut Context<Self>) {
         // Продовжити як новий chat (CS-8.2): нову сесію дасть Claude Code.
         let (session, flag) = match session {
             Some(session) if fork => (session, "--fork-session --resume"),
@@ -853,12 +745,7 @@ impl McShell {
             None => (uuid::Uuid::new_v4().to_string(), "--session-id"),
         };
         let quote = mc_paths::shell::quote;
-        let mut command = format!("claude {flag} {session} --settings {}", quote(CLAUDE_SETTINGS));
-        // Перше повідомлення — позиційний prompt `claude`.
-        if let Some(prompt) = prompt {
-            command.push_str(" -- ");
-            command.push_str(&quote(&prompt));
-        }
+        let command = format!("claude {flag} {session} --settings {}", quote(CLAUDE_SETTINGS));
         // Продовжений як новий — теж chat screen проєкту (Ctl-x Ctl-a), але
         // без номера сесії: нову дасть Claude Code, а відкриття старого chat
         // не мусить знайти цей shell (codeReview261006 WGF #92).
@@ -880,24 +767,6 @@ impl McShell {
             },
             cx,
         );
-    }
-
-    /// `git clone` репозиторію проєкту в його директорію — окремим Run:
-    /// вивід — у Main log, паролі й питання git — діалогами ZMC.
-    pub(crate) fn clone_project(&mut self, project: &str, cx: &mut Context<Self>) {
-        let Some(project) = self.projects.iter().find(|p| p.name == project).cloned() else {
-            return;
-        };
-        let command = format!("git clone {} {}", mc_ext::macros::name_quote(&project.git), mc_ext::macros::name_quote(&project.dir));
-        // Run не з Prompt (SL-10.3): своє походження, щоб не потрапляти в
-        // правила Prompt.
-        // З Code layer, як user menu (ST-4.1): видно в strip, якщо людина досі там.
-        let back = self.here();
-        // Каталог запуску — домівка на хості табору, а не каталог панелі:
-        // директорія проєкту абсолютна, клон від каталогу запуску не залежить,
-        // а панель в архіві чи на сервері відмовила б (A-7.3, R-106).
-        let dir = self.host_facts().home().unwrap_or_else(|| PathBuf::from("/"));
-        self.launch(crate::runs::Launch { cmd: command, name: None, started: None, dir, origin: mc_session::run::Origin::Clone, back, chat: None, script: None, copies: Vec::new(), quiet: false, block: None }, cx);
     }
 
     /// Ctl-x Ctl-a (CS-11.2, PJ-5): позначені файли активної панелі (нема
@@ -989,12 +858,6 @@ fn mention_text(paths: &[PathBuf], dir: &str) -> String {
         .collect()
 }
 
-/// Назва нового проєкту за його каталогом (PJ-3.3): ім'я останнього
-/// компонента; корінь чи порожньо — порожня.
-fn name_of_dir(dir: &str) -> String {
-    dir.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
-}
-
 /// Поточний проєкт `name` серед `projects`: прибраний — уже не поточний
 /// (PJ-1.1).
 fn current_of<'a>(projects: &'a [Project], name: Option<&str>) -> Option<&'a Project> {
@@ -1040,13 +903,5 @@ mod tests {
         assert_eq!(mention_text(&paths[..1], "/a/b/"), "@src/main.rs ");
         assert_eq!(mention_text(&[PathBuf::from("/a/b")], "/a/b"), "@/a/b ", "сам каталог — повним шляхом");
         assert_eq!(mention_text(&paths[..1], ""), "@/a/b/src/main.rs ");
-    }
-
-    #[test]
-    fn назва_нового_проєкту_з_каталогу() {
-        assert_eq!(name_of_dir("/home/u/proj/"), "proj");
-        assert_eq!(name_of_dir("/home/u/proj"), "proj");
-        assert_eq!(name_of_dir("/"), "");
-        assert_eq!(name_of_dir(""), "");
     }
 }

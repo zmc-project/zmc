@@ -457,7 +457,7 @@ impl McShell {
     pub(crate) fn about(&mut self, _: &About, _w: &mut Window, cx: &mut Context<Self>) {
         let text = format!(
             "ZMC {} - a two-panel file manager on Zed engines. GPL-3.0-or-later.\nSupport ZMC: {SUPPORT_URL}",
-            env!("CARGO_PKG_VERSION")
+            crate::VERSION
         );
         // Enter закриває, як і досі: кнопка за замовчуванням — OK.
         self.modals.show(

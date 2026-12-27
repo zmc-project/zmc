@@ -341,8 +341,8 @@ pub fn global_command_class(command: &str) -> StageClass {
 pub(crate) const GLOBAL_WINDOW: &[&str] = &[
     "Up", "Down", "PageUp", "PageDown", "Top", "Bottom", "Enter", "CdParent", "ChangePanel", "Mark", "ShowHidden", "Search", "Select", "Unselect", "SelectInvert",
     "CycleListingFormat", "DirSize", "Reread", "Swap", "SortByName", "SortByExt", "SortByMTime", "SortBySize", "Filter", "ChangeMode", "ChangeOwn",
-    "HistoryPrev", "HistoryNext", "History", "HotList", "VfsList", "ValiseList", "ValiseSave", "AgentNew", "ClaudeMention", "SessionList", "LanguageExtensions",
-    "CodeIndex", "Reindex", "FindSymbol", "MoveCamp", "HotListAdd", "Find", "Panelize", "PanelInfo", "PanelQuickView", "PanelListing", "OptionsPanel",
+    "HistoryPrev", "HistoryNext", "History", "HotList", "VfsList", "ValiseList", "ValiseSave", "ChatList", "ClaudeMention", "SessionList", "LanguageExtensions",
+    "Reindex", "FindSymbol", "MoveCamp", "HotListAdd", "Find", "Panelize", "PanelInfo", "PanelQuickView", "PanelListing", "OptionsPanel",
     "OptionsConfirm", "OptionsLayout", "CommandRun", "RunToPanels", "TerminalInterrupt", "TerminalSuspend", "TerminalPageUp", "TerminalPageDown", "PromptPageUp", "PromptPageDown", "FreshPrompt", "CommandRunNewShell", "SuperFreshPrompt",
     "RunsPrev", "MainLogPrev", "RunsNext", "MainLogNext", "RunsView", "MainLogView", "RunsSearch", "MainLogSearch", "AnswerQuestion", "DismissQuestion",
     "QuestionLeft", "QuestionRight", "QuestionHome", "QuestionEnd", "PromptLeft", "PromptRight", "PromptHome", "PromptEnd", "Shell", "ShowShell", "ViewLast",
@@ -352,7 +352,7 @@ pub(crate) const GLOBAL_WINDOW: &[&str] = &[
     "MarkdownStyle", "MarkdownFontBigger", "MarkdownFontSmaller", "CdChild", "PanelOtherCd", "PanelOtherCdLink", "PanelOtherSync", "ScrollLeft", "ScrollRight",
     "ScrollHome", "ScrollEnd", "TopOnScreen", "MiddleOnScreen", "BottomOnScreen", "PutOtherTagged", "PutCurrentLink", "PutOtherLink", "QuitQuiet",
     "MenuLastSelected", "SortNext", "SortPrev", "SortReverse", "SortByVersion", "EditNew", "ExternalPanelize", "OptionsAppearance", "Jobs", "ChangeOwnAdvanced",
-    "EditorViewerHistory", "EditUserMenu", "EditFileHighlightFile", "EditExtensionsFile", "LinkSymbolicEdit", "SetupListingFormat", "MarkUp", "MarkDown",
+    "EditorViewerHistory", "EditUserMenu", "EditFileHighlightFile", "EditExtensionsFile", "EditKeyHintsFile", "LinkSymbolicEdit", "SetupListingFormat", "MarkUp", "MarkDown",
     "SplitVertHoriz", "PutCurrentSelected", "PutCurrentFullSelected", "PutCurrentPath", "PutOtherPath", "PutCurrentTagged", "PromptKillLine", "PromptWordRubout", "PromptUndo",
     "PromptHistorySearch", "PromptTransposeChars", "PromptTransposeWords", "PromptUpcaseWord", "PromptDowncaseWord", "PromptCapitalizeWord", "PromptYankLastArg",
     "CommandHistory", "About", "ShowPanels", "JumpBack", "JumpForward", "ScreenNext", "ScreenPrev", "ScreenList", "ConnectSftp", "HexMode", "WrapMode", "NroffMode", "Goto",
@@ -1134,7 +1134,7 @@ impl McShell {
                                 }
                             }
                             Queued::Text(key) => {
-                                window.dispatch_keystroke(key, cx);
+                                crate::keypress::resend(key, window, cx);
                             }
                         }
                     }
@@ -1144,7 +1144,7 @@ impl McShell {
                         this.update(cx, |this, cx| this.answer_close_file(id, 0, None, window, cx)).ok();
                     }
                     for key in held {
-                        window.dispatch_keystroke(key, cx);
+                        crate::keypress::resend(key, window, cx);
                     }
                 })
             });

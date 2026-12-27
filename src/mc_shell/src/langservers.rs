@@ -90,6 +90,26 @@ impl IndexView {
         }
     }
 
+    /// Час останньої індексації для діалогу Code index (LC-3.2).
+    pub(crate) fn when(&self) -> String {
+        match (self.ready, self.at) {
+            (true, Some(at)) => mc_panel::clock_or_date(at),
+            (true, None) => "unknown".into(),
+            (false, _) => "never".into(),
+        }
+    }
+
+    /// Чим скінчилась остання індексація: фаза, поки йде, чи текст помилки
+    /// lscode, як є.
+    pub(crate) fn result(&self) -> String {
+        match (&self.indexing, &self.error) {
+            (Some(_), _) => self.shown(),
+            (None, Some(error)) => format!("failed: {error}"),
+            (None, None) if self.ready => "ok".into(),
+            (None, None) => "no index".into(),
+        }
+    }
+
     /// Індексу нема й він не будується (LC-6.1).
     fn missing(&self) -> bool {
         !self.ready && self.indexing.is_none()
@@ -273,7 +293,7 @@ impl McShell {
         Ok((path, root))
     }
 
-    /// Корінь для дій без позиції (пошук символу, Reindex, Code index):
+    /// Корінь для дій без позиції (пошук символу, Reindex):
     /// проєкт файла на екрані, інакше поточний проєкт вікна.
     pub(crate) fn lscode_root(&self) -> Result<PathBuf, String> {
         if self.binding.valise().is_none() {
@@ -358,8 +378,8 @@ impl McShell {
 
     /// Стан lscode кореня для рядка (LC-4.3, LC-4.4): `…` — опис ще
     /// перевіряється чи lscode стартує; `—` — опису нема; невдалий запуск —
-    /// коротко; далі — стан індексу. Одне місце для Projects і переліку
-    /// Code index (R-243).
+    /// коротко; далі — стан індексу. Одне місце для Projects і діалогу Code
+    /// index (R-243).
     pub(crate) fn lscode_state_text(&self, root: &Path) -> String {
         if !self.lsp.checked.contains(root) {
             return "…".into();
@@ -373,7 +393,7 @@ impl McShell {
         self.lscode_index(root).map_or_else(|| "…".into(), |index| index.shown())
     }
 
-    /// Запуск заради показу стану (Projects, перелік Code index): невдача —
+    /// Запуск заради показу стану (Projects, діалог Code index): невдача —
     /// рядком, а не модальним вікном, і вдруге не пробується (R-95).
     pub(crate) fn lscode_quiet(&mut self, root: PathBuf, then: Then, window: &mut Window, cx: &mut Context<Self>) {
         if self.lsp.failed.contains_key(&root) {
@@ -1078,10 +1098,11 @@ impl McShell {
         self.lsp_call(Call::Implementations, window, cx);
     }
 
-    /// «Reindex» (LC-4.1): весь проєкт файла на екрані чи поточний.
+    /// `Reindex` (Alt-R, LC-3.1): діалог Code index проєкту файла на екрані чи
+    /// поточного.
     pub(crate) fn lsp_reindex_action(&mut self, _: &Reindex, window: &mut Window, cx: &mut Context<Self>) {
         match self.lscode_root() {
-            Ok(root) => self.lscode_reindex(root, None, window, cx),
+            Ok(root) => self.code_index_open(root, window, cx),
             Err(text) => self.lsp_message(text, cx),
         }
     }
@@ -1414,10 +1435,12 @@ mod tests {
         assert_eq!(index.shown(), "indexing rust");
         index.apply(&Event::End(Some("boom".into())), 0);
         assert_eq!(index.shown(), "failed");
+        assert_eq!(index.when(), "never");
         index.apply(&Event::End(None), 0);
         assert!(index.ready && index.indexing.is_none() && index.error.is_none());
         let ready = IndexView::from_state(&IndexState { ready: true, updated_at: None, error: Some("x".into()) });
         assert_eq!(ready.shown(), "failed, indexed");
+        assert_eq!((ready.when().as_str(), ready.result().as_str()), ("unknown", "failed: x"));
         assert!(!ready.missing());
     }
 

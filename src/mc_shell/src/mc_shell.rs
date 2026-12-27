@@ -6,7 +6,12 @@ use gpui::{
     actions, div, px,
 };
 
+/// Версія, яку бачить людина: з build-номером, коли це збірка між релізами
+/// (`script/version.rs`, DR-550). Протокол живе за `mc_proto::BUILD`.
+pub const VERSION: &str = env!("ZMC_VERSION");
+
 mod agents;
+mod projects;
 mod camp;
 mod debts;
 mod desktop;
@@ -58,14 +63,14 @@ mod usermenu;
 mod cmd_server;
 pub use cmd_server::{CommandResolver, ScreenCommand};
 pub mod keyplace;
-pub use keyhints::{HINT_BLOCKS, HintCommand, KeyHintList};
+pub use keyhints::key_hints_warnings;
 pub use open::stages::{Scope, StageClass, StageClasses, editor_command_class, global_command_class};
 pub use camp::preconnect;
 
-/// Валіза з галочкою (SPEC pult-opsbox P-10.6): її відкриває запуск без ключа.
-/// Перший старт — валіз нема жодної — створює валізу `default` з галочкою
-/// (PRD O-8.2a, P-12.5): hotlist, user menu й проєкти працюють одразу.
-/// Валізи є, а галочки нема — людина зняла її сама, і вікно без валізи.
+/// Валіза за замовчуванням (SPEC pult-opsbox P-10.6): її відкриває запуск без ключа.
+/// Перший старт — валіз нема жодної — створює валізу `default` і робить її
+/// типовою (PRD O-8.2a, P-12.5): hotlist, user menu й проєкти працюють одразу.
+/// Валізи є, а типової нема — людина зняла її сама, і вікно без валізи.
 pub fn default_valise() -> Option<String> {
     let mut list = mc_valise::ValiseList::load();
     if let Some(name) = list.default_valise() {
@@ -137,6 +142,8 @@ mod shelllayer;
 mod strip;
 mod runscroll;
 mod scrolling;
+mod keypress;
+mod keysflow;
 mod runs_screen;
 mod viewerlink;
 mod doclink;
@@ -404,6 +411,8 @@ actions!(
         EditFileHighlightFile,
         /// «Edit extension file» (`CK_EditExtensionsFile`).
         EditExtensionsFile,
+        /// Шпаргалка оверлея клавіш (KH-3.4) — своє, у MC нема.
+        EditKeyHintsFile,
         /// «Filtered view» (`CK_ViewFiltered`, F-8.15).
         ViewFiltered,
         /// Alt-F4, альтернативне редагування (B-212, DR-520): на символьному
@@ -493,7 +502,7 @@ actions!(
         /// Переїзд вікна в табір іншого хоста (P-13.5).
         MoveCamp,
         /// Новий chat Claude Code у каталозі панелі (bigjob claude-code-acp).
-        AgentNew,
+        ChatList,
         /// Позначені файли — згадками `@шлях` у chat Claude Code їхнього
         /// проєкту (bigjob claude-code-support CS-11.2).
         ClaudeMention,
@@ -511,7 +520,6 @@ actions!(
         LspFindSymbol,
         LspFileSymbols,
         LspComplete,
-        CodeIndex,
         Reindex,
         /// Додати поточний каталог до hotlist.
         HotListAdd,
@@ -835,9 +843,6 @@ pub struct McShell {
     /// Кнопка й клітинка останнього натискання без Sht: відпускання там
     /// само — клік, і він знімає паузу (MK-3.3).
     pause_click: Option<(gpui::MouseButton, (usize, usize))>,
-    /// ClipSel взяла команда копіювання цієї клавіші: він лишається
-    /// (MK-3.1).
-    keep_clip: bool,
     /// Прокрутка редактора, поки миша протягування за його краєм.
     drag_scroll: Option<gpui::Task<()>>,
     /// Гасіння PriSel за секунду після відпускання (DR-454).
@@ -910,6 +915,9 @@ pub struct McShell {
     quit: Option<crate::dialogs::Quitting>,
     /// Справи, які вихід мусить дочекатись (bigjob quit-debts QD-1).
     debts: crate::debts::Debts,
+    /// Каталоги проєктів, про чиї git remotes людину вже питали: до наступного
+    /// запуску ZMC питання не повторюється (A-7.4).
+    pub(crate) remotes_asked: std::collections::HashSet<String>,
     /// Ширина вікна, з якою перенесено показане (R-68).
     viewport_width: std::cell::Cell<gpui::Pixels>,
     /// Сесія робочого столу закінчується (bigjob screen-cache EK-4.7):
@@ -996,6 +1004,7 @@ impl McShell {
         mc_theme::apply_to_zed(&theme, config.editor.syntax_highlighting, cx);
         let ext = mc_ext::ExtIni::load(Self::config_dir().fs_path());
         let highlight = mc_panel::Highlight::load(Self::config_dir().fs_path());
+        let (key_hints, hint_warnings) = crate::keyhints::KeyHints::load();
         let mut this = Self {
             startup: Default::default(),
             file_typeahead: Default::default(),
@@ -1020,7 +1029,6 @@ impl McShell {
             selection_press: None,
             mouse_replay: false,
             pause_click: None,
-            keep_clip: false,
             drag_scroll: None,
             primary_fade: None,
             window_title: String::new(),
@@ -1033,7 +1041,7 @@ impl McShell {
             visible: None,
             this: gpui::WeakEntity::new_invalid(),
             drag_paint: None,
-            key_hints: Default::default(),
+            key_hints,
             typeahead: Default::default(),
             startup_shell: Some(std::time::Instant::now()),
             shown_chat: None,
@@ -1052,6 +1060,7 @@ impl McShell {
             project: None,
             quit: None,
             debts: crate::debts::Debts::default(),
+            remotes_asked: Default::default(),
             viewport_width: std::cell::Cell::new(gpui::Pixels::ZERO),
             desktop_ending: false,
             editor_save_as_lb: 0,
@@ -1083,7 +1092,7 @@ impl McShell {
         if let Some(error) = markdown_error {
             this.notice(error, cx);
         }
-        for warning in skin_warnings {
+        for warning in skin_warnings.into_iter().chain(hint_warnings) {
             this.notice(warning, cx);
         }
         this.start_conf_sync(cx);
@@ -1133,6 +1142,7 @@ impl McShell {
         // підказок клавіш іде разом із фокусом (KH-1.2).
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                keypress::release();
                 this.key_hints_hide(cx);
             }
             cx.notify();
@@ -1168,9 +1178,21 @@ impl McShell {
             if window.window_handle() != own {
                 return;
             }
+            // Натиснули клавішу чи тримають (I-3.6b); утриману, що тече, веде
+            // сама течія, а не автоповтор (GL-3.2).
+            if let Ok(place) = weak.read_with(cx, |this, _| this.key_place()) {
+                keypress::down(&event.keystroke, place);
+            }
+            if keypress::is_repeat() && keysflow::runs() {
+                cx.stop_propagation();
+                return;
+            }
             // Будь-яка клавіша прибирає оверлей і відлік, і та, що її забере
             // прив'язка (KH-1.2, SPEC key-place KP-6.1).
             weak.update(cx, |this, cx| this.key_hints_hide(cx)).ok();
+            // Тимчасове виділення знімає будь-яка клавіша (I-4.17b, MK-3.1), і
+            // та, що її забере прив'язка.
+            weak.update(cx, |this, cx| this.selection_key(&event.keystroke, cx)).ok();
             if let Ok(place) = weak.read_with(cx, |this, _| this.move_place()) {
                 moves::key_begin(place);
             }
@@ -1205,7 +1227,7 @@ impl McShell {
                 cx.stop_propagation();
                 let keystroke = event.keystroke.clone();
                 window.on_next_frame(move |window, cx| {
-                    window.dispatch_keystroke(keystroke, cx);
+                    keypress::resend(keystroke, window, cx);
                 });
                 return;
             }
@@ -1244,7 +1266,7 @@ impl McShell {
                 // пауза повернула: вікно вже там, хоч кадру ще нема (R-08).
                 let returns = weak.read_with(cx, |this, _| does(this, &keystroke, &[&Shell, &ShowShell])).unwrap_or(false);
                 if !returns {
-                    window.on_next_frame(move |window, cx| { window.dispatch_keystroke(keystroke, cx); });
+                    window.on_next_frame(move |window, cx| { keypress::resend(keystroke, window, cx); });
                 }
             }
         })
@@ -1262,6 +1284,7 @@ impl McShell {
         // Показ екрана будь-яким шляхом доходить до моделі захоплення Prompt
         // (SL-6.2) і до видимого екрана (I-20.5a): кадр малюється вже з їхнім
         // рішенням, а `render` стану не міняє (PS-1.3, R-178).
+        self.unpark_dialogs(cx);
         self.settle_prompt(cx);
         self.visible_changed(cx);
         // Фокус — за показаним (RH-2.1): показ будь-яким шляхом переводить
@@ -1316,6 +1339,7 @@ impl McShell {
         self.settle_runs(cx);
         self.step_run_scroll(cx);
         self.keep_gliding(window, cx);
+        self.keep_flowing(window, cx);
         self.main_log_prefetch(window, cx);
         // Вікно списку панелей — під курсор і висоту панелі.
         self.adjust_tops(window);
@@ -1400,7 +1424,7 @@ impl McShell {
         actions.add(Self::valise_list);
         actions.add(Self::valise_save);
         actions.add(Self::move_camp);
-        actions.add(Self::agent_new);
+        actions.add(Self::show_chat_list);
         actions.add(Self::claude_mention);
         actions.add(Self::session_list);
         actions.add(Self::language_extensions);
@@ -1413,7 +1437,6 @@ impl McShell {
         actions.add(Self::lsp_find_symbol);
         actions.add(Self::lsp_file_symbols);
         actions.add(Self::lsp_complete);
-        actions.add(Self::code_index);
         actions.add(Self::lsp_reindex_action);
         actions.add(Self::hotlist_add);
         actions.add(Self::find);
@@ -1569,6 +1592,7 @@ impl McShell {
         actions.add(Self::edit_menu_file);
         actions.add(Self::edit_highlight_file);
         actions.add(Self::edit_extension_file);
+        actions.add(Self::edit_key_hints_file);
         actions.add(Self::view_filtered);
         actions.add(Self::edit_alternative);
         actions.add(Self::mark_up);
@@ -1659,19 +1683,17 @@ impl Render for McShell {
                     cx.stop_propagation();
                 }
             }))
+            .capture_key_up(|event, _, _| keypress::up(&event.keystroke))
             // Мазок «фарби» закінчується, коли відпущено Sht чи праву кнопку.
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
                 if !event.modifiers.shift {
                     this.paint = None;
                 }
+                keypress::modifiers(event.modifiers);
                 this.key_hints_modifiers(&event.modifiers, window, cx);
             }))
-            // Оверлей прибирає гачок клавіш вікна (`attach_window`, KP-6.1).
-            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
-                // Тимчасове виділення знімає будь-яка клавіша, крім
-                // копіювання (I-4.17b, MK-3.1).
-                this.selection_key(cx);
-            }))
+            // Оверлей і тимчасове виділення прибирає гачок клавіш вікна
+            // (`attach_window`, KP-6.1, I-4.17b).
             .on_mouse_up(gpui::MouseButton::Right, cx.listener(|this, _, _, _| this.drag_paint = None))
             // Клік у паузі знімає її, як перша клавіша (ST-5.3, ST-7.4), — це
             // вирішує шар миші на відпусканні (MK-3.3): протягування паузу лишає.

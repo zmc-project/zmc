@@ -55,7 +55,7 @@ fn run() -> Result<u8> {
         }
         match arg.as_str() {
             "-V" | "--version" => {
-                println!("zmc-cmd {}", env!("CARGO_PKG_VERSION"));
+                println!("zmc-cmd {}", env!("ZMC_VERSION"));
                 std::process::exit(0);
             }
             "-h" | "--help" => {

@@ -8,6 +8,11 @@
 //! чіпає. Результати Find на час перегляду файла відкладаються (`shelve`) і
 //! повертаються, коли закривається саме той екран.
 //!
+//! Діалоги лежать на тому боці вікна, де їх показано, — Code чи Shell layer
+//! (SPEC O-1.7, DR-549). Людина переходить на інший бік — стек лишається
+//! чекати її на своєму (`park`), а вертається, коли той бік знову на екрані
+//! (`unpark`).
+//!
 //! Діалог належить світу — сесії, в якій його показано (SPEC transitions
 //! TS-2): зміна сесії знімає діалоги старого світу, і продовження не
 //! виконується в чужій сесії. Діалоги вікна (повідомлення, з'єднання,
@@ -40,6 +45,13 @@ struct Entry {
     base: crate::dialog_base::BaseState,
 }
 
+/// Бік вікна, на якому лежить діалог (O-1.7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Side {
+    Code,
+    Shell,
+}
+
 struct Shelved {
     entry: Entry,
     /// Екран, на закриття якого модалка повертається на стек.
@@ -51,6 +63,8 @@ pub(crate) struct Modals {
     /// Останній — верхній.
     stack: Vec<Entry>,
     shelved: Vec<Shelved>,
+    /// Діалоги боку, з якого людина пішла, — знизу вгору, як на стеку.
+    parked: Vec<(Side, Entry)>,
     next: u64,
     /// Номер світу (сесії вікна): його збільшує зміна сесії.
     world: u64,
@@ -63,11 +77,11 @@ impl Modals {
     }
 
     fn entry(&self, ticket: Ticket) -> Option<&Entry> {
-        self.stack.iter().find(|entry| entry.ticket == ticket)
+        self.stack.iter().chain(self.parked.iter().map(|(_, entry)| entry)).find(|entry| entry.ticket == ticket)
     }
 
     fn entry_mut(&mut self, ticket: Ticket) -> Option<&mut Entry> {
-        self.stack.iter_mut().find(|entry| entry.ticket == ticket)
+        self.stack.iter_mut().chain(self.parked.iter_mut().map(|(_, entry)| entry)).find(|entry| entry.ticket == ticket)
     }
 
     /// Показує діалог поверх усього; те, що було, лишається під ним.
@@ -121,13 +135,14 @@ impl Modals {
     }
 
     /// Сесію змінено: новий світ. Повертає квитки діалогів старого — у
-    /// стеку й відкладених; знімає їх той, хто кличе продовження
+    /// стеку, на іншому боці й відкладених; знімає їх той, хто кличе продовження
     /// (`McShell::dismiss`).
     pub(crate) fn next_world(&mut self) -> Vec<Ticket> {
         self.world += 1;
         let world = self.world;
         let old = |entry: &Entry| entry.world.is_some_and(|shown| shown != world);
-        self.stack.iter().filter(|entry| old(entry)).chain(self.shelved.iter().map(|shelved| &shelved.entry).filter(|entry| old(entry))).map(|entry| entry.ticket).collect()
+        let parked = self.parked.iter().map(|(_, entry)| entry);
+        self.stack.iter().chain(parked).filter(|entry| old(entry)).chain(self.shelved.iter().map(|shelved| &shelved.entry).filter(|entry| old(entry))).map(|entry| entry.ticket).collect()
     }
 
     /// Заглушка очікування (O-1.4): тримає клавіші, поки дія чекає;
@@ -185,6 +200,9 @@ impl Modals {
         if let Some(index) = self.stack.iter().position(|entry| entry.ticket == ticket) {
             return self.stack.remove(index).dialog;
         }
+        if let Some(index) = self.parked.iter().position(|(_, entry)| entry.ticket == ticket) {
+            return self.parked.remove(index).1.dialog;
+        }
         // Відкладений (результати Find на час перегляду файла).
         let index = self.shelved.iter().position(|shelved| shelved.entry.ticket == ticket)?;
         self.shelved.remove(index).entry.dialog
@@ -216,7 +234,7 @@ impl Modals {
 
     /// Поле у фокусі діалогу `ticket` (вставка, голос, `zmc-cmd`, Alt-h).
     pub(crate) fn current_field(&mut self, ticket: Ticket) -> Option<&mut crate::Input> {
-        let entry = self.stack.iter_mut().find(|entry| entry.ticket == ticket)?;
+        let entry = self.entry_mut(ticket)?;
         let focus = entry.base.focus;
         crate::dialog::current_field(&mut **entry.dialog.as_mut()?, focus)
     }
@@ -245,7 +263,8 @@ impl Modals {
     /// хоч і серед відкладених.
     pub(crate) fn with<T: 'static, R>(&mut self, ticket: Ticket, call: impl FnOnce(&mut T) -> R) -> Option<R> {
         let shelved = self.shelved.iter_mut().map(|shelved| &mut shelved.entry);
-        let entry = self.stack.iter_mut().chain(shelved).find(|entry| entry.ticket == ticket)?;
+        let parked = self.parked.iter_mut().map(|(_, entry)| entry);
+        let entry = self.stack.iter_mut().chain(parked).chain(shelved).find(|entry| entry.ticket == ticket)?;
         entry.dialog.as_mut()?.as_any_mut().downcast_mut::<T>().map(call)
     }
 
@@ -284,6 +303,29 @@ impl Modals {
     /// `can_show_modal` чи `input_layer` (R-51).
     pub(super) fn is_empty(&self) -> bool {
         self.stack.is_empty()
+    }
+
+    /// Людина йде з боку `side`: його діалоги чекають її там (O-1.7).
+    pub(crate) fn park(&mut self, side: Side) {
+        for entry in &self.stack {
+            crate::moves::event(format!("dialog {} left on {side:?}", entry.dialog.as_ref().map_or("?", |dialog| dialog.journal_name())));
+        }
+        self.parked.extend(self.stack.drain(..).map(|entry| (side, entry)));
+    }
+
+    /// На боці `side` чекають діалоги.
+    pub(crate) fn waits_on(&self, side: Side) -> bool {
+        self.parked.iter().any(|(parked, _)| *parked == side)
+    }
+
+    /// Бік `side` знову на екрані: його діалоги — на стек, під тим, що там уже
+    /// є (показане, поки людини там не було). `true` — було що вертати.
+    pub(crate) fn unpark(&mut self, side: Side) -> bool {
+        let (back, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(parked, _)| *parked == side);
+        self.parked = stay;
+        let returned = !back.is_empty();
+        self.stack.splice(0..0, back.into_iter().map(|(_, entry)| entry));
+        returned
     }
 
     /// Знімає модалку зі стеку й відкладає до закриття екрана `screen`.
@@ -390,6 +432,31 @@ mod tests {
         assert!(m.unshelve(7));
         assert_eq!(body(&m, m.top_ticket()), "b");
         assert_eq!(body(&m, m.under_ticket()), "a");
+    }
+
+    /// SPEC O-1.7: діалоги боку, з якого людина пішла, лишаються там, живі для
+    /// своїх квитків, а повертаються під показане без людини.
+    #[test]
+    fn діалоги_чекають_на_своєму_боці() {
+        let mut m = Modals::default();
+        let project = m.show(msg("Project"));
+        let clone = m.show(msg("Clone"));
+        m.park(Side::Code);
+        assert!(m.is_empty() && m.top_ticket().is_none());
+        assert!(m.waits_on(Side::Code) && !m.waits_on(Side::Shell));
+        assert!(m.is_open(clone), "фонова відповідь знаходить свій діалог");
+        assert!(m.replace(clone, msg("Clone 2")));
+        let password = m.show(msg("Password"));
+        assert!(!m.unpark(Side::Shell));
+        assert!(m.unpark(Side::Code) && !m.waits_on(Side::Code));
+        assert_eq!(m.top_ticket(), Some(password));
+        assert!(m.remove(password).is_some());
+        assert_eq!(body(&m, m.top_ticket()), "Clone 2");
+        assert_eq!(m.under_ticket(), Some(project));
+        // Зміна сесії й зняття за квитком дістають і діалог на іншому боці.
+        m.park(Side::Code);
+        assert_eq!(m.next_world(), [project, clone]);
+        assert!(m.remove(project).is_some() && !m.is_open(project));
     }
 
     #[test]

@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{App, Context, DispatchPhase, Global, HitboxBehavior, IntoElement, Pixels, ScrollDelta, ScrollWheelEvent, Window, canvas, px};
-use mc_scroll::{Carry, Glide, Hold, Pace};
+use mc_scroll::{Carry, Glide, Pace};
 use mc_text::TextMetrics;
 
 use crate::McShell;
+use crate::keysflow::{self, Step};
 use crate::runs::ShellScreen;
 use crate::runscroll::Scroller;
 use crate::screens::Screen;
@@ -26,6 +27,14 @@ pub(crate) struct Paces {
     pub page: Pace,
     /// Скільки екранів за секунду гортає утримана клавіша сторінки (GL-3.2).
     pub page_speed: f64,
+}
+
+impl Paces {
+    /// Скільки проходить утримана сторінка за `time`: `screen` — екран, `page` —
+    /// крок натискання, більшого й важкий кадр не дає.
+    pub fn flowed(&self, screen: f64, page: f64, time: Duration) -> f64 {
+        (screen * self.page_speed * time.as_secs_f64()).min(page)
+    }
 }
 
 #[derive(Default)]
@@ -106,7 +115,6 @@ pub(crate) fn wheel_delta(event: &ScrollWheelEvent) -> ScrollDelta {
 /// Рука людини на колесі й клавішах сторінки — для екранів, що гортають рядками.
 #[derive(Default)]
 pub(crate) struct Hand {
-    hold: Hold,
     clicks: Carry,
     pages: Carry,
 }
@@ -134,15 +142,16 @@ impl Hand {
         (x.abs() > y.abs()).then(|| -f64::from(x / column))
     }
 
-    /// Клавіша сторінки: `page` — крок окремого натискання, `screen` — рядків на
-    /// екрані.
+    /// Клавіша сторінки: `page` — крок натискання, `screen` — рядків на екрані.
+    /// Утримана тече (GL-3.2).
     pub fn page(&mut self, down: bool, page: usize, screen: usize, paces: &Paces) -> Shift {
-        let step = self.hold.step(down, page as f64, screen as f64 * paces.page_speed, Instant::now());
-        let rows = if self.hold.is_held() {
-            self.pages.whole(step)
-        } else {
-            self.pages = Carry::default();
-            step as i64
+        let way = if down { 1. } else { -1. };
+        let rows = match keysflow::step() {
+            Step::Whole => {
+                self.pages = Carry::default();
+                way as i64 * page as i64
+            }
+            Step::Part(time) => self.pages.whole(way * paces.flowed(screen as f64, page as f64, time)),
         };
         Shift::Rows(rows, paces.page)
     }

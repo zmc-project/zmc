@@ -16,9 +16,6 @@ pub(crate) struct InputDialog {
     then: Option<Then>,
     /// Що робити на скасування людиною (Esc); зняття ззовні його не кличе.
     cancelled: Option<Cancelled>,
-    /// Рядок над підписом, що може з'явитися вже після показу (відповідь
-    /// Opsbox): порожній — рядка нема.
-    note: Option<std::rc::Rc<std::cell::RefCell<String>>>,
 }
 
 impl InputDialog {
@@ -28,7 +25,7 @@ impl InputDialog {
         input: Input,
         then: impl FnOnce(&mut McShell, String, &mut Window, &mut Context<McShell>) + 'static,
     ) -> Self {
-        Self { title: title.into(), label, input, then: Some(Box::new(then)), cancelled: None, note: None }
+        Self { title: title.into(), label, input, then: Some(Box::new(then)), cancelled: None }
     }
 
     pub(crate) fn boxed(self) -> Box<dyn crate::dialog::Dialog> {
@@ -39,13 +36,6 @@ impl InputDialog {
     /// не викликає (SPEC transitions TS-1.5).
     pub(crate) fn on_cancel(mut self, cancelled: impl FnOnce(&mut McShell, &mut Window, &mut Context<McShell>) + 'static) -> Self {
         self.cancelled = Some(Box::new(cancelled));
-        self
-    }
-
-    /// Рядок над підписом, який заповнять пізніше (PJ-3.4); хто заповнює,
-    /// той і кличе `cx.notify()`.
-    pub(crate) fn note(mut self, note: std::rc::Rc<std::cell::RefCell<String>>) -> Self {
-        self.note = Some(note);
         self
     }
 }
@@ -75,7 +65,7 @@ pub(crate) fn field_body(rcx: &RenderCx, label: &str, input: &Input, width: usiz
 
 /// Рядки не ширші за `width` з цілих слів; слово, ширше за рядок,
 /// обрізається.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match lines.last_mut() {
@@ -106,16 +96,6 @@ impl Dialog for InputDialog {
         let theme = rcx.theme(false);
         let width = crate::modal::input_dialog_width(&self.label, rcx.columns).min(rcx.columns.saturating_sub(6)).max(20);
         let body = field_body(rcx, &self.label, &self.input, width, &theme);
-        let note = self.note.as_ref().map(|note| note.borrow().clone()).filter(|note| !note.is_empty());
-        let body = match note {
-            Some(note) => div()
-                .flex()
-                .flex_col()
-                .children(wrap_words(&note, width).into_iter().map(|line| rcx.text(pad_right(&line, width), theme.dialog, Some(width))))
-                .child(body)
-                .into_any_element(),
-            None => body,
-        };
         DialogView::new(self.title.clone(), width, body)
     }
 

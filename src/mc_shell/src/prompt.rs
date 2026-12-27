@@ -612,6 +612,17 @@ enum PromptOp {
 }
 
 impl McShell {
+    /// Чи Prompt зараз відмовиться від дії, і її клавіша піде панелям: під
+    /// Panels порожній рядок не бере ні правок readline (`prompt_readline`), ні
+    /// руху, ні Tab, ні Enter.
+    pub(crate) fn prompt_passes(&self, action: &dyn gpui::Action) -> bool {
+        let name = action.name().rsplit("::").next().unwrap_or_default();
+        self.input_layer().screen() == Some(crate::input::InputLayer::Panels)
+            && self.prompt.is_empty()
+            && self.prompt.search.is_none()
+            && (name.starts_with("Prompt") || matches!(name, "Complete" | "CommandRun"))
+    }
+
     /// Клавіша readline (B-120, SL-5.10). Під Panels її займає команда MC:
     /// діє, лише коли в Prompt щось набрано (чи йде Ctl-r), як Tab, інакше —
     /// команда MC тієї самої клавіші (SH-7.11). У Runs і на screen Shell

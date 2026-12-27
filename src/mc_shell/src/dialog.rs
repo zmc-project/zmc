@@ -815,6 +815,12 @@ impl McShell {
         if self.input_layer().top() == crate::input::InputLayer::Menu {
             return false;
         }
+        // Перехід на інший бік вікна — справа вікна (O-1.7): діалог, що бере
+        // всі дії підряд, його не затримує.
+        let any = action.as_any();
+        if any.is::<Shell>() || any.is::<ShowShell>() {
+            return false;
+        }
         let Some(ticket) = self.top_dialog() else { return false };
         let result = self.with_dialog(ticket, window, cx, |dialog, dcx| {
             let widgets = dialog.widgets();

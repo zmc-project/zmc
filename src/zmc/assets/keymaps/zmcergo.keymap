@@ -91,11 +91,13 @@ HotList = Ctl-\
 # стан, її список з'являється сам (PRD §36.3.5).
 ValiseList = Alt-F9
 MoveCamp = Alt-F6
-# Новий chat Claude Code у каталозі панелі (bigjob claude-code-acp).
-AgentNew = Alt-F12
+# Chats Claude Code поточного проєкту (SPEC §31.5).
+ChatList = Alt-F12
 # Пошук файла — як у Norton Commander і Far Manager.
 Find = Alt-F7
 EditorViewerHistory = Alt-E
+# Діалог Code index: стан індексу проєкту й індексація (SPEC §33 LC-3.1).
+Reindex = Alt-R
 View = F3
 Edit = F4
 # Альтернатива F4 (DR-520): посилання — саме посилання, решта — дія Edit
@@ -218,6 +220,7 @@ BlockSave = Ctl-f
 # Різниця буфера з файлом на диску — нашого (у mcedit нема), B-079.
 CompareWithDisk = Alt-D
 History = Alt-E
+Reindex = Alt-R
 # Туди, звідки стрибнули (пошук, край файла, Goto, визначення), і знову вперед.
 JumpBack = Alt--
 JumpForward = Alt-+
@@ -369,6 +372,7 @@ FilePrev = Ctl-b
 JumpBack = Alt--
 JumpForward = Alt-+
 History = Alt-E
+Reindex = Alt-R
 # Пошук символу в проєкті lscode — і з перегляду (SPEC lscode LC-5.4).
 FindSymbol = Alt-f
 # View (F3) над файлом у перегляді — закрити файл (SPEC I-18.11).
@@ -383,6 +387,9 @@ DialogCancel = Esc; F10
 DialogNext = Tab
 DialogPrev = Sht-Tab
 DialogToggle = Space
+# У термінал і назад: діалог чекає на своєму боці з усім введеним (DR-549).
+ShowShell = F2
+Shell = Ctl-o
 # Позначене в полі — у буфер обміну, Sht-Del ще й вирізає (ClipSel, SPEC I-4.20); файлів
 # під діалогом команда не бере. Вставка — у поле з фокусом.
 ClipboardCopy = Ctl-Ins; Ctl-c
@@ -463,44 +470,3 @@ PromptEnd = End
 # Runs клавіша йде їм.
 PromptPageUp = PgUp
 PromptPageDown = PgDn
-
-# Шпаргалка оверлея підказок клавіш — тримати Ctl і Alt (SPEC KH-3.4). Рядок —
-# блок, значення — команди в потрібному порядку; той самий блок у кількох рядках —
-# продовження. Блоки: File, Directory, Other panel, Command line — біля своїх речей
-# на панелях; Everywhere — у кутку. Поза панелями все, що діє на екрані, — у кутку.
-# Чого тут нема, оверлей не показує: лиши те, що забуваєш.
-[hints]
-File = CdChild; ChangeMode; ChangeOwn; ClaudeMention; ClipboardCopy; ClipboardCut
-File = ClipboardPaste; CompareFiles; Copy; CopySingle; Delete; DeleteSingle
-File = DirSize; Edit; EditAlternative; Link; LinkSymbolic; LinkSymbolicRelative
-File = Mark; MarkDown; MarkUp; Move; MoveSingle; PanelQuickView
-File = UserMenu; View; ViewFiltered; ViewRaw
-Directory = AgentNew; CdParent; CycleListingFormat; EditNew; ExternalPanelize
-Directory = Find; History; HistoryNext; HistoryPrev; HotList; HotListAdd
-Directory = MakeDir; PanelInfo; Reread; Search; Select; SelectInvert
-Directory = ShowHidden; SortByExt; SortByMTime; SortByName; SortBySize; Unselect
-Directory = VfsList
-Other panel = ChangePanel; CompareDirs; PanelOtherCd; PanelOtherCdLink; PanelOtherSync; PutOtherLink
-Other panel = PutOtherPath; PutOtherTagged; SplitEqual; SplitLess; SplitMore; SplitVertHoriz
-Other panel = Swap
-Command line = CommandHistory; CommandRun; Complete; PromptCapitalizeWord; PromptDowncaseWord; PromptHistorySearch
-Command line = PromptKillLine; PromptTransposeChars; PromptTransposeWords; PromptUpcaseWord; PromptYankLastArg; PutCurrentFullSelected
-Command line = PutCurrentLink; PutCurrentPath; PutCurrentSelected; PutCurrentTagged
-Everywhere = AnswerQuestion; BlockCloseBracket; BlockOpenBracket; BlockSave; Bookmark; BookmarkFlush
-Everywhere = BookmarkNext; BookmarkPrev; ChmodMark; CommandPalette; CompareWithDisk; Cut; DeleteBlock
-Everywhere = DeleteLine; DeleteToEnd; DeleteToWordBegin; DeleteToWordEnd; DialogCancel; DialogOk
-Everywhere = DialogToggle; DismissQuestion; EditLast; EditOther; EditorViewerHistory; ExternalCommand
-Everywhere = FileNext; FilePrev; FileSymbols; FindImplementations; FindSymbol; FindUsages
-Everywhere = FreshPrompt; FullScreen; Goto; HexMode; HunkNext; HunkPrev
-Everywhere = InsertFile; InsertLiteral; InsertOverwrite; Jobs; JumpBack; JumpForward; MarkColumn; MarkdownFontBigger
-Everywhere = MarkdownFontSmaller; MarkdownStyle; MatchBracket; MenuLastSelected; MenuRun; Merge
-Everywhere = MergeOther; MoveCamp; NroffMode; Panelize; ParagraphFormat; Paste
-Everywhere = PromptPageDown; PromptPageUp; Quit; QuitQuiet; Redo
-Everywhere = Refresh; Remove; Replace; ReplaceContinue; RunsNext; TerminalInterrupt; TerminalSuspend
-Everywhere = RunsPrev; RunsSearch; RunsView; Save; SaveAs; SaveModified
-Everywhere = ScreenClose; ScreenList; ScreenNext; ScreenPrev; SearchBackward; SearchBackwardContinue
-Everywhere = SearchContinue; SearchForward; SearchForwardContinue; SearchOppositeContinue; SelectCodepage
-Everywhere = Shell; ShowMenu; ShowNumbers; ShowPanels; ShowShell; ShowSymbols
-Everywhere = Sort; SplitFull; Store; SuperFreshPrompt; SyntaxOnOff; Tab2
-Everywhere = Tab3; Tab4; Tab8; TerminalPageDown; TerminalPageUp; TypeInfo
-Everywhere = Undo; ValiseList; ViewLast; WrapMode

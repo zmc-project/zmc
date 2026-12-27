@@ -59,7 +59,13 @@ pub fn data(name: &str, source: &str) -> PathBuf {
     [beside, packaged].into_iter().flatten().find(|path| path.exists()).unwrap_or_else(|| PathBuf::from(source))
 }
 
-/// Те саме, але без відкату на сирці: на хості їх нема.
+/// Файл налаштувань `name` пакета — conffile у `/etc/zmc/`, як `/etc/mc/` у MC;
+/// запуск не з пакета — `source` у сирцях, а не файл встановленого ZMC.
+pub fn conf(name: &str, source: &str) -> PathBuf {
+    if dir().is_some_and(|dir| dir == Path::new("/usr/bin")) { Path::new("/etc/zmc").join(name) } else { PathBuf::from(source) }
+}
+
+/// Те саме, що `data`, але без відкату на сирці: на хості їх нема.
 pub fn data_installed(name: &str) -> Option<PathBuf> {
     let dir = dir()?;
     [dir.join(name), dir.parent()?.join("share/zmc").join(name)].into_iter().find(|path| path.exists())
@@ -76,5 +82,6 @@ mod tests {
         assert_eq!(dir().as_deref(), exe.parent());
         assert!(placed_dir().is_none());
         assert_eq!(data("no-such-file", "/src/x"), PathBuf::from("/src/x"));
+        assert_eq!(conf("x", "/src/x"), PathBuf::from("/src/x"));
     }
 }

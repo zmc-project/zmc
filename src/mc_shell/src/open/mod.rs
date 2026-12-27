@@ -89,7 +89,7 @@ impl TypeaheadHold {
             Some(FileTypeahead::Pending(_, keys)) if !keys.is_empty() => {
                 window.on_next_frame(move |window, cx| {
                     for key in keys {
-                        window.dispatch_keystroke(key, cx);
+                        crate::keypress::resend(key, window, cx);
                     }
                 });
                 true

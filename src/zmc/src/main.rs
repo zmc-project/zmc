@@ -7,12 +7,12 @@ use mc_shell::{
     ConflictZeroGuard, Copy,
     CycleListingFormat, CommandPalette, Delete, DeletePermanent, DialogCancel, DialogOk, DirSize, Down, Enter, Filter, MakeDir,
     ChangeMode, ChangeOwn, DialogNext, DialogPrev, DialogToggle,
-    Find, Goto, HexMode, History, HistoryNext, HistoryPrev, HotList, HotListAdd, VfsList, ValiseList, ValiseSave, MoveCamp, SessionList, LanguageExtensions, CodeIndex, Reindex, JumpBack, JumpForward, LspFindSymbol, LspImplementations, LspFileSymbols, AgentNew, ClaudeMention, PanelInfo,
+    Find, Goto, HexMode, History, HistoryNext, HistoryPrev, HotList, HotListAdd, VfsList, ValiseList, ValiseSave, MoveCamp, SessionList, LanguageExtensions, Reindex, JumpBack, JumpForward, LspFindSymbol, LspImplementations, LspFileSymbols, ChatList, ClaudeMention, PanelInfo,
     About, CommandHistory, CommandHistoryNext, CommandHistoryPrev, CommandRun, CompareFiles,
     Complete, PromptKillLine, PromptWordRubout, PromptUndo, PromptHistorySearch, PromptTransposeChars, PromptTransposeWords, PromptUpcaseWord, PromptDowncaseWord, PromptCapitalizeWord, PromptYankLastArg, ClipboardCopy, ClipboardCut, ClipboardPaste, Edit, HunkNext,
     HunkPrev, Link, MergeOther, EditOther, ShowSymbols, ShowNumbers, SplitFull, SplitEqual,
     SplitMore, SplitLess, Tab2, Tab3, Tab4, Tab8, Redo, LeftQuick, RightQuick, Home, Sort, OptionsConfig, CompareDirs, ViewFile,
-    ViewFiltered, EditAlternative, UserMenu, CopySingle, MoveSingle, DeleteSingle, ViewRaw, MarkdownStyle, MarkdownFontBigger, MarkdownFontSmaller, CdChild, PanelOtherCd, PanelOtherCdLink, PanelOtherSync, ScrollLeft, ScrollRight, ScrollHome, ScrollEnd, TopOnScreen, MiddleOnScreen, BottomOnScreen, PutOtherTagged, PutCurrentLink, PutOtherLink, QuitQuiet, MenuLastSelected, SortNext, SortPrev, SortReverse, SortByVersion, EditNew, ExternalPanelize, OptionsAppearance, Jobs, ChangeOwnAdvanced, EditorViewerHistory, EditUserMenu, EditFileHighlightFile, EditExtensionsFile, SetupListingFormat, MarkUp, MarkDown,
+    ViewFiltered, EditAlternative, UserMenu, CopySingle, MoveSingle, DeleteSingle, ViewRaw, MarkdownStyle, MarkdownFontBigger, MarkdownFontSmaller, CdChild, PanelOtherCd, PanelOtherCdLink, PanelOtherSync, ScrollLeft, ScrollRight, ScrollHome, ScrollEnd, TopOnScreen, MiddleOnScreen, BottomOnScreen, PutOtherTagged, PutCurrentLink, PutOtherLink, QuitQuiet, MenuLastSelected, SortNext, SortPrev, SortReverse, SortByVersion, EditNew, ExternalPanelize, OptionsAppearance, Jobs, ChangeOwnAdvanced, EditorViewerHistory, EditUserMenu, EditFileHighlightFile, EditExtensionsFile, EditKeyHintsFile, SetupListingFormat, MarkUp, MarkDown,
     SplitVertHoriz, LinkSymbolic, Merge, PutCurrentFullSelected, PutCurrentPath,
     PutCurrentSelected, PutCurrentTagged, PutOtherPath, Save, Shell,
     LinkSymbolicRelative, OptionsConfirm, OptionsLayout, OptionsPanel,
@@ -32,7 +32,7 @@ use mc_text::TextMetrics;
 
 
 /// `-u НАЗВА` (`--unpack НАЗВА`): валіза вікна (P-13.1); без ключа — `None`,
-/// і тоді вікно бере валізу з галочкою (`mc_shell::default_valise`).
+/// і тоді вікно бере валізу за замовчуванням (`mc_shell::default_valise`).
 fn unpack_from_args() -> Option<String> {
     let mut args = std::env::args().skip(1);
     let mut valise = None;
@@ -40,7 +40,7 @@ fn unpack_from_args() -> Option<String> {
         // Версія й довідка — без вікна (B-108).
         match arg.as_str() {
             "-V" | "--version" => {
-                println!("zmc {}", env!("CARGO_PKG_VERSION"));
+                println!("zmc {}", mc_shell::VERSION);
                 std::process::exit(0);
             }
             "-h" | "--help" => {
@@ -158,7 +158,7 @@ fn main() {
         // Елемент редактора звертається до активної теми Zed при кожному кадрі.
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         // Крейти Zed беруть звідси версію застосунку (`AppVersion`).
-        release_channel::init("0.21.1".parse().expect("версія"), cx);
+        release_channel::init("0.21.2".parse().expect("версія"), cx);
 
         // Symlink робочого keymap — лише тут, на старті (SPEC key-place
         // KP-3.1); keymap, що не читається разом із `legacy` пакета, — пакет
@@ -433,11 +433,10 @@ action_table! {
         "VfsList" => VfsList,
         "ValiseList" => ValiseList,
         "ValiseSave" => ValiseSave,
-        "AgentNew" => AgentNew,
+        "ChatList" => ChatList,
         "ClaudeMention" => ClaudeMention,
         "SessionList" => SessionList,
         "LanguageExtensions" => LanguageExtensions,
-        "CodeIndex" => CodeIndex,
         "Reindex" => Reindex,
         "JumpBack" => JumpBack,
         "JumpForward" => JumpForward,
@@ -559,6 +558,7 @@ action_table! {
         "EditUserMenu" => EditUserMenu,
         "EditFileHighlightFile" => EditFileHighlightFile,
         "EditExtensionsFile" => EditExtensionsFile,
+        "EditKeyHintsFile" => EditKeyHintsFile,
         "EditAlternative" => EditAlternative,
         "SetupListingFormat" => SetupListingFormat::default(),
         "MarkUp" => MarkUp,
@@ -881,7 +881,7 @@ fn bind_all_keys(cx: &mut App) -> Vec<String> {
     }
 }
 
-/// Дія імені команди в розділі — одне правило для прив'язок і шпаргалки:
+/// Дія імені команди в розділі — правило прив'язок:
 /// крім команд реєстру — користувацькі команди (CMD CM-5.2), і ще не
 /// покладені теж: каталоги читаються в мить натискання (CI-6.8), і скрипт,
 /// покладений після старту, діє без перезапуску; нема його й тоді —
@@ -895,7 +895,7 @@ fn command_action(context: &str, command: &str, known_user: bool) -> Option<Box<
 }
 
 /// Робочий keymap (I-6.8a) — у `KeyPlace` (SPEC key-place KP-1.5): Ctl-F11
-/// і прив'язки keymap поверх, таблиця `[input]`, шпаргалка.
+/// і прив'язки keymap поверх, таблиця `[input]`.
 /// Невідоме ім'я — попередження й пропуск рядка (CI-6.9).
 fn bind_keymap(cx: &mut App, (keymap, label, mut warnings): (mc_keymap::Keymap, String, Vec<String>)) -> Vec<String> {
     let dirs = [
@@ -905,8 +905,6 @@ fn bind_keymap(cx: &mut App, (keymap, label, mut warnings): (mc_keymap::Keymap, 
     ];
     let commands = mc_cmd::usercmd::scan(&dirs, &mut Vec::new());
     let known_user = |command: &str| commands.iter().any(|c| c.name == command);
-    let hints = hint_blocks(keymap.hints, &known_user, &label, &mut warnings);
-    cx.set_global(mc_shell::KeyHintList(hints));
     // `[input]` — команди правки полів вводу й Prompt (I-6.17): не прив'язки
     // GPUI, а таблиця поля, бо поле бере клавішу з `on_key_down`.
     let (input, parsed): (Vec<_>, Vec<_>) = keymap.bindings.into_iter().partition(|binding| binding.context == "input");
@@ -940,48 +938,6 @@ fn gpui_bindings(mut rows: Vec<mc_keymap::Binding>, known_user: &dyn Fn(&str) ->
         action
     }));
     (rows, bindings)
-}
-
-/// Шпаргалка оверлея підказок (KH-3.4): команди — в дії за тим самим
-/// правилом імені, що й прив'язки (`command_action`, SPEC key-place KP-2.6).
-/// Те саме ім'я в редакторі, переглядачі й терміналі буває різною дією, тож
-/// команда несе всі свої дії, а оверлей бере ту, що діє там, де фокус; у полі
-/// вводу — ще й команду `[input]`. Невідомий блок чи команда — попередження й
-/// пропуск, як для прив'язок.
-fn hint_blocks(
-    hints: Option<Vec<mc_keymap::HintBlock>>,
-    known_user: &dyn Fn(&str) -> bool,
-    label: &str,
-    warnings: &mut Vec<String>,
-) -> Option<Vec<(String, Vec<mc_shell::HintCommand>)>> {
-    let mut out = Vec::new();
-    for hint in hints? {
-        if !mc_shell::HINT_BLOCKS.contains(&hint.block.as_str()) {
-            warnings.push(format!("{label}: [hints] unknown block \"{}\"", hint.block));
-            continue;
-        }
-        let mut commands = Vec::new();
-        for name in hint.commands {
-            let mut actions: Vec<Box<dyn gpui::Action>> = Vec::new();
-            if name != "None" {
-                for context in ["filemanager", "editor", "viewer", "terminal"] {
-                    if let Some(action) = command_action(context, &name, known_user(&name))
-                        && !actions.iter().any(|known| known.partial_eq(action.as_ref()))
-                    {
-                        actions.push(action);
-                    }
-                }
-            }
-            let input = mc_shell::InputCommand::from_name(&name);
-            if actions.is_empty() && input.is_none() {
-                warnings.push(format!("{label}: [hints] unknown command \"{name}\""));
-                continue;
-            }
-            commands.push(mc_shell::HintCommand { name, actions, input });
-        }
-        out.push((hint.block, commands));
-    }
-    Some(out)
 }
 
 /// Розділи keymap — контексти інтерфейсу (I-6.9) чи їх предикат
@@ -1199,20 +1155,14 @@ mod tests {
         }
     }
 
-    /// Шпаргалка постачених keymap (KH-3.4): усі блоки й команди відомі.
+    /// Шпаргалка пакета (KH-3.4): усі місця й команди відомі.
     #[test]
-    fn шпаргалка_keymap() {
-        for (name, source) in KEYMAPS {
-            let mut warnings = Vec::new();
-            let hints = hint_blocks(mc_keymap::parse(source).hints, &|_| false, name, &mut warnings);
-            assert_eq!(warnings, Vec::<String>::new());
-            assert_eq!(hints.map(|blocks| blocks.len()), Some(mc_shell::HINT_BLOCKS.len()), "{name}");
-        }
-        let mut warnings = Vec::new();
-        let hints = hint_blocks(mc_keymap::parse("[hints]\nPanel = Copy\nFile = Copy; Nope\n").hints, &|_| false, "t", &mut warnings);
-        assert_eq!(warnings, vec!["t: [hints] unknown block \"Panel\"", "t: [hints] unknown command \"Nope\""]);
-        assert_eq!(hints.map(|blocks| blocks.len()), Some(1));
-        assert_eq!(hint_blocks(None, &|_| false, "t", &mut warnings).map(|blocks| blocks.len()), None);
+    fn шпаргалка_пакета() {
+        assert_eq!(mc_shell::key_hints_warnings(include_str!("../assets/keyhints.conf"), context_action), Vec::<String>::new());
+        assert_eq!(
+            mc_shell::key_hints_warnings("[Panels / A]\nNope = x\nmy-command = Mine\nDeleteLine = Line\n", context_action),
+            vec!["keyhints.conf: [Panels / A] unknown command \"Nope\""]
+        );
     }
 
     /// Розділи keymap у зворотному порядку: той самий текст, інше
@@ -1557,6 +1507,7 @@ mod tests {
             "ConnectSftp",
             "EditExtensionsFile",
             "EditFileHighlightFile",
+            "EditKeyHintsFile",
             "EditUserMenu",
             "ErrorRetry",
             "ErrorSkip",
@@ -1566,7 +1517,6 @@ mod tests {
             "FindSuspend",
             "FullScreen",
             "LanguageExtensions",
-            "CodeIndex",
             "Reindex",
             "OpSkip",
             "OpSuspend",

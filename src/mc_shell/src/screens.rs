@@ -1573,10 +1573,26 @@ impl McShell {
     /// F-6.5, SH-9.1: `Ctl-o` перемикає Code layer і Shell layer. Із Code —
     /// туди, де був у Shell востаннє (зазвичай Runs); назад — туди, де був
     /// у Code.
+    ///
+    /// Діалог лишається на своєму боці (O-1.7, DR-549): людина йде від нього
+    /// в термінал по URL чи пароль і вертається до введеного.
     pub(crate) fn shell(&mut self, _: &Shell, window: &mut Window, cx: &mut Context<Self>) {
+        // Заглушка очікування — не діалог: вона тримає клавіші, поки дія не
+        // скінчиться.
+        if self.modals.top_is::<crate::messages::WaitDialog>() {
+            return;
+        }
+        // Список доповнення — частина набору в Prompt: без нього він нічого не
+        // значить, тож не чекає, а зникає.
+        if self.modals.top_dialog().is_some_and(|dialog| dialog.types_into_prompt())
+            && let Some(ticket) = self.modals.top_ticket()
+        {
+            self.dismiss(ticket, cx);
+        }
         // Зі strip з командою — назад у Code layer, команда працює далі
         // (ST-4.3).
         if self.session.shell.input_terminal().is_some() {
+            self.modals.park(crate::modals::Side::Shell);
             self.leave_terminal(window, cx);
             return;
         }
@@ -1587,7 +1603,36 @@ impl McShell {
         // людина пішла, — теж, як у MC Ctl-o веде в subshell.
         let go = self.session.shell.return_to_current();
         self.apply_go(go, cx);
+        // Жодного Shell нема — людина лишилась, де була, і діалог із нею.
+        if self.session.shell.input_terminal().is_some() {
+            self.modals.park(crate::modals::Side::Code);
+        }
         cx.notify();
+    }
+
+    /// Діалоги боку, що на екрані, — на стек (O-1.7): показ будь-яким шляхом,
+    /// тож кличе це `settle`. Shell layer, якого вже нема (жодного screen),
+    /// своїх не ховає: до них було б не дійти.
+    pub(crate) fn unpark_dialogs(&mut self, cx: &mut Context<Self>) {
+        use crate::modals::Side;
+        let in_terminal = self.session.shell.input_terminal().is_some();
+        let mut returned = self.modals.unpark(if in_terminal { Side::Shell } else { Side::Code });
+        if self.session.shell.last().is_none() {
+            returned |= self.modals.unpark(Side::Shell);
+        }
+        if returned {
+            cx.notify();
+        }
+    }
+
+    /// F1, F3, F4 і Ctl-z із термінала, коли в Code layer чекає діалог
+    /// (O-1.7): до нього, а не на інший екран під ним. `true` — повернулись.
+    pub(crate) fn return_to_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let back = self.session.shell.input_terminal().is_some() && self.modals.waits_on(crate::modals::Side::Code);
+        if back {
+            self.leave_terminal(window, cx);
+        }
+        back
     }
 
     /// Екран останнього файла (SPEC §35.1): Code layer на файлі — він; інакше
@@ -1621,6 +1666,9 @@ impl McShell {
     }
 
     fn goto_last_file(&mut self, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.return_to_dialog(window, cx) {
+            return;
+        }
         let Some(index) = self.last_file_index() else {
             return;
         };

@@ -265,6 +265,9 @@ impl McShell {
     /// F1 (`ShowPanels`): панелі зверху Code layer; із Shell layer — спершу
     /// сховати shell (SPEC §35.3). Файл лишається.
     pub(crate) fn show_panels(&mut self, _: &ShowPanels, window: &mut Window, cx: &mut Context<Self>) {
+        if self.return_to_dialog(window, cx) {
+            return;
+        }
         self.leave_terminal(window, cx);
         self.activate_panels();
         self.focus_active(window, cx);

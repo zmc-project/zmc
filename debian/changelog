@@ -1,3 +1,58 @@
+zmc (0.21.2) stable; urgency=medium
+
+  * changed: The README tells a newcomer what ZMC is, how to try it in
+    five minutes and what to expect from an alpha, and calls ZMC an
+    alpha instead of a preview.
+  * new: The screenshots of ZMC are collected on one page,
+    doc/screenshots, each with a short explanation.
+  * changed: The description of the Debian package lists what ZMC does,
+    not only its likeness to Midnight Commander.
+  * changed: Holding Ctl and Alt shows one readable key sheet: a table
+    of F1-F12 with Sht, Alt and Ctl, and the other keys in named groups,
+    for the screen you are on.
+  * new: The key sheet is configured in /etc/zmc/keyhints.conf; "Edit
+    key hints file" in the Command menu makes your own copy, which
+    applies as soon as it is saved. The [hints] section of the keymap is
+    gone.
+  * changed: Enter on a project in the Alt-F9 window switches to it and
+    moves the panel to its directory instead of opening its chats; Alt-
+    F12 opens the chats.
+  * changed: The AgentNew command is now ChatList, and the menu item is
+    "Claude code chats".
+  * new: The command palette also searches the descriptions of commands.
+  * fix: The list of Claude Code chats is the same as in /resume: chats
+    you named are always listed, and runs started by scripts are not.
+  * fix: A package built between releases and "zmc -V" have the build
+    number from the changelog.
+  * new: F2 and Ctl-o work in every dialog: they show the terminal while
+    the dialog waits with everything you typed, and Ctl-o or F1 brings
+    you back to it.
+  * changed: The Clone project window shows the resulting path without
+    the "Clone to:" label, so an empty line no longer looks like a field
+    to fill in.
+  * changed: The Alt-F9 window shows where you are: one highlight bar, a
+    check mark on the current valise and project, a house sign on the
+    default valise, and the number of abandoned sessions in words.
+  * new: A new project is created with its directory and name in one
+    window, and its directory can be cloned from a Git URL with a remote
+    name of your choice.
+  * new: A project remembers its Git remote, so a missing directory is
+    cloned again with one Enter; ZMC reads the remote from an existing
+    repository and asks when it differs from the recorded one.
+  * changed: The Code index dialog on Alt-R shows when the project was
+    last indexed and with what result, starts indexing and opens
+    .lscode.json; ZMC no longer writes .lscode.json, an AI agent or a
+    person does.
+  * removed: The CodeIndex command and the F5 and F6 keys of projects in
+    the Alt-F9 window are gone; use Reindex (Alt-R).
+  * fix: Holding PageUp or PageDown scrolls evenly from the first page
+    instead of jerking twice before it starts to flow.
+  * fix: Text selected with the mouse is deselected right after Ctl-Ins,
+    and holding Ctl-Ins no longer replaces the copied text with the file
+    under the cursor.
+
+ -- ZMC Project <zmc@svami.in.ua>  Sun, 27 Dec 2026 17:05:22 +0200
+
 zmc (0.21.1) stable; urgency=medium
 
   * new: The GitHub page of ZMC has a Sponsor button that leads to

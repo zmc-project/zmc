@@ -2034,8 +2034,8 @@ interface Opsbox {
   # `returnPoint` — точка повернення підхопленої сесії (S-2.3).
   takeSession @1 (how :Take, window :UInt64)
     -> (session :Session, id :UInt64, kind :TakeKind, returnPoint :Data, refusal :Refusal);
-  # Ідентифікатори валіз, розпакованих у сесіях табору (позначка ● у діалозі
-  # валіз, P-13.2).
+  # Ідентифікатори валіз, розпакованих у сесіях табору (P-13.2: таку валізу
+  # не видалити й не перейменувати).
   unpacked @2 () -> (valises :List(Text));
   # Сесії табору (S-2.1).
   sessions @3 () -> (sessions :List(SessionInfo));

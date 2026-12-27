@@ -18,7 +18,7 @@ use gpui::{Action, KeyContext, Keymap, Keystroke};
 pub type CommandAction = fn(&str, &str) -> Option<Box<dyn Action>>;
 
 /// Місце keymap: стек контекстів GPUI від `zmc` до найглибшого вузла (KP-1.1).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place(Vec<KeyContext>);
 
 impl Place {
@@ -91,11 +91,22 @@ pub(crate) fn key(action: &dyn Action, place: &Place) -> Option<String> {
     with(|kp| key_in(&kp.keymap.borrow(), action, place))
 }
 
+/// Усі клавіші команди в місці в порядку keymap — тим самим правилом, що й
+/// `key`; дія, від якої місце зараз відмовляється (`passes`), клавіші не
+/// затуляє: натискання йде далі.
+pub(crate) fn keys(action: &dyn Action, place: &Place, passes: impl Fn(&dyn Action) -> bool) -> Vec<String> {
+    with(|kp| Some(keys_in(&kp.keymap.borrow(), action, place, &passes).collect())).unwrap_or_default()
+}
+
 /// `key` над будь-яким keymap GPUI — для тестів бінарника на keymap пакета.
 pub fn key_in(keymap: &Keymap, action: &dyn Action, place: &Place) -> Option<String> {
-    keymap.bindings_for_action(action).find_map(|binding| {
+    keys_in(keymap, action, place, &|_| false).next()
+}
+
+fn keys_in<'a>(keymap: &'a Keymap, action: &'a dyn Action, place: &'a Place, passes: &'a dyn Fn(&dyn Action) -> bool) -> impl Iterator<Item = String> + 'a {
+    keymap.bindings_for_action(action).filter_map(move |binding| {
         let (found, _) = keymap.bindings_for_input(binding.keystrokes(), &place.0);
-        let first = found.first()?;
+        let first = found.iter().find(|binding| !passes(binding.action()))?;
         first.action().partial_eq(action).then(|| {
             let keys: Vec<String> = binding.keystrokes().iter().map(|k| k.inner().unparse()).collect();
             mc_keymap::display(&keys.join(" "))

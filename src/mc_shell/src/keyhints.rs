@@ -1,82 +1,188 @@
-//! Підказки клавіш на вимогу (B-002, SPEC KH-1…KH-3, DR-434). Поки людина
-//! тримає Ctl і Alt без третьої клавіші, поверх екрана — оверлей: живий
-//! екран притемнений, а клавіші стоять на тих речах, з якими працюють. Що не
-//! має своєї речі на екрані, — блоком у правому нижньому куті.
+//! Підказки клавіш на вимогу (B-002, SPEC KH-1…KH-3, DR-434, DR-552). Поки
+//! людина тримає Ctl і Alt без третьої клавіші, посеред притемненого екрана —
+//! шпаргалка: таблиця F1–F12 з поверхами Sht, Alt і Ctl, розкладена, як ряд
+//! клавіш на клавіатурі, а під нею групи решти команд колонками.
 //!
-//! Що показувати і в якому блоці — шпаргалка людини, розділ `[hints]`
-//! робочого keymap (KH-3.4, DR-446); вшитого переліку нема. Клавіші — з
-//! keymap про місце, де зараз фокус (`keyplace`, SPEC key-place KP-2.6).
+//! Склад, групи й тексти — у `keyhints.conf` (KH-3.4): свій у
+//! `~/.config/zmc/`, інакше пакета в `/etc/zmc/`. Клавіш у ньому нема: їх дає keymap про
+//! місце, де зараз фокус (`keyplace`, SPEC key-place KP-2.6).
 
 use std::time::Duration;
 
-use gpui::{Modifiers, Task, hsla};
+use gpui::{Action, Keystroke, Modifiers, Task, hsla};
 
 use super::*;
-use crate::shelllayer::StripState;
+use crate::input::InputLayer;
+use crate::keyplace;
 
 /// Скільки тримати Ctl-Alt, поки з'явиться оверлей: швидша за це
 /// комбінація з третьою клавішею оверлея не блимає (KH-1.1).
 const HOLD: Duration = Duration::from_millis(400);
 
-/// Стан оверлея вікна.
+/// Файл шпаргалки: свій — у каталозі конфігу, пакета — `package_file`.
+pub(crate) const FILE_NAME: &str = "keyhints.conf";
+
+/// Шпаргалка пакета: `/etc/zmc/keyhints.conf`.
+pub(crate) fn package_file() -> std::path::PathBuf {
+    mc_paths::install::conf(FILE_NAME, concat!(env!("CARGO_MANIFEST_DIR"), "/../zmc/assets/keyhints.conf"))
+}
+
+/// Назва групи з підписами таблиці F-клавіш.
+const F_KEYS: &str = "F keys";
+
+/// Стан оверлея вікна і шпаргалка.
 #[derive(Default)]
 pub(crate) struct KeyHints {
     /// Відлік затримки: Ctl-Alt затиснуті, третьої клавіші ще нема.
     pending: Option<Task<()>>,
     shown: bool,
+    sheet: Sheet,
 }
 
-/// Річ панелей, на якій стоять її клавіші (KH-2.1).
+/// Місце шпаргалки: ім'я у файлі й розділ keymap, чиї там імена команд.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Thing {
-    /// Запис під курсором (або позначені): дії над файлом.
-    Entry,
-    /// Каталог активної панелі: її заголовок у рамці.
-    Dir,
-    /// Друга панель.
-    Other,
-    /// Рядок Prompt.
-    Prompt,
+struct HintPlace(&'static str, &'static str);
+
+const PANELS: HintPlace = HintPlace("Panels", "filemanager");
+const EDITOR: HintPlace = HintPlace("Editor", "editor");
+const VIEWER: HintPlace = HintPlace("Viewer", "viewer");
+const DIFF: HintPlace = HintPlace("Diff", "diffviewer");
+const RUNS: HintPlace = HintPlace("Runs", "runs");
+const SHELL: HintPlace = HintPlace("Shell", "shellterm");
+const DIALOG: HintPlace = HintPlace("Dialog", "dialog");
+const PLACES: [HintPlace; 7] = [PANELS, EDITOR, VIEWER, DIFF, RUNS, SHELL, DIALOG];
+
+/// Група шпаргалки: команда і текст у порядку людини.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Group {
+    place: HintPlace,
+    title: String,
+    rows: Vec<(String, String)>,
 }
 
-impl Thing {
-    /// Заголовок блоку: чиї це клавіші (KH-2.3); він же назва блоку шпаргалки.
-    fn title(self) -> &'static str {
-        match self {
-            Thing::Entry => "File",
-            Thing::Dir => "Directory",
-            Thing::Other => "Other panel",
-            Thing::Prompt => "Command line",
+/// Розібраний `keyhints.conf`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Sheet(Vec<Group>);
+
+impl Sheet {
+    /// Невідоме — попередження й пропуск, решта діє (як keymap, I-6.8a).
+    fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
+        // Група поточного розділу; `None` — розділ невідомий, рядки не беруться.
+        let mut current: Option<usize> = None;
+        let mut section = false;
+        for (number, raw) in text.lines().enumerate() {
+            let (number, line) = (number + 1, raw.trim());
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = true;
+                let known = name.split_once('/').and_then(|(place, title)| {
+                    let place = PLACES.into_iter().find(|known| known.0.eq_ignore_ascii_case(place.trim()))?;
+                    Some((place, title.trim().to_string())).filter(|(_, title)| !title.is_empty())
+                });
+                current = known.map(|(place, title)| {
+                    groups.iter().position(|group| group.place == place && group.title == title).unwrap_or_else(|| {
+                        groups.push(Group { place, title, rows: Vec::new() });
+                        groups.len() - 1
+                    })
+                });
+                if current.is_none() {
+                    let places = PLACES.map(|place| place.0).join(", ");
+                    warnings.push(format!("{FILE_NAME}: line {number}: [{name}] is not [Place / Group]; places: {places}"));
+                }
+                continue;
+            }
+            match line.split_once('=').map(|(command, text)| (command.trim(), text.trim())) {
+                Some((command, text)) if !command.is_empty() && !text.is_empty() && section => {
+                    if let Some(group) = current.and_then(|at| groups.get_mut(at)) {
+                        group.rows.push((command.to_string(), text.to_string()));
+                    }
+                }
+                _ => warnings.push(format!("{FILE_NAME}: line {number}: cannot parse \"{line}\"")),
+            }
         }
+        (Self(groups), warnings)
     }
 
-    /// Річ блоку шпаргалки; `Everywhere` речі не має — він у куток.
-    fn of_block(block: &str) -> Option<Thing> {
-        [Thing::Entry, Thing::Dir, Thing::Other, Thing::Prompt].into_iter().find(|thing| thing.title() == block)
+    /// Команди, яких нема, — за тим самим правилом імені, що й у keymap.
+    fn unknown(&self, action: impl Fn(&str, &str) -> Option<Box<dyn Action>>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for group in &self.0 {
+            for (command, _) in &group.rows {
+                if command_action(group.place, command, &action).is_none() && mc_widget::InputCommand::from_name(command).is_none() {
+                    warnings.push(format!("{FILE_NAME}: [{} / {}] unknown command \"{command}\"", group.place.0, group.title));
+                }
+            }
+        }
+        warnings
     }
 }
 
-/// Блоки шпаргалки (KH-3.4): чотири речі панелей і куток.
-pub const HINT_BLOCKS: [&str; 5] = ["File", "Directory", "Other panel", "Command line", "Everywhere"];
-
-/// Команда шпаргалки: ім'я, як його написала людина, і дії, якими команда
-/// буває: те саме ім'я в редакторі, переглядачі й терміналі — різні дії; у
-/// полі вводу — ще й команда `[input]` (I-6.17).
-pub struct HintCommand {
-    pub name: String,
-    pub actions: Vec<Box<dyn gpui::Action>>,
-    pub input: Option<mc_widget::InputCommand>,
+/// Попередження шпаргалки `text` за таблицею дій бінарника — для його тесту.
+pub fn key_hints_warnings(text: &str, action: keyplace::CommandAction) -> Vec<String> {
+    let (sheet, mut warnings) = Sheet::parse(text);
+    warnings.extend(sheet.unknown(action));
+    warnings
 }
 
-/// Шпаргалка робочого keymap — блоки з командами в порядку людини (KH-3.1);
-/// `None` — у keymap нема `[hints]` (KH-3.2). Ставить бінарник щоразу, як
-/// перев'язує клавіші.
-pub struct KeyHintList(pub Option<Vec<(String, Vec<HintCommand>)>>);
+/// Дія команди в місці; користувацька — і та, скрипта якої ще нема (CI-6.8).
+fn command_action(place: HintPlace, command: &str, action: impl Fn(&str, &str) -> Option<Box<dyn Action>>) -> Option<Box<dyn Action>> {
+    if command == "None" {
+        return None;
+    }
+    action(place.1, command).or_else(|| mc_cmd::usercmd::valid_name(command).then(|| Box::new(RunUserCommand { name: command.to_string() }) as Box<dyn Action>))
+}
 
-impl gpui::Global for KeyHintList {}
+impl KeyHints {
+    /// Шпаргалка людини, а нема її файла — пакета (порядок MC,
+    /// `mc_fhl_init_from_standard_files`); друге — попередження.
+    pub(crate) fn load() -> (Self, Vec<String>) {
+        let own = McShell::config_dir().join(FILE_NAME).fs_path().to_path_buf();
+        let mut warnings = Vec::new();
+        for file in [own.clone(), package_file()] {
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    let (sheet, unread) = Sheet::parse(&text);
+                    warnings.extend(unread);
+                    warnings.extend(sheet.unknown(keyplace::action));
+                    return (Self { sheet, ..Default::default() }, warnings);
+                }
+                // Свого файла нема — звичайна річ.
+                Err(err) if file == own && err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => warnings.push(format!("{}: {err}", file.display())),
+            }
+        }
+        (Self::default(), warnings)
+    }
+}
 
-/// Клавіша й ім'я команди.
-type Hint = (String, String);
+/// Чим писати шматок рядка (KH-2.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ink {
+    /// Клавіша.
+    Key,
+    Text,
+    /// Клітинка F-клавіші без модифікатора — як кнопка смужки MC.
+    Cap,
+    /// Назва групи.
+    Title,
+    /// Лінія біля назви групи й під таблицею.
+    Rule,
+}
+
+type Line = Vec<(String, Ink)>;
+
+/// Поверх таблиці: назва модифікатора і підписи F1–F12.
+type Floor = (&'static str, [Option<String>; 12]);
+
+/// Група, як її видно тут: назва, далі клавіша й текст.
+type Block = (String, Vec<(String, String)>);
+
+/// Модифікатори поверхів у порядку таблиці і їхній запис GPUI.
+const FLOORS: [(&str, &str); 4] = [("", ""), ("Sht", "shift-"), ("Alt", "alt-"), ("Ctl", "ctrl-")];
 
 impl McShell {
     /// Ctl і Alt разом без решти модифікаторів — відлік затримки; будь-що
@@ -111,314 +217,325 @@ impl McShell {
         }
     }
 
+    /// `keyhints.conf` змінився: шпаргалка — наново, як keymap (KH-3.4).
+    pub(crate) fn key_hints_reload(&mut self, cx: &mut Context<Self>) {
+        let (hints, mut warnings) = KeyHints::load();
+        self.key_hints.sheet = hints.sheet;
+        if warnings.is_empty() {
+            warnings.push(format!("{FILE_NAME}: applied"));
+        }
+        for warning in warnings {
+            self.notice(warning, cx);
+        }
+        cx.notify();
+    }
+
     /// Оверлей поверх екрана (KH-2).
     pub(crate) fn render_key_hints(&self, columns: usize, window: &Window, cx: &App) -> Option<AnyElement> {
         if !self.key_hints.shown {
             return None;
         }
+        let place = self.hint_place()?;
         let rows = self.screen_rows(window);
-        let mut placer = Placer { rows, columns, taken: Vec::new() };
-        let mut blocks: Vec<(usize, usize, &str, Vec<Vec<Hint>>)> = Vec::new();
-        let mut corner: Vec<Hint> = Vec::new();
-        let anchors = self.anchors(window);
-        let mut by_thing: Vec<(Thing, Vec<Hint>)> = Vec::new();
-        let hints = self.current_hints(window, cx);
-        let listed = hints.is_some();
-        for (block, list) in hints.unwrap_or_else(|| vec![(String::new(), vec![(String::new(), "No [hints] in the keymap".to_string())])]) {
-            match Thing::of_block(&block).filter(|thing| anchors.iter().any(|anchor| anchor.thing == *thing)) {
-                Some(thing) => match by_thing.iter_mut().find(|(t, _)| *t == thing) {
-                    Some((_, known)) => known.extend(list),
-                    None => by_thing.push((thing, list)),
-                },
-                None => corner.extend(list),
+        let (table, blocks) = self.hints_here(place, window, cx);
+        let lines = sheet_lines(&table, &blocks, columns.saturating_sub(4), rows.saturating_sub(2));
+        let width = lines.iter().map(|line| line_width(line)).max().unwrap_or(0);
+        let theme = &self.theme;
+        let style = |ink: Ink| match ink {
+            Ink::Key => theme.dialog_hotkey,
+            Ink::Text => theme.dialog,
+            Ink::Cap => theme.dialog_focus,
+            Ink::Title => theme.dialog_title,
+            Ink::Rule => mc_theme::Style::new(theme.dialog.fg.opacity(0.35), theme.dialog.bg),
+        };
+        let blank = || self.text(" ".repeat(width + 2), theme.dialog, None);
+        let mut sheet = div()
+            .absolute()
+            .left(self.metrics.width_of(columns.saturating_sub(width + 2) / 2))
+            .top(self.metrics.line_height * (rows.saturating_sub(lines.len() + 2) / 2) as f32)
+            .flex()
+            .flex_col()
+            .child(blank());
+        for line in &lines {
+            let mut el = div().flex().flex_row().bg(theme.dialog.bg).child(self.text(" ".into(), theme.dialog, None));
+            for (text, ink) in line {
+                el = el.child(self.text(text.clone(), style(*ink), None));
             }
+            sheet = sheet.child(el.child(self.text(" ".repeat(width + 1 - line_width(line)), theme.dialog, None)));
         }
-        for anchor in &anchors {
-            let Some((_, list)) = by_thing.iter().find(|(thing, _)| *thing == anchor.thing) else { continue };
-            let lines = wrap(list, anchor.width);
-            // Рядок заголовка — над підписами. Місця нема — команди речі йдуть
-            // у куток, а не зникають (KH-2.2, KP-6.2).
-            match placer.place(anchor, lines.len() + 1) {
-                Some(row) => blocks.push((row, anchor.left, anchor.thing.title(), lines)),
-                None => corner.extend(list.iter().cloned()),
-            }
-        }
-        // На панелях у куток іде блок Everywhere і блоки речей, яких нема; на
-        // інших екранах куток — уся шпаргалка, що тут діє.
-        let title = if anchors.is_empty() || !listed { "Keys" } else { "Everywhere" };
-        if let Some((row, left, lines)) = self.corner_block(&corner, columns, rows, anchors.is_empty(), &mut placer) {
-            blocks.push((row, left, title, lines));
-        }
-        let mut overlay = div().absolute().inset_0().bg(hsla(0., 0., 0., 0.45));
-        for (row, left, title, lines) in blocks {
-            overlay = overlay.child(self.hint_lines(row, left, title, lines));
-        }
-        Some(overlay.into_any_element())
+        Some(div().absolute().inset_0().bg(hsla(0., 0., 0., 0.45)).child(sheet.child(blank())).into_any_element())
     }
 
-    /// Шпаргалка там, де зараз фокус: блок і його команди, що тут діють і
-    /// мають клавішу, — клавіша й ім'я в порядку людини (KH-3.1). `None` —
-    /// шпаргалки в keymap нема (KH-3.2).
-    fn current_hints(&self, window: &Window, cx: &App) -> Option<Vec<(String, Vec<Hint>)>> {
-        let blocks = cx.try_global::<KeyHintList>()?.0.as_ref()?;
+    /// Місце шпаргалки під фокусом; над меню F9 оверлея нема.
+    fn hint_place(&self) -> Option<HintPlace> {
+        let layer = self.input_layer();
+        match layer.top() {
+            InputLayer::Modal => return Some(DIALOG),
+            InputLayer::Menu => return None,
+            _ => {}
+        }
+        Some(match layer.screen()? {
+            InputLayer::Editor => EDITOR,
+            InputLayer::Viewer => VIEWER,
+            InputLayer::DiffViewer => DIFF,
+            InputLayer::Runs => RUNS,
+            InputLayer::Run(_) | InputLayer::Shell(_) => SHELL,
+            _ => PANELS,
+        })
+    }
+
+    /// Що показати тут (KH-3.1): таблиця F-клавіш і групи з клавішами.
+    fn hints_here(&self, place: HintPlace, window: &Window, cx: &App) -> (Vec<Floor>, Vec<Block>) {
         let focus = window.focused(cx);
-        let place = self.key_place();
+        let acts = |action: &dyn Action| focus.as_ref().is_some_and(|focus| window.is_action_available_in(action, focus));
+        let keys = self.key_place();
         // Поле вводу у фокусі: Prompt у місці чи поле діалогу (KP-2.6).
         let layer = self.input_layer();
         let field = match layer.top() {
-            crate::input::InputLayer::Modal => self.modals.top_field_focused(),
-            crate::input::InputLayer::Menu => false,
+            InputLayer::Modal => self.modals.top_field_focused(),
             _ => layer.prompt() || layer.question(),
         };
-        let key_of = |command: &HintCommand| {
-            let bound = focus.as_ref().and_then(|focus| {
-                command
-                    .actions
-                    .iter()
-                    .filter(|action| window.is_action_available_in(action.as_ref(), focus))
-                    .find_map(|action| crate::keyplace::key(action.as_ref(), &place))
-            });
-            let key = bound.or_else(|| command.input.filter(|_| field).and_then(crate::keyplace::input_key))?;
-            Some((key, command.name.clone()))
+        let groups: Vec<&Group> = self.key_hints.sheet.0.iter().filter(|group| group.place == place).collect();
+        // Тексти таблиці — з групи F-клавіш, а чого там нема — з решти.
+        let (named, lists): (Vec<&Group>, Vec<&Group>) = groups.into_iter().partition(|group| group.title == F_KEYS);
+        let texts: Vec<(Box<dyn Action>, &str)> = named
+            .iter()
+            .chain(&lists)
+            .flat_map(|group| &group.rows)
+            .filter_map(|(command, text)| Some((command_action(place, command, keyplace::action)?, text.as_str())))
+            .collect();
+        let cell = |prefix: &str, number: usize| {
+            let action = keyplace::command(&Keystroke::parse(&format!("{prefix}f{number}")).ok()?, &keys)?;
+            if action.partial_eq(&gpui::NoAction) || !acts(action.as_ref()) {
+                return None;
+            }
+            let text = texts.iter().find(|(known, _)| known.partial_eq(action.as_ref())).map(|(_, text)| text.to_string());
+            Some(text.unwrap_or_else(|| match action.as_any().downcast_ref::<RunUserCommand>() {
+                Some(command) => command.name.clone(),
+                None => action.name().rsplit("::").next().unwrap_or_default().to_string(),
+            }))
         };
-        Some(blocks.iter().map(|(block, commands)| (block.clone(), commands.iter().filter_map(key_of).collect())).collect())
-    }
-
-    /// Речі панелей на екрані: де вони стоять і скільки місця під підписи
-    /// (KH-2.1). Поза панелями речей нема — усе йде в куток.
-    fn anchors(&self, window: &Window) -> Vec<Anchor> {
-        let mut anchors = Vec::new();
-        if self.session.shell.shown().is_some() || !matches!(self.screen(), Screen::Panels) || self.input_layer().blocked() {
-            return anchors;
-        }
-        let active = self.active;
-        let (x, y, cols, rows) = self.panel_rect(active, window);
-        let inner = cols.saturating_sub(2);
-        let limit = y + rows;
-        if self.mode(active) == PanelMode::Listing {
-            let list = self.list(active);
-            let lines = self.panel_lines(active, window).max(1);
-            let shift = list.cursor.saturating_sub(list.top);
-            let columns = self.layout(active, cols).columns().max(1);
-            let base = cols.saturating_sub(1) / columns;
-            let row = y + 2 + shift % lines;
-            let left = x + 1 + base * (shift / lines);
-            anchors.push(Anchor { thing: Thing::Entry, row, left, width: inner.saturating_sub(left - x - 1).max(20.min(inner)), top: y + 1, bottom: limit });
-        }
-        anchors.push(Anchor { thing: Thing::Dir, row: y, left: x + 1, width: inner, top: y + 1, bottom: limit });
-        if !self.is_full(active) {
-            let (ox, oy, ocols, orows) = self.panel_rect(active.other(), window);
-            anchors.push(Anchor {
-                thing: Thing::Other,
-                row: oy + orows / 2,
-                left: ox + 1,
-                width: ocols.saturating_sub(2),
-                top: oy + 1,
-                bottom: oy + orows,
-            });
-        }
-        let prompt = self.conf.config().layout.command_prompt && !matches!(self.session.shell.strip_state(), StripState::Command(_));
-        let screen_rows = self.screen_rows(window);
-        if prompt && screen_rows > 1 {
-            let row = screen_rows - 1;
-            anchors.push(Anchor { thing: Thing::Prompt, row, left: 0, width: self.window_columns(window), top: 0, bottom: row });
-        }
-        anchors
-    }
-
-    /// Куток: решта команд колонками в правому нижньому куті, над Prompt
-    /// (KH-2.2). На екрані без речей (`wide`) блок бере всю ширину, на
-    /// панелях — до двох третин. Не влізло — останній рядок каже, скільки ще.
-    /// Куток стає лише на вільні рядки: не стає на свою висоту — нижчий, з
-    /// «N more» (KP-6.2).
-    fn corner_block(&self, hints: &[Hint], columns: usize, rows: usize, wide: bool, placer: &mut Placer) -> Option<(usize, usize, Vec<Vec<Hint>>)> {
-        if hints.is_empty() || rows < 3 {
-            return None;
-        }
-        let room = if wide { columns } else { columns * 2 / 3 };
-        (1..=rows.saturating_sub(2).max(1)).rev().find_map(|height_limit| corner_lines(hints, columns, rows, room, height_limit, placer))
-    }
-
-    /// Рядки підписів: клавіша кольором гарячої літери меню, ім'я — кольором
-    /// пункту (KH-2.3).
-    fn hint_lines(&self, row: usize, left: usize, title: &str, lines: Vec<Vec<Hint>>) -> AnyElement {
-        let title = format!(" {title} ");
-        let width = lines.iter().map(|line| line_width(line)).max().unwrap_or(0).max(mc_text::display_width(&title));
-        let (key_style, name_style) = (self.theme.menu_hot, self.theme.menubar);
-        let title_width = mc_text::display_width(&title);
-        let mut block = div()
-            .absolute()
-            .left(self.metrics.width_of(left))
-            .top(self.metrics.line_height * row as f32)
-            .flex()
-            .flex_col()
-            .child(self.text(format!("{title}{}", " ".repeat(width - title_width)), self.theme.menubar_selected, None));
-        for line in lines {
-            let mut el = div().flex().flex_row().bg(name_style.bg);
-            let mut used = 0;
-            for (key, name) in line {
-                if !key.is_empty() {
-                    let text = format!(" {key}");
-                    used += mc_text::display_width(&text);
-                    el = el.child(self.text(text, key_style, None));
-                }
-                let text = format!(" {name} ");
-                used += mc_text::display_width(&text);
-                el = el.child(self.text(text, name_style, None));
+        let table = FLOORS.map(|(name, prefix)| (name, std::array::from_fn(|at| cell(prefix, at + 1))));
+        let table = table.into_iter().filter(|(_, cells): &Floor| cells.iter().any(Option::is_some)).collect();
+        let key_of = |command: &str| {
+            let bound = command_action(place, command, keyplace::action).filter(|action| acts(action.as_ref())).map(|action| keyplace::keys(action.as_ref(), &keys, |action| self.prompt_passes(action)));
+            let input = || mc_widget::InputCommand::from_name(command).filter(|_| field).and_then(keyplace::input_key);
+            // Клавіша F уже є в таблиці: у списку — інша, а нема її — нічого.
+            match bound.filter(|keys| !keys.is_empty()) {
+                Some(keys) => keys.into_iter().find(|key| !is_f_key(key)),
+                None => input(),
             }
-            if used < width {
-                el = el.child(self.text(" ".repeat(width - used), name_style, None));
-            }
-            block = block.child(el);
-        }
-        block.into_any_element()
-    }
-}
-
-/// Місце речі: рядок, на якому вона стоїть, ліва колонка й ширина під
-/// підписи, і межі, в яких їх можна класти.
-struct Anchor {
-    thing: Thing,
-    row: usize,
-    left: usize,
-    width: usize,
-    top: usize,
-    bottom: usize,
-}
-
-/// Розкладка блоків без накладання й з рядком проміжку між ними: блок лягає
-/// під річ, не вліз — над нею, далі — найближче вільне місце в межах речі.
-struct Placer {
-    rows: usize,
-    columns: usize,
-    taken: Vec<(usize, usize, usize, usize)>,
-}
-
-impl Placer {
-    fn place(&mut self, anchor: &Anchor, height: usize) -> Option<usize> {
-        if height == 0 {
-            return None;
-        }
-        let right = (anchor.left + anchor.width).min(self.columns);
-        let bottom = anchor.bottom.min(self.rows);
-        let fits = |top: usize, taken: &[(usize, usize, usize, usize)]| {
-            top >= anchor.top
-                && top + height <= bottom
-                // Між блоками — рядок проміжку, щоб вони не злипались.
-                && taken.iter().all(|&(t, b, l, r)| top + height < t || top > b || right <= l || anchor.left >= r)
         };
-        let below = anchor.row + 1;
-        let above = anchor.row.checked_sub(height);
-        let mut candidates = vec![below];
-        candidates.extend(above);
-        for distance in 1..self.rows {
-            candidates.push(below + distance);
-            if let Some(above) = above.and_then(|a| a.checked_sub(distance)) {
-                candidates.push(above);
-            }
-        }
-        let row = candidates.into_iter().find(|&top| fits(top, &self.taken))?;
-        self.taken.push((row, row + height, anchor.left, right));
-        Some(row)
+        let blocks = lists
+            .iter()
+            .map(|group| (group.title.clone(), group.rows.iter().filter_map(|(command, text)| Some((key_of(command)?, text.clone()))).collect()))
+            .filter(|(_, rows): &Block| !rows.is_empty())
+            .collect();
+        (table, blocks)
     }
 }
 
-/// Куток висотою до `height_limit` рядків підписів, якщо він стає на вільне
-/// місце (KP-6.2).
-fn corner_lines(hints: &[Hint], columns: usize, rows: usize, room: usize, height_limit: usize, placer: &mut Placer) -> Option<(usize, usize, Vec<Vec<Hint>>)> {
-    // Колонки зверху вниз, кожна завширшки свого найдовшого підпису:
-    // найменше рядків, за якого колонки вміщаються в `room`.
-    let fits = |down: usize| columns_widths(hints, down).iter().sum::<usize>() <= room;
-    let (down, shown) = match (1..=height_limit).find(|&down| fits(down)) {
-        Some(down) => (down, hints.len()),
-        None => {
-            // Не влізло й на всю висоту: стільки колонок, скільки
-            // вміщається, а останній рядок — скільки ще лишилось.
-            let down = height_limit;
-            let widths = columns_widths(hints, down);
-            let mut used = 0;
-            let across = widths.iter().take_while(|w| {
-                used += **w;
-                used <= room
-            }).count().max(1);
-            (down, (down * across).saturating_sub(1))
-        }
-    };
-    let widths = columns_widths(&hints[..shown], down);
-    let mut lines: Vec<Vec<Hint>> = vec![Vec::new(); down];
-    for (index, (key, name)) in hints.iter().take(shown).enumerate() {
-        let pad = widths[index / down] - hint_width(key, name);
-        lines[index % down].push((key.clone(), format!("{name}{}", " ".repeat(pad))));
+/// `Alt-F7`, `F3` — клавіша таблиці; акорд — ні.
+fn is_f_key(key: &str) -> bool {
+    !key.contains(' ') && key.rsplit('-').next().and_then(|key| key.strip_prefix('F')).is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Шпаргалка не ширша за `width` і не вища за `height` (KH-2.2).
+fn sheet_lines(table: &[Floor], blocks: &[Block], width: usize, height: usize) -> Vec<Line> {
+    let mut lines = table_lines(table, width);
+    let table_width = lines.iter().map(|line| line_width(line)).max().unwrap_or(0);
+    let lists = block_lines(blocks, table_width, width);
+    if !lines.is_empty() && !lists.is_empty() {
+        lines.push(vec![("─".repeat(table_width.max(lists.iter().map(|line| line_width(line)).max().unwrap_or(0))), Ink::Rule)]);
     }
-    if shown < hints.len() {
-        lines[down - 1].push((String::new(), format!("{} more", hints.len() - shown)));
+    lines.extend(lists);
+    if lines.is_empty() {
+        return vec![vec![(format!("No key hints for this place in {FILE_NAME}"), Ink::Text)]];
     }
-    let width = lines.iter().map(|line| line_width(line)).max().unwrap_or(0);
-    let left = columns.saturating_sub(width);
-    let bottom = rows.saturating_sub(1);
-    let anchor = Anchor { thing: Thing::Prompt, row: bottom, left, width, top: 0, bottom };
-    let row = placer.place(&anchor, down + 1)?;
-    Some((row, left, lines))
-}
-
-fn hint_width(key: &str, name: &str) -> usize {
-    let key = if key.is_empty() { 0 } else { 1 + mc_text::display_width(key) };
-    key + 2 + mc_text::display_width(name)
-}
-
-/// Ширини колонок, коли підписи лягають колонками по `down` рядків.
-fn columns_widths(hints: &[Hint], down: usize) -> Vec<usize> {
-    hints.chunks(down.max(1)).map(|column| column.iter().map(|(key, name)| hint_width(key, name)).max().unwrap_or(0)).collect()
-}
-
-fn line_width(line: &[Hint]) -> usize {
-    line.iter().map(|(key, name)| hint_width(key, name)).sum()
-}
-
-/// Підписи речі рядками не ширше `width`.
-fn wrap(hints: &[Hint], width: usize) -> Vec<Vec<Hint>> {
-    let mut lines: Vec<Vec<Hint>> = Vec::new();
-    let mut current: Vec<Hint> = Vec::new();
-    for hint in hints {
-        let size = hint_width(&hint.0, &hint.1);
-        if !current.is_empty() && line_width(&current) + size > width {
-            lines.push(std::mem::take(&mut current));
-        }
-        current.push(hint.clone());
-    }
-    if !current.is_empty() {
-        lines.push(current);
+    // Не влізло — видно, скільки ще: шпаргалка не вдає, що це все.
+    if lines.len() > height.max(1) {
+        let cut = lines.split_off(height.max(1) - 1);
+        let more = cut.iter().flatten().filter(|(_, ink)| *ink == Ink::Key).count();
+        lines.push(vec![(format!("{more} more"), Ink::Text)]);
     }
     lines
+}
+
+/// Ширина назви поверху разом із проміжком.
+const FLOOR: usize = 4;
+
+/// Таблиця F-клавіш: ряд на дванадцять клавіш із проміжками після F4 і F8, як
+/// на клавіатурі; вужче вікно — два ряди по шість, один під одним.
+fn table_lines(table: &[Floor], width: usize) -> Vec<Line> {
+    if table.is_empty() {
+        return Vec::new();
+    }
+    let need = table.iter().flat_map(|(_, cells)| cells.iter().flatten()).map(|text| mc_text::display_width(text)).max().unwrap_or(0).max(3) + 1;
+    let halves = FLOOR + 12 * need + 1 > width;
+    let cell = if halves { need.min((width + 1).saturating_sub(FLOOR) / 6).max(4) } else { need };
+    let parts = if halves { vec![0..6, 6..12] } else { std::iter::once(0..12).collect() };
+    let mut lines = Vec::new();
+    for part in parts {
+        let spaces = |at: usize| if at + 1 == part.end { 0 } else if !halves && (at + 1).is_multiple_of(4) { 2 } else { 1 };
+        if !lines.is_empty() {
+            lines.push(Line::new());
+        }
+        let mut head: Line = vec![(" ".repeat(FLOOR), Ink::Text)];
+        for at in part.clone() {
+            head.push((mc_text::pad_right(&format!("F{}", at + 1), cell - 1 + spaces(at)), Ink::Key));
+        }
+        lines.push(head);
+        for (name, cells) in table {
+            if cells[part.clone()].iter().all(Option::is_none) {
+                continue;
+            }
+            let mut line: Line = vec![(mc_text::pad_right(name, FLOOR), Ink::Key)];
+            for at in part.clone() {
+                let text = mc_text::truncate_right(cells[at].as_deref().unwrap_or_default(), cell - 1);
+                line.push((mc_text::pad_right(&text, cell - 1), if name.is_empty() { Ink::Cap } else { Ink::Text }));
+                line.push((" ".repeat(spaces(at)), Ink::Text));
+            }
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Найменший і найбільший проміжок між колонками груп.
+const GAP: std::ops::RangeInclusive<usize> = 3..=12;
+
+/// Групи колонками: колонок стільки, скільки влазить у `limit`, групи йдуть
+/// підряд згори вниз; зайве місце до ширини таблиці — у проміжки.
+fn block_lines(blocks: &[Block], table_width: usize, limit: usize) -> Vec<Line> {
+    let columns = (1..=blocks.len()).rev().map(|count| pack(blocks, count)).find(|columns| {
+        columns.len() == 1 || columns.iter().map(|column| column_width(column)).sum::<usize>() + GAP.start() * (columns.len() - 1) <= limit
+    });
+    let Some(columns) = columns else { return Vec::new() };
+    let used: usize = columns.iter().map(|column| column_width(column)).sum();
+    let gap = (table_width.saturating_sub(used) / (columns.len() - 1).max(1)).clamp(*GAP.start(), *GAP.end());
+    let drawn: Vec<Vec<Line>> = columns.iter().map(|column| column_lines(column)).collect();
+    let height = drawn.iter().map(Vec::len).max().unwrap_or(0);
+    (0..height)
+        .map(|row| {
+            let mut line = Line::new();
+            for (at, column) in drawn.iter().enumerate() {
+                let own = column.get(row).cloned().unwrap_or_default();
+                let after = if at + 1 < drawn.len() { gap } else { 0 };
+                let pad = column_width(columns[at]) - line_width(&own) + after;
+                line.extend(own);
+                line.push((" ".repeat(pad), Ink::Text));
+            }
+            line
+        })
+        .collect()
+}
+
+/// Групи підряд у щонайбільше `count` колонок найменшої висоти.
+fn pack(blocks: &[Block], count: usize) -> Vec<&[Block]> {
+    let height = |blocks: &[Block]| blocks.iter().map(|(_, rows)| rows.len() + 2).sum::<usize>();
+    (1..=height(blocks))
+        .find_map(|limit| {
+            let mut columns = Vec::new();
+            let mut rest = blocks;
+            while !rest.is_empty() {
+                let fit = (1..=rest.len()).take_while(|&n| height(&rest[..n]) <= limit).last()?;
+                let (column, after) = rest.split_at(fit);
+                columns.push(column);
+                rest = after;
+            }
+            (columns.len() <= count).then_some(columns)
+        })
+        .unwrap_or_else(|| vec![blocks])
+}
+
+/// Ширина клавіш колонки разом із проміжком до тексту.
+fn key_width(column: &[Block]) -> usize {
+    column.iter().flat_map(|(_, rows)| rows).map(|(key, _)| mc_text::display_width(key)).max().unwrap_or(0) + 2
+}
+
+fn column_width(column: &[Block]) -> usize {
+    let text = column.iter().flat_map(|(_, rows)| rows).map(|(_, text)| mc_text::display_width(text)).max().unwrap_or(0);
+    let title = column.iter().map(|(title, _)| mc_text::display_width(title)).max().unwrap_or(0);
+    (key_width(column) + text).max(title)
+}
+
+fn column_lines(column: &[Block]) -> Vec<Line> {
+    let (keys, width) = (key_width(column), column_width(column));
+    let mut lines = Vec::new();
+    for (title, rows) in column {
+        if !lines.is_empty() {
+            lines.push(Line::new());
+        }
+        let rule = width.saturating_sub(mc_text::display_width(title) + 1);
+        lines.push(vec![(title.clone(), Ink::Title), (" ".repeat(rule.min(1)), Ink::Text), ("─".repeat(rule), Ink::Rule)]);
+        lines.extend(rows.iter().map(|(key, text)| vec![(mc_text::pad_right(key, keys), Ink::Key), (text.clone(), Ink::Text)]));
+    }
+    lines
+}
+
+fn line_width(line: &[(String, Ink)]) -> usize {
+    line.iter().map(|(text, _)| mc_text::display_width(text)).sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn колонки_своєї_ширини() {
-        let hints: Vec<Hint> = ["A", "Longer", "B"].iter().map(|n| ("F1".to_string(), n.to_string())).collect();
-        // « F1 A » — 6, « F1 Longer » — 11.
-        assert_eq!(columns_widths(&hints, 2), vec![11, 6]);
+    fn floor(name: &'static str, texts: &[(usize, &str)]) -> Floor {
+        (name, std::array::from_fn(|at| texts.iter().find(|(number, _)| *number == at + 1).map(|(_, text)| text.to_string())))
+    }
+
+    fn block(title: &str, rows: usize) -> Block {
+        (title.into(), (0..rows).map(|row| (format!("Alt-{row}"), "text".into())).collect())
+    }
+
+    fn plain(line: &Line) -> String {
+        line.iter().map(|(text, _)| text.as_str()).collect::<String>().trim_end().to_string()
     }
 
     #[test]
-    fn перенос_за_шириною() {
-        let hints: Vec<Hint> = ["View", "Edit", "Copy"].iter().map(|n| ("F3".to_string(), n.to_string())).collect();
-        // « F3 View » — 9 знакомісць.
-        assert_eq!(wrap(&hints, 18).iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
+    fn файл_шпаргалки() {
+        let (sheet, warnings) = Sheet::parse("# x\n[panels / Go to]\nFind = Find file\n[Panels / Go to]\nHotList = Hotlist\n[Nope / A]\nCopy = c\n[Editor]\nFind\n");
+        assert_eq!(sheet.0, vec![Group { place: PANELS, title: "Go to".into(), rows: vec![("Find".into(), "Find file".into()), ("HotList".into(), "Hotlist".into())] }]);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let (package, warnings) = Sheet::parse(include_str!("../../zmc/assets/keyhints.conf"));
+        assert_eq!(warnings, Vec::<String>::new());
+        for place in PLACES {
+            assert!(package.0.iter().any(|group| group.place == place && group.title == F_KEYS), "{place:?}");
+        }
     }
 
     #[test]
-    fn блоки_не_накладаються() {
-        let mut placer = Placer { rows: 20, columns: 40, taken: Vec::new() };
-        let anchor = Anchor { thing: Thing::Dir, row: 0, left: 1, width: 30, top: 1, bottom: 20 };
-        assert_eq!(placer.place(&anchor, 2), Some(1));
-        let entry = Anchor { thing: Thing::Entry, row: 2, left: 1, width: 30, top: 1, bottom: 20 };
-        // Блок Dir — рядки 1..3; під ним рядок проміжку, тож запис — з 4.
-        assert_eq!(placer.place(&entry, 2), Some(4));
-        let again = Anchor { thing: Thing::Other, row: 2, left: 1, width: 30, top: 1, bottom: 20 };
-        assert_eq!(placer.place(&again, 1), Some(7));
+    fn таблиця_як_ряд_клавіш() {
+        let table = [floor("", &[(1, "One"), (5, "Five"), (12, "Last")]), floor("Alt", &[(5, "Link")])];
+        let wide = table_lines(&table, 200);
+        assert_eq!(plain(&wide[0]), "    F1   F2   F3   F4    F5   F6   F7   F8    F9   F10  F11  F12");
+        assert_eq!(plain(&wide[1]), "    One                  Five                                Last");
+        assert_eq!(plain(&wide[2]), "Alt                      Link");
+        // Вужче — два ряди по шість; поверх без клавіш у половині пропущено.
+        let narrow = table_lines(&table, 50);
+        assert_eq!(narrow.iter().map(plain).filter(|line| line.starts_with("Alt")).count(), 1);
+        assert_eq!(narrow.len(), 6);
+        assert!(narrow.iter().all(|line| line_width(line) <= 50));
+    }
+
+    #[test]
+    fn групи_колонками() {
+        let blocks = [block("A", 5), block("B", 2), block("C", 2), block("D", 1)];
+        assert_eq!(pack(&blocks, 3).iter().map(|column| column.len()).collect::<Vec<_>>(), vec![1, 1, 2]);
+        for limit in [12, 30, 80] {
+            let lines = block_lines(&blocks, 0, limit);
+            assert!(lines.iter().all(|line| line_width(line) <= limit), "{limit}");
+            assert_eq!(lines.iter().flatten().filter(|(_, ink)| *ink == Ink::Key).count(), 10, "{limit}");
+        }
+        // Не влізло у висоту — останній рядок каже, скільки ще.
+        let cut = sheet_lines(&[], &blocks, 12, 4);
+        assert_eq!((cut.len(), plain(&cut[3])), (4, "8 more".to_string()));
+    }
+
+    #[test]
+    fn клавіша_таблиці() {
+        assert!(is_f_key("F3") && is_f_key("Alt-F12"));
+        assert!(!is_f_key("Alt-F") && !is_f_key("Ctl-x F3") && !is_f_key("F"));
     }
 }

@@ -1370,6 +1370,9 @@ impl McShell {
             cx.propagate();
             return;
         }
+        if self.return_to_dialog(window, cx) {
+            return;
+        }
         self.session.shell.hide();
         self.activate_panels();
         self.focus_active(window, cx);

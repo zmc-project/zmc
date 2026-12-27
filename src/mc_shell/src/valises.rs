@@ -24,10 +24,19 @@ enum Column {
     Projects,
 }
 
-/// Кнопки колонки валіз двома рядками; перша — типова (P-13.2).
-const VALISE_BUTTONS: [[&str; 3]; 2] = [["S&witch", "&New", "Set &default"], ["&Rename", "Re&move", "&Sessions"]];
-/// Кнопки колонки проєктів (A-7.2): Chats — типова, як Enter на проєкті.
-const PROJECT_BUTTONS: [[&str; 3]; 2] = [["&Chats", "&New", "&Edit"], ["Re&move", "Code &index", "Rein&dex"]];
+type Buttons = [&'static [&'static str]; 2];
+
+const NEW_PROJECT: &str = "New &project";
+const SESSIONS: &str = "&Sessions";
+const EDIT: &str = "&Edit - F4";
+const REMOVE_PROJECT: &str = "Re&move - F8";
+/// Кнопки колонки валіз двома рядками; перша — типова (P-13.2). `New project`
+/// і `Sessions` видно не завжди, тож вони останні у своїх рядках: решта не
+/// зсувається, коли плашка йде по списку.
+const VALISE_BUTTONS: Buttons = [&["S&witch", "&New valise", NEW_PROJECT], &["Set &default", "&Rename", "Re&move", SESSIONS]];
+/// Кнопки колонки проєктів (A-7.2): Switch — типова, як і в колонці валіз;
+/// клавішу названо на кнопці, як у Find file MC.
+const PROJECT_BUTTONS: Buttons = [&["S&witch", EDIT, REMOVE_PROJECT], &[]];
 /// Віджети — лише кнопки колонки у фокусі: списки фокуса не беруть, їхні
 /// клавіші діють завжди, як у hotlist (I-11.11a). Номери колонок різні, тож
 /// кнопка іншої колонки, натиснута старим кліком, не плутається з цією.
@@ -35,7 +44,7 @@ const V_BUTTON: WidgetId = 1;
 const P_BUTTON: WidgetId = 21;
 
 impl Column {
-    fn buttons(self) -> &'static [[&'static str; 3]; 2] {
+    fn buttons(self) -> &'static Buttons {
         match self {
             Column::Valises => &VALISE_BUTTONS,
             Column::Projects => &PROJECT_BUTTONS,
@@ -45,7 +54,7 @@ impl Column {
     /// Номер кнопки з підписом `label` у цій колонці.
     fn button_id(self, label: &str) -> WidgetId {
         let first = if self == Column::Valises { V_BUTTON } else { P_BUTTON };
-        first + self.buttons().iter().flatten().position(|known| *known == label).unwrap_or(0)
+        first + self.buttons().iter().copied().flatten().position(|known| *known == label).unwrap_or(0)
     }
 
     /// Типова кнопка — перша.
@@ -54,7 +63,7 @@ impl Column {
     }
 
     fn label(self, id: WidgetId) -> Option<&'static str> {
-        self.buttons().iter().flatten().copied().find(|label| self.button_id(label) == id)
+        self.buttons().iter().copied().flatten().copied().find(|label| self.button_id(label) == id)
     }
 }
 
@@ -62,7 +71,10 @@ impl Column {
 pub(crate) enum Show {
     /// Колонка проєктів з курсором на рядку; `None` — на поточному проєкті.
     Projects(Option<usize>),
-    /// Колонка валіз з курсором на валізі; `None` — на попередній (P-13.2).
+    /// Те саме для Alt-F12 без поточного проєкту: людина прийшла по chats, тож
+    /// вибраний чи створений проєкт їх відкриває (PJ-2.1).
+    Chats,
+    /// Колонка валіз з плашкою на валізі; `None` — на поточній (P-13.2).
     Valise(Option<String>),
 }
 
@@ -82,9 +94,11 @@ pub(crate) struct ValisesDialog {
     selected: usize,
     top: usize,
     default: Option<String>,
+    /// Валіза, з якою вікно тримає сесію (R-168): `✓`.
+    current: Option<String>,
     /// Валізи з сесіями в локальному таборі (приходять із запиту).
     live: Vec<String>,
-    /// Валізи з покинутими сесіями в локальному таборі (S-4.3).
+    /// Валізи покинутих сесій локального табору, по запису на сесію (S-4.3).
     abandoned: Vec<String>,
     /// Проєкти валізи вікна — назви, як їх побачила людина: рядок — проєкт за
     /// назвою, а не за номером, який інше вікно могло змінити (R-40). `None` —
@@ -94,6 +108,8 @@ pub(crate) struct ValisesDialog {
     p_selected: usize,
     p_top: usize,
     column: Column,
+    /// Після вибору проєкту — його chats (`Show::Chats`).
+    chats: bool,
     end: ValisesEnd,
 }
 
@@ -105,8 +121,8 @@ enum ValisesEnd {
     New,
     Rename,
     Remove,
-    /// Проєкт стає поточним, далі його chats (PJ-1.3).
-    Chats(String),
+    /// Проєкт стає поточним (PJ-1.3).
+    Project(String),
     ProjectNew,
     ProjectEdit(String),
     ProjectRemove(String),
@@ -132,6 +148,23 @@ impl ValisesDialog {
 
     fn current(&self) -> Option<&ValiseRow> {
         self.rows.get(self.selected)
+    }
+
+    /// Покинуті сесії валізи під плашкою.
+    fn abandoned_here(&self) -> usize {
+        let id = self.current().and_then(|row| row.id.as_ref());
+        id.map_or(0, |id| self.abandoned.iter().filter(|known| *known == id).count())
+    }
+
+    /// Чи видно кнопку `label`: `New project` — лише на поточній валізі, бо
+    /// праворуч проєкти лише її, а каталог проєкту — на хості її табору;
+    /// `Sessions` — лише коли є покинуті сесії.
+    fn shows(&self, label: &str) -> bool {
+        match label {
+            NEW_PROJECT => self.projects.is_some() && self.current().is_some_and(|row| Some(&row.name) == self.current.as_ref()),
+            SESSIONS => self.abandoned_here() > 0,
+            _ => true,
+        }
     }
 
     /// Проєкт під курсором колонки проєктів.
@@ -222,16 +255,22 @@ impl McShell {
             .collect();
         let select = match &show {
             Show::Valise(select) => select.clone(),
-            Show::Projects(_) => None,
+            Show::Projects(_) | Show::Chats => None,
         };
         let selected = select
             .and_then(|name| rows.iter().position(|row| row.name == name))
-            .unwrap_or_else(|| usize::from(rows.len() > 1 && self.held_valise_name().is_some()));
+            .unwrap_or(0);
         let projects = self.binding.valise().is_some().then(|| std::rc::Rc::new(self.projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>()));
         // Проєктів нема (без валізи — теж, O-8.2a) — фокус на валізах: у
         // порожній колонці стрілкам нема по чому ходити (DR-518).
-        let (column, p_selected) = match show {
-            Show::Projects(at) if projects.as_ref().is_some_and(|names| !names.is_empty()) => {
+        let chats = matches!(show, Show::Chats);
+        let at = match show {
+            Show::Projects(at) => Some(at),
+            Show::Chats => Some(None),
+            Show::Valise(_) => None,
+        };
+        let (column, p_selected) = match at {
+            Some(at) if projects.as_ref().is_some_and(|names| !names.is_empty()) => {
                 let current = self.current_project().and_then(|current| self.projects.iter().position(|p| p.name == current.name));
                 (Column::Projects, at.or(current).unwrap_or(0))
             }
@@ -242,12 +281,14 @@ impl McShell {
             selected,
             top: 0,
             default: list.default_valise().map(str::to_string),
+            current: self.held_valise_name().map(str::to_string),
             live: Vec::new(),
             abandoned: Vec::new(),
             projects,
             p_selected,
             p_top: 0,
             column,
+            chats,
             end: ValisesEnd::Choose(false),
         };
         dialog.clamp();
@@ -256,10 +297,10 @@ impl McShell {
         cx.notify();
         // Стан lscode проєктів — у рядку під списками (LC-4.4).
         self.projects_lscode_states(window, cx);
-        // ● — з локального табору, без мережі (P-13.2).
+        // Сесії — з локального табору, без мережі (P-13.2).
         cx.spawn(async move |this, cx| {
             // Сесії табору (S-4.3); старий Opsbox — лише розпаковані валізи.
-            // Позначки — підказка: збій дає ту саму підказку, що й старий
+            // Рядок про них — підказка: збій дає ту саму підказку, що й старий
             // Opsbox (R-219).
             let (live, abandoned) = match crate::pickup::local_camp_sessions().await {
                 Ok(Some(rows)) => (
@@ -315,7 +356,7 @@ impl McShell {
         }, |_, _| {}, cx);
     }
 
-    /// `&New`: назва нової валізи в піддіалозі; Esc і порожня назва —
+    /// `New valise`: назва нової валізи в піддіалозі; Esc і порожня назва —
     /// назад до списку (P-13.2).
     fn valise_new_start(&mut self, cx: &mut Context<Self>) {
         let dialog = crate::input_dialog::InputDialog::new("New valise", "Name (valise, host:valise or ptr->host:valise):".into(), Input::new(String::new(), 40), |this, text, window, cx| {
@@ -405,7 +446,7 @@ impl McShell {
         }
     }
 
-    /// `Set default`: галочка на валізі `new`, `None` — зняти (P-10.6).
+    /// `Set default`: валіза за замовчуванням — `new`, `None` — зняти (P-10.6).
     fn valise_set_default(&mut self, new: Option<String>, cx: &mut Context<Self>) {
         let mut list = mc_valise::ValiseList::load();
         list.set_default(new.as_deref());
@@ -659,15 +700,19 @@ impl ValisesDialog {
     /// Кнопка з підписом `label` колонки у фокусі (P-13.2, A-7.2).
     fn button(&mut self, label: &str, cx: &mut crate::dialog::DialogCx) -> DialogKey {
         if self.column == Column::Projects {
-            return self.project_button(label, cx);
+            return self.project_button(label);
         }
         match label {
             "S&witch" if self.current().is_some() => {
                 self.end = ValisesEnd::Choose(false);
                 DialogKey::Done
             }
-            "&New" => {
+            "&New valise" => {
                 self.end = ValisesEnd::New;
+                DialogKey::Done
+            }
+            NEW_PROJECT => {
+                self.end = ValisesEnd::ProjectNew;
                 DialogKey::Done
             }
             "Set &default" => {
@@ -685,7 +730,7 @@ impl ValisesDialog {
                 self.end = ValisesEnd::Remove;
                 DialogKey::Done
             }
-            "&Sessions" => {
+            SESSIONS => {
                 if let Some(row) = self.current() {
                     // Без ідентифікатора (поінтер, якого ще не відкривали) —
                     // сесій цієї валізи тут нема (S-4.3, R-239).
@@ -699,34 +744,22 @@ impl ValisesDialog {
         }
     }
 
-    /// Кнопки колонки проєктів: Chats — проєкт стає поточним, далі його chats;
-    /// New, Edit і Remove закривають вікно і повертають до нього після
-    /// відповіді (PJ-3.2); Code index і Reindex — поверх вікна (LC-3.1, LC-4.1).
-    fn project_button(&mut self, label: &str, cx: &mut crate::dialog::DialogCx) -> DialogKey {
-        if self.projects.is_none() {
-            return DialogKey::Taken;
-        }
-        if label == "&New" {
-            self.end = ValisesEnd::ProjectNew;
-            return DialogKey::Done;
-        }
+    /// Кнопки колонки проєктів: Switch — проєкт стає поточним; Edit і
+    /// Remove закривають вікно і повертають до нього після відповіді (PJ-3.2).
+    fn project_button(&mut self, label: &str) -> DialogKey {
         let Some(name) = self.current_project() else { return DialogKey::Taken };
-        match label {
-            "&Chats" => self.end = ValisesEnd::Chats(name),
-            "&Edit" => self.end = ValisesEnd::ProjectEdit(name),
-            "Re&move" => self.end = ValisesEnd::ProjectRemove(name),
-            "Code &index" | "Rein&dex" => {
-                let reindex = label == "Rein&dex";
-                cx.after(move |shell, window, cx| shell.project_index(&name, reindex, window, cx));
-                return DialogKey::Taken;
-            }
+        self.end = match label {
+            "S&witch" => ValisesEnd::Project(name),
+            EDIT => ValisesEnd::ProjectEdit(name),
+            REMOVE_PROJECT => ValisesEnd::ProjectRemove(name),
             _ => return DialogKey::Taken,
-        }
+        };
         DialogKey::Done
     }
 
     /// Рядок під списками: про валізу під курсором — куди веде поінтер і
-    /// default camp; про проєкт — каталог і стан lscode (LC-4.4).
+    /// default camp, покинуті сесії (сесій з вікном не називає: ці вікна людина й
+    /// так бачить); про проєкт — каталог і стан lscode (LC-4.4).
     fn status(&self, shell: &McShell) -> String {
         match self.column {
             Column::Valises => {
@@ -741,11 +774,16 @@ impl ValisesDialog {
                 if row.dead {
                     text.push_str(" (unreachable)");
                 }
+                match self.abandoned_here() {
+                    0 => {}
+                    1 => text.push_str("   1 abandoned session"),
+                    count => text.push_str(&format!("   {count} abandoned sessions")),
+                }
                 text
             }
             Column::Projects => {
                 let Some(names) = &self.projects else { return "There is no valise in this window: projects live in a valise".into() };
-                let Some(name) = names.get(self.p_selected) else { return "No projects: New makes one".into() };
+                let Some(name) = names.get(self.p_selected) else { return "No projects: \"New project\" makes one".into() };
                 match shell.projects.iter().find(|p| &p.name == name) {
                     Some(p) if p.dir.is_empty() => format!("(no directory)  {}", shell.project_lscode_state(&p.dir)),
                     Some(p) => format!("{}  {}", shell.host_facts().tilde(&std::path::Path::new(&p.dir).into()).display(), shell.project_lscode_state(&p.dir)),
@@ -763,18 +801,20 @@ impl crate::dialog::Dialog for ValisesDialog {
 
     /// Лише кнопки колонки у фокусі (I-11.11a): вліво-вправо ходять по них,
     /// Enter натискає виділену; типова — перша. Кнопки скасування нема: Esc —
-    /// `Cancelled`. Set default, Sessions, Code index і Reindex лишають вікно.
+    /// `Cancelled`. Set default і Sessions лишають вікно.
     fn widgets(&self) -> Vec<Widget> {
         let column = self.column;
         column
             .buttons()
             .iter()
+            .copied()
             .flatten()
+            .filter(|label| self.shows(label))
             .map(|label| {
                 let button = Widget::button(column.button_id(label), *label);
                 match *label {
-                    "S&witch" | "&Chats" => button.default(),
-                    "Set &default" | "&Sessions" | "Code &index" | "Rein&dex" => button.stays(),
+                    "S&witch" => button.default(),
+                    "Set &default" | SESSIONS => button.stays(),
                     _ => button,
                 }
             })
@@ -798,9 +838,8 @@ impl crate::dialog::Dialog for ValisesDialog {
 
     /// Клавіші списку колонки у фокусі — за будь-якої виділеної кнопки:
     /// вгору-вниз по рядках; у валіз Sht-Enter — валіза в новому вікні, у
-    /// проєктів F4 — правити, F8 і Del — прибрати, F5 — опис lscode, F6 —
-    /// індексація.
-    fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut crate::dialog::DialogCx) -> DialogKey {
+    /// проєктів F4 — правити, F8 і Del — прибрати.
+    fn key(&mut self, keystroke: &gpui::Keystroke, _: &mut crate::dialog::DialogCx) -> DialogKey {
         let m = &keystroke.modifiers;
         if m.alt || m.control || m.platform {
             return DialogKey::Pass;
@@ -808,14 +847,12 @@ impl crate::dialog::Dialog for ValisesDialog {
         let key = keystroke.key.as_str();
         if self.column == Column::Projects && !m.shift {
             let label = match key {
-                "f4" => Some("&Edit"),
-                "f8" | "delete" => Some("Re&move"),
-                "f5" => Some("Code &index"),
-                "f6" => Some("Rein&dex"),
+                "f4" => Some(EDIT),
+                "f8" | "delete" => Some(REMOVE_PROJECT),
                 _ => None,
             };
             if let Some(label) = label {
-                return self.project_button(label, cx);
+                return self.project_button(label);
             }
         }
         if key == "enter" && m.shift && self.column == Column::Valises {
@@ -888,34 +925,39 @@ impl crate::dialog::Dialog for ValisesDialog {
             .rows
             .iter()
             .map(|row| {
-                let default = if self.default.as_deref() == Some(row.name.as_str()) { "✓" } else { " " };
-                // ○ — є покинуті сесії (S-4.3), ● — сесії з вікном.
-                let live = if row.id.as_ref().is_some_and(|id| self.abandoned.contains(id)) {
-                    "○"
-                } else if row.id.as_ref().is_some_and(|id| self.live.contains(id)) {
-                    "●"
-                } else if row.dead {
-                    "✗"
-                } else {
-                    " "
-                };
+                // ✓ — поточна, ⌂ — за замовчуванням, ✗ — мертвий поінтер.
+                let mark = |on: bool, mark: &'static str| if on { mark } else { " " };
+                let current = mark(self.current.as_ref() == Some(&row.name), "✓");
+                let default = mark(self.default.as_ref() == Some(&row.name), "⌂");
+                let dead = mark(row.dead, "✗");
                 // Поінтер — `->` за назвою; куди саме, видно в рядку під списками.
                 let name = if row.pointer.is_some() { format!("{} ->", row.name) } else { row.name.clone() };
-                let name = mc_text::truncate_middle(&name, left.saturating_sub(7));
-                format!(" {}{default} {live}", pad_right(&name, left.saturating_sub(6)))
+                // Праворуч — порожнє знакомісце: `✗` з іншого шрифту ширший за своє.
+                let cols = left.saturating_sub(9);
+                format!("{current} {} {default} {dead} ", pad_right(&mc_text::truncate_middle(&name, cols), cols))
             })
             .collect();
-        // Курсор колонки у фокусі — у кольорі фокуса списку, іншої — тихіший.
-        let style = |column: Column| if self.column == column { theme.listbox_focus } else { theme.dialog_focus };
-        let valises = mc_widget::listbox_rows(&texts, self.top, self.selected, LIST_ROWS, left, theme.dialog, style(Column::Valises), m);
+        // Плашка одна на обидві колонки, як у MC: у колонці без фокуса її нема.
+        let bar_at = |column: Column, selected: usize| if self.column == column { selected } else { usize::MAX };
+        let valises = mc_widget::listbox_rows(&texts, self.top, bar_at(Column::Valises, self.selected), LIST_ROWS, left, theme.dialog, theme.listbox_focus, m);
         // Рядки проєктів — свої, щоб клік знав колонку (`PROJECT_ROW`).
         let names: &[String] = self.projects.as_deref().map_or(&[], |names| names.as_slice());
+        let current = rcx.shell.current_project().map(|project| project.name.as_str());
+        let bar_row = bar_at(Column::Projects, self.p_selected);
         let mut projects = div().flex().flex_col().flex_none();
         for i in 0..LIST_ROWS {
             let index = self.p_top + i;
-            let row_style = if index == self.p_selected && index < names.len() { style(Column::Projects) } else { theme.dialog };
-            let text = names.get(index).map(|name| mc_text::truncate_middle(name, right.saturating_sub(2))).unwrap_or_default();
-            let line = div().flex().flex_none().child(div().flex_none().w(m.cell_width)).child(rcx.text(pad_right(&text, right.saturating_sub(1)), row_style, None));
+            let row_style = if index == bar_row && index < names.len() { theme.listbox_focus } else { theme.dialog };
+            let name = names.get(index).map(|name| mc_text::truncate_middle(name, right.saturating_sub(4))).unwrap_or_default();
+            // Позначка — у своєму знакомісці: гліф іншого шрифту ширший і
+            // зсунув би назву.
+            let mark = if index < names.len() && current == names.get(index).map(String::as_str) { "✓" } else { " " };
+            let line = div()
+                .flex()
+                .flex_none()
+                .child(div().flex_none().w(m.cell_width))
+                .child(rcx.text(mark.into(), row_style, Some(1)))
+                .child(rcx.text(format!(" {}", pad_right(&name, right.saturating_sub(3))), row_style, None));
             projects = projects.child(if index < names.len() { rcx.row(line, PROJECT_ROW + index) } else { line.into_any_element() });
         }
         let mut bar = div().flex().flex_col().flex_none();
@@ -931,10 +973,16 @@ impl crate::dialog::Dialog for ValisesDialog {
             .child(bar)
             .child(column(header("Projects", right), rcx.wheel(projects, 1)));
         let status = mc_text::truncate_middle(&self.status(rcx.shell), width);
-        // Два рядки кнопок колонки у фокусі з одного краю, по центру ширшого.
+        // Два рядки кнопок колонки у фокусі з одного краю, по центру ширшого;
+        // ширина — разом із кнопками, яких зараз не видно.
         let col = self.column;
-        let rows = col.buttons().map(|labels| labels.iter().map(|label| col.button_id(label)).collect::<Vec<_>>());
-        let widest = rows.iter().map(|ids| rcx.buttons_width(ids)).max().unwrap_or(0);
+        let rows = col.buttons().map(|labels| labels.iter().filter(|label| self.shows(label)).map(|label| col.button_id(label)).collect::<Vec<_>>());
+        let widest = col
+            .buttons()
+            .iter()
+            .map(|labels| mc_widget::buttons_width(&labels.iter().map(|label| (*label, col.button_id(label) == col.default_id())).collect::<Vec<_>>()))
+            .max()
+            .unwrap_or(0);
         let x = ((width + 6).saturating_sub(widest) / 2).saturating_sub(3);
         let body = div()
             .flex()
@@ -944,7 +992,8 @@ impl crate::dialog::Dialog for ValisesDialog {
             .child(rcx.text(pad_right(&status, width), theme.dialog, None))
             .child(mc_widget::separator(width, theme.dialog, m))
             .child(rcx.button_row_at(&rows[0], x, &theme))
-            .child(rcx.button_row_at(&rows[1], x, &theme))
+            // Рядок є й без кнопок: інакше вікно міняло б висоту на Tab.
+            .child(div().flex().flex_none().h(m.line_height).child(rcx.button_row_at(&rows[1], x, &theme)))
             .into_any_element();
         crate::dialog::DialogView::new("Valises", width, body).at(crate::dialog::Place::Center)
     }
@@ -958,9 +1007,9 @@ impl crate::dialog::Dialog for ValisesDialog {
             ValisesEnd::New => shell.valise_new_start(cx),
             ValisesEnd::Rename => shell.valise_rename_start(*self, cx),
             ValisesEnd::Remove => shell.valise_remove_start(*self, cx),
-            ValisesEnd::Chats(name) => shell.project_chosen(Some(name), window, cx),
-            ValisesEnd::ProjectNew => shell.project_edit(None, window, cx),
-            ValisesEnd::ProjectEdit(name) => shell.project_edit_named(&name, window, cx),
+            ValisesEnd::Project(name) => shell.project_chosen(name, self.chats, window, cx),
+            ValisesEnd::ProjectNew => shell.project_edit(None, self.chats, cx),
+            ValisesEnd::ProjectEdit(name) => shell.project_edit_named(&name, cx),
             ValisesEnd::ProjectRemove(name) => shell.project_remove_ask(&name, window, cx),
         }
     }

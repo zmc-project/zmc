@@ -8,10 +8,6 @@ use std::time::{Duration, Instant};
 
 /// Довший за це кадр руху не надолужує (GL-2.5): аркуш їде далі, а не стрибає.
 const LONGEST_STEP: Duration = Duration::from_millis(33);
-/// Однакові жести, частіші за це, — повтор утриманої клавіші (GL-3.2).
-const HELD_WITHIN: Duration = Duration::from_millis(60);
-/// Стільки без повтору — клавішу відпустили.
-const HELD_UNTIL: Duration = Duration::from_millis(150);
 /// Стільки без подій — пальці з тачпада зняли (GL-3.4).
 const FINGERS_UNTIL: Duration = Duration::from_millis(100);
 
@@ -158,32 +154,6 @@ fn melt(rest: f64, aim: f64, pace: Pace, t: f64) -> (f64, f64) {
     }
     let share = aim * start / (start - fade);
     ((rest - share) * part(fade) + share * part(start), left)
-}
-
-/// Утримана клавіша сторінки (GL-3.2): окремі натискання рахуються всі, а
-/// повтор задає швидкість, а не кількість сторінок.
-#[derive(Clone, Debug, Default)]
-pub struct Hold {
-    last: Option<(bool, Instant)>,
-    held: bool,
-}
-
-impl Hold {
-    /// Скільки гортає це натискання: `full` — цілий крок, `flow` — швидкість
-    /// утриманої клавіші за секунду, у тих самих одиницях. Угору — мінус.
-    pub fn step(&mut self, down: bool, full: f64, flow: f64, now: Instant) -> f64 {
-        let gap = self.last.filter(|(way, _)| *way == down).map(|(_, at)| now.saturating_duration_since(at));
-        let limit = if self.held { HELD_UNTIL } else { HELD_WITHIN };
-        let gap = gap.filter(|gap| *gap <= limit);
-        (self.last, self.held) = (Some((down, now)), gap.is_some());
-        let step = gap.map_or(full, |gap| (flow * gap.as_secs_f64()).min(full));
-        if down { step } else { -step }
-    }
-
-    /// Останнє натискання було повтором: крок — частка сторінки.
-    pub fn is_held(&self) -> bool {
-        self.held
-    }
 }
 
 /// Частки рядка чекають, поки складуться в цілий (GL-3.5).
@@ -348,28 +318,6 @@ mod tests {
         assert_eq!(glide.rest(), 300.);
         glide.limit(400., 400.);
         assert_eq!(glide.rest(), 300.);
-    }
-
-    #[test]
-    fn утримана_сторінка_тече_а_натискання_рахуються_всі() {
-        let now = Instant::now();
-        let (full, flow) = (40., 120.);
-        for every in [25., 40.] {
-            let mut hold = Hold::default();
-            assert_eq!(hold.step(true, full, flow, now), full);
-            // Затримка клавіатури до першого повтору.
-            let first = now + ms(400.);
-            assert_eq!(hold.step(true, full, flow, first), full);
-            let flowed: f64 = (1..=40).map(|n| hold.step(true, full, flow, first + ms(every) * n)).sum();
-            assert!((flowed - flow * every * 40. / 1000.).abs() < 0.01, "{every}: {flowed}");
-            // Важкий кадр посеред повтору цілої сторінки не дає.
-            assert!(hold.step(true, full, flow, first + ms(every) * 40 + ms(140.)) < full);
-        }
-        let mut hold = Hold::default();
-        for press in 0..3 {
-            assert_eq!(hold.step(true, full, flow, now + ms(120.) * press), full);
-        }
-        assert_eq!(hold.step(false, full, flow, now + ms(270.)), -full);
     }
 
     #[test]

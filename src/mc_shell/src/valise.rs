@@ -159,7 +159,7 @@ impl McShell {
     /// Перший запуск (P-13.1): валіза `name` у її default camp, без валізи —
     /// локальний табір. Валіза читається до входу (TS-10.1); не відкрилась
     /// (не прочиталась, табір не розібрався, Esc) — локальний табір без
-    /// валізи, як `zmc` без галочки, і повідомлення про причину (WB-2.3,
+    /// валізи, як `zmc` без валізи за замовчуванням, і повідомлення про причину (WB-2.3,
     /// R-102): вікно не лишається без сесії.
     pub fn open_valise(&mut self, name: Option<String>, cx: &mut Context<Self>) {
         let Some(name) = name else {
@@ -179,8 +179,8 @@ impl McShell {
         }, |this, cx| this.enter_local(cx), cx);
     }
 
-    /// Локальний табір без валізи (P-13.1): старт без галочки чи з валізою,
-    /// що не відкрилась.
+    /// Локальний табір без валізи (P-13.1): валізи за замовчуванням нема чи вона
+    /// не відкрилась.
     fn enter_local(&mut self, cx: &mut Context<Self>) {
         let destination = crate::link::Destination { camp: crate::camp::Camp::Pult, valise: crate::link::NewValise::Replace(None), take: mc_session::Take::New, pending: Default::default() };
         self.enter_camp(destination, crate::link::Leave::Gone, cx);

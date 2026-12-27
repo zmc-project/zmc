@@ -133,7 +133,7 @@ fn chats_in(folder: &Path) -> Vec<Chat> {
                 .ok()?
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            // Порожній chat (без відповіді агента) — не chat (CS-5.3).
+            // Порожній chat і запуск зі скрипта — не chat людини (CS-5.3).
             let title = describe(&path, &session)?;
             Some(Chat { session, title, updated })
         })
@@ -178,7 +178,8 @@ const PEEK: u64 = 256 * 1024;
 
 /// Назва chat, як у `/resume` (CS-3.7, CS-5.2): `/rename`, інакше назва від
 /// агента, інакше підсумок, інакше перше повідомлення людини, інакше перші 8
-/// знаків сесії. `None` — chat порожній: жодної відповіді агента (CS-5.3).
+/// знаків сесії. `None` — у списку його нема (CS-5.3): людина не дала йому
+/// назви, а відповіді агента в ньому нема чи запускав його лише скрипт.
 fn describe(path: &Path, session: &str) -> Option<String> {
     use std::io::{Read as _, Seek as _};
     let mut file = std::fs::File::open(path).ok()?;
@@ -198,10 +199,6 @@ fn describe(path: &Path, session: &str) -> Option<String> {
     let head_lines: Vec<&str> = if len > PEEK { head.lines().collect::<Vec<_>>().split_last().map(|(_, rest)| rest.to_vec()).unwrap_or_default() } else { head.lines().collect() };
     let tail = String::from_utf8_lossy(&tail);
     let tail_lines: Vec<&str> = if len > PEEK { tail.lines().skip(1).collect() } else { tail.lines().collect() };
-    let talk = len > PEEK || head_lines.iter().any(|line| line.contains("\"type\":\"assistant\""));
-    if !talk {
-        return None;
-    }
     let last = |kind: &str, field: &str| {
         let marker = format!("\"type\":\"{kind}\"");
         tail_lines.iter().rev().filter(|line| line.contains(&marker)).find_map(|line| {
@@ -216,13 +213,29 @@ fn describe(path: &Path, session: &str) -> Option<String> {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| Some(value.get("customTitle")?.as_str()?.trim().to_string()))
         .filter(|title| !title.is_empty());
-    let title = last("custom-title", "customTitle")
-        .or(custom)
-        .or_else(|| last("ai-title", "aiTitle"))
+    // Назву дала людина — chat їй потрібен, хоч би який він був.
+    if let Some(named) = last("custom-title", "customTitle").or(custom) {
+        return Some(named);
+    }
+    let talk = len > PEEK || head_lines.iter().any(|line| line.contains("\"type\":\"assistant\""));
+    if !talk || scripted(head_lines.iter().chain(&tail_lines)) {
+        return None;
+    }
+    let title = last("ai-title", "aiTitle")
         .or_else(|| last("summary", "summary"))
         .or_else(|| head_lines.iter().find_map(|line| user_prompt(line)))
         .unwrap_or_else(|| session.chars().take(8).collect());
     Some(title)
+}
+
+/// Chat запускав лише скрипт (`claude -p`, SDK): `entrypoint` кожного запису —
+/// `sdk-…`. Продовжила його людина в терміналі — він її.
+fn scripted<'a>(lines: impl Iterator<Item = &'a &'a str>) -> bool {
+    let mut entries = lines
+        .filter(|line| line.contains("\"entrypoint\""))
+        .filter_map(|line| Some(serde_json::from_str::<serde_json::Value>(line).ok()?.get("entrypoint")?.as_str()?.starts_with("sdk-")))
+        .peekable();
+    entries.peek().is_some() && entries.all(|sdk| sdk)
 }
 
 /// Сесії chats каталогу `dir`, у назві чи транскрипті яких є `text`, без
@@ -650,6 +663,19 @@ mod tests {
         assert_eq!(describe(&path, "abcdef0123").as_deref(), Some("ai"));
         write(&[line("first prompt"), answer.clone(), record("custom-title", "customTitle", "old"), record("ai-title", "aiTitle", "ai"), record("custom-title", "customTitle", "main chat")]);
         assert_eq!(describe(&path, "abcdef0123").as_deref(), Some("main chat"));
+        // Названий людиною — у списку й без відповіді агента: `/clear`,
+        // `/rename`, `/quit`.
+        write(&[line("<command-name>/clear</command-name>"), record("custom-title", "customTitle", "main chat")]);
+        assert_eq!(describe(&path, "abcdef0123").as_deref(), Some("main chat"));
+        // Запуск зі скрипта — не chat людини, доки вона його не продовжила чи
+        // не назвала.
+        let from = |entry: &str| serde_json::json!({"type": "user", "entrypoint": entry, "message": {"content": "config"}}).to_string();
+        write(&[from("sdk-cli"), answer.clone(), record("ai-title", "aiTitle", "ai")]);
+        assert_eq!(describe(&path, "abcdef0123"), None);
+        write(&[from("sdk-cli"), answer.clone(), from("cli")]);
+        assert_eq!(describe(&path, "abcdef0123").as_deref(), Some("config"));
+        write(&[from("sdk-ts"), answer.clone(), record("custom-title", "customTitle", "named")]);
+        assert_eq!(describe(&path, "abcdef0123").as_deref(), Some("named"));
         write(&[line("<bash-stdout>x</bash-stdout>"), answer.clone()]);
         assert_eq!(describe(&path, "abcdef0123").as_deref(), Some("abcdef01"));
     }

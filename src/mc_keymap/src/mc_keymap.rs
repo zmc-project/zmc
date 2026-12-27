@@ -16,22 +16,10 @@ pub struct Binding {
     pub keystrokes: Vec<String>,
 }
 
-/// Розділ шпаргалки оверлея підказок клавіш (KH-3.4).
-const HINTS_SECTION: &str = "hints";
-
-/// Блок шпаргалки: назва блоку й команди в порядку людини (KH-3.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HintBlock {
-    pub block: String,
-    pub commands: Vec<String>,
-}
-
-/// Розібраний keymap: прив'язки й властивості.
+/// Розібраний keymap: прив'язки.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Keymap {
     pub bindings: Vec<Binding>,
-    /// `[hints]`: шпаргалка оверлея; `None` — розділу нема (KH-3.2).
-    pub hints: Option<Vec<HintBlock>>,
 }
 
 /// Розбирає keymap. Невідомі рядки не валять розбір: попередження і далі
@@ -68,16 +56,6 @@ pub fn parse_with_warnings(source: &str) -> (Keymap, Vec<String>) {
         let (command, keys) = (command.trim(), keys.trim());
         if context.is_empty() {
             warnings.push(format!("line {}: outside a section", number + 1));
-            continue;
-        }
-        if context == HINTS_SECTION {
-            let hints = keymap.hints.get_or_insert_with(Vec::new);
-            let commands = keys.split(';').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-            // Той самий блок у кількох рядках — продовження списку.
-            match hints.iter_mut().find(|hint| hint.block == command) {
-                Some(hint) => hint.commands.extend(commands),
-                None => hints.push(HintBlock { block: command.to_string(), commands: commands.collect() }),
-            }
             continue;
         }
         let keystrokes: Vec<String> = split_keys(keys)
@@ -294,17 +272,6 @@ mod tests {
         assert_eq!(parsed[1].command, "Delete");
         assert_eq!(parsed[1].keystrokes, vec!["f8", "ctrl-d"]);
         assert_eq!(parsed[2].context, "viewer");
-    }
-
-    #[test]
-    fn шпаргалка() {
-        assert_eq!(parse("[filemanager]\nCopy = F5\n").hints, None);
-        let keymap = parse("[hints]\nFile = ChangeMode; Link\nOther panel = Swap\nFile = CompareFiles;\n");
-        let hints = keymap.hints.unwrap_or_default();
-        let blocks: Vec<(&str, Vec<&str>)> =
-            hints.iter().map(|hint| (hint.block.as_str(), hint.commands.iter().map(String::as_str).collect())).collect();
-        assert_eq!(blocks, vec![("File", vec!["ChangeMode", "Link", "CompareFiles"]), ("Other panel", vec!["Swap"])]);
-        assert!(keymap.bindings.is_empty());
     }
 
     #[test]

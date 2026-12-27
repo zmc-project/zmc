@@ -814,7 +814,7 @@ impl McShell {
             cx.spawn(async move |_, cx| {
                 cx.update_window(window, |_, window, cx| {
                     for key in keys {
-                        window.dispatch_keystroke(key, cx);
+                        crate::keypress::resend(key, window, cx);
                     }
                 })
                 .ok();
@@ -1193,7 +1193,7 @@ impl McShell {
                 .unwrap_or_default();
             cx.update_window(window, |_, window, cx| {
                 for key in keys {
-                    window.dispatch_keystroke(key, cx);
+                    crate::keypress::resend(key, window, cx);
                 }
             })
             .ok();

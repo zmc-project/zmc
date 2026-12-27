@@ -1,5 +1,5 @@
 //! Палітра команд (B-215, DR-522, SPEC §65): дерево всіх команд, що діють у
-//! цьому місці, за групами, з фільтром за системною назвою. Над екраном
+//! цьому місці, за групами, з фільтром за системною назвою й описом. Над екраном
 //! файла — команди екрана й ті команди реєстру, що над ним діють (FS-2.2);
 //! на панелях — усі команди реєстру з формою клавіші. Запуск — тим самим
 //! шляхом, що пункт меню, і ходом журналу з позначкою `palette`.
@@ -44,10 +44,10 @@ pub(crate) struct PaletteDialog {
     run: Option<(usize, usize)>,
 }
 
-/// Кожне слово фільтра — підрядок назви, без регістру (DR-522).
-fn matches(words: &[String], name: &str) -> bool {
-    let name = name.to_lowercase();
-    words.iter().all(|word| name.contains(word.as_str()))
+/// Кожне слово фільтра — підрядок назви чи опису, без регістру (CP-2.2).
+fn matches(words: &[String], cmd: &PaletteCommand) -> bool {
+    let (name, description) = (cmd.name.to_lowercase(), cmd.description.to_lowercase());
+    words.iter().all(|word| name.contains(word.as_str()) || description.contains(word.as_str()))
 }
 
 impl PaletteDialog {
@@ -69,7 +69,7 @@ impl PaletteDialog {
                 }
                 continue;
             }
-            let found: Vec<Row> = group.commands.iter().enumerate().filter(|(_, cmd)| matches(&words, &cmd.name)).map(|(c, _)| Row::Command(g, c)).collect();
+            let found: Vec<Row> = group.commands.iter().enumerate().filter(|(_, cmd)| matches(&words, cmd)).map(|(c, _)| Row::Command(g, c)).collect();
             if !found.is_empty() {
                 rows.push(Row::Group(g));
                 rows.extend(found);

@@ -1,6 +1,6 @@
 //! Валіза на диску (doc/SPEC-zmc.md §30 розділ 10): каталог валіз,
-//! назви, `valise.conf`, поінтери, список валіз цієї машини з галочкою
-//! валізи за замовчуванням, точка повернення й історії. Формати — conf MC:
+//! назви, `valise.conf`, поінтери, список валіз цієї машини з валізою за
+//! замовчуванням, точка повернення й історії. Формати — conf MC:
 //! секції `[Назва]`, рядки `ключ=значення`.
 
 use std::io;
@@ -457,7 +457,7 @@ impl ValiseList {
         names.sort_by(|a, b| self.last_opened(b).cmp(&self.last_opened(a)).then_with(|| a.cmp(b)));
     }
 
-    /// Валіза з галочкою (P-10.6).
+    /// Валіза за замовчуванням (P-10.6).
     pub fn default_valise(&self) -> Option<&str> {
         self.ini.get("Default", "valise").filter(|name| !name.is_empty())
     }
@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn список_і_галочка() {
+    fn список_і_валіза_за_замовчуванням() {
         let mut list = ValiseList::default();
         list.opened("a");
         list.set_default(Some("a"));

@@ -14,7 +14,7 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, Size, Styled, Task, WeakEntity, Window, div, point, px, size,
 };
 use mc_markdown::{Answer, At, BlockAt, Document, Hit, Kind, Near, Parts, Side, Spot, Target};
-use mc_scroll::{Carry, Glide, Hold, Pace};
+use mc_scroll::{Carry, Glide, Pace};
 use mc_textfile::column::{CharCol, TextPos};
 use mc_vfs::{VfsError, VfsPath, VfsResult};
 
@@ -136,7 +136,6 @@ pub(crate) struct MarkdownView {
     glide: Glide,
     /// Кадр для руху замовлено.
     framed: bool,
-    hold: Hold,
     /// Частки клацання колеса.
     clicks: Carry,
     /// Дрібні зсуви, з яких ще не склався рядок.
@@ -197,7 +196,6 @@ impl MarkdownView {
             steps: VecDeque::new(),
             glide: Glide::default(),
             framed: false,
-            hold: Hold::default(),
             clicks: Carry::default(),
             owed: px(0.),
             asked: None,
@@ -269,9 +267,13 @@ impl MarkdownView {
         match how {
             MarkdownScroll::Lines(lines) => self.by(line * lines as f32, paces(cx).line, false, window, cx),
             MarkdownScroll::Pages(pages) => {
-                let (full, flow) = ((self.size.height - line * 2.).max(line) * pages.abs(), f64::from(self.size.height) * paces(cx).page_speed);
-                let by = self.hold.step(pages > 0., full.into(), flow, Instant::now());
-                self.by(px(by as f32), paces(cx).page, self.hold.is_held(), window, cx);
+                let (paces, page) = (paces(cx), (self.size.height - line * 2.).max(line) * pages.abs());
+                // Утримана сторінка тече (GL-3.2).
+                let (by, flows) = match crate::keysflow::step() {
+                    crate::keysflow::Step::Whole => (page, false),
+                    crate::keysflow::Step::Part(time) => (px(paces.flowed(self.size.height.into(), page.into(), time) as f32), true),
+                };
+                self.by(by * pages.signum(), paces.page, flows, window, cx);
             }
             MarkdownScroll::Top => self.step(Step::Line(0), window, cx),
             MarkdownScroll::Bottom => self.step(Step::End, window, cx),

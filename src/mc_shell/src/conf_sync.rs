@@ -109,6 +109,12 @@ impl McShell {
                 {
                     break;
                 }
+                // Шпаргалка клавіш — так само (KH-3.4).
+                if batch.iter().any(|e| e.path.file_name().is_some_and(|n| n == crate::keyhints::FILE_NAME))
+                    && this.update(cx, |this, cx| this.key_hints_reload(cx)).is_err()
+                {
+                    break;
+                }
                 let names: Vec<&'static str> = conf::files()
                     .iter()
                     .map(|f| f.name)

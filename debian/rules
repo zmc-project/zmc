@@ -48,6 +48,8 @@ override_dh_auto_install:
 	install -Dm755 src/mc_agent/assets/claude-move debian/zmc/usr/share/zmc/claude-move
 	# Keymap — файли з назвами; робочий — symlink ~/.config/zmc/keymap на один із них (SPEC I-6.8a).
 	install -Dm644 -t debian/zmc/usr/share/zmc/keymaps src/zmc/assets/keymaps/*.keymap
+	# Підказки клавіш — conffile (debhelper робить ним усе в /etc): правлений файл dpkg без питання не замінить (DR-552).
+	install -Dm644 src/zmc/assets/keyhints.conf debian/zmc/etc/zmc/keyhints.conf
 	install -Dm644 debian/zmc.desktop debian/zmc/usr/share/applications/zmc.desktop
 	# Що ZMC вимагає від оточення і що не так на застарілому (DR-295).
 	install -Dm644 doc/COMPATIBILITY.md debian/zmc/usr/share/doc/zmc/COMPATIBILITY.md
@@ -61,6 +63,11 @@ override_dh_dwz:
 # уже без символів, а чужої архітектури strip цієї машини не розбирає.
 override_dh_strip:
 	dh_strip -Xusr/lib/zmc/opsbox
+
+# Збірка між релізами несе build-номер із `changelog` (0.21.1-2): його дає
+# script/release-build. Без нього версія — з debian/changelog, як завжди.
+override_dh_gencontrol:
+	dh_gencontrol -- $(if $(ZMC_PACKAGE_VERSION),-v$(ZMC_PACKAGE_VERSION))
 
 override_dh_shlibdeps:
 	dh_shlibdeps -Xusr/lib/zmc/opsbox

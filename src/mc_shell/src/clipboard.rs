@@ -142,7 +142,12 @@ impl McShell {
 
     /// Копіювати чи вирізати позначене (MK-2.2); нічого — команда
     /// відмовляється від клавіші (§35.2).
+    /// Одне натискання — одне копіювання (I-4.21): повтор утриманої клавіші взяв
+    /// би вже інше — файл під курсором замість щойно скопійованого виділення.
     fn clipboard_take(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::keypress::is_repeat() {
+            return;
+        }
         match self.marked(cx) {
             Marked::Nothing => cx.propagate(),
             Marked::Field => {
@@ -157,10 +162,6 @@ impl McShell {
             Marked::Window => {
                 if let Some(text) = self.clip_selection_text(cx) {
                     clipboard::write_text(text, cx);
-                }
-                // Копіювання виділення не знімає (I-4.17b, MK-3.1).
-                if !cut {
-                    self.keep_clip_selection();
                 }
             }
             Marked::Terminal(screen) => self.copy_terminal_selection(screen, cx),

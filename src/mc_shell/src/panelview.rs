@@ -988,7 +988,7 @@ impl McShell {
         let inner = columns.saturating_sub(2);
         let m = &self.metrics;
         let padded = |row: AnyElement| div().pl(m.cell_width).pr(m.cell_width).child(row);
-        let version = format!("  ZMC {}", env!("CARGO_PKG_VERSION"));
+        let version = format!("  ZMC {}", crate::VERSION);
         let mut lines = div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
         // Рядків під дані — висота коробки без рамок, рядка версії й
         // роздільника (I-10.12): `truncate` ріже тут, а не обрізання

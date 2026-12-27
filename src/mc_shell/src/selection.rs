@@ -600,31 +600,29 @@ impl McShell {
         }));
     }
 
-    /// Клавіша прийшла (MK-3.1): ClipSel знімає будь-яка клавіша, крім
-    /// копіювання (I-4.17b). Що робить клавіша, вирішує keymap у своєму
-    /// контексті, тож ClipSel знімається вже після розсилки, якщо його не
-    /// взяла команда копіювання (`keep_clip_selection`). PriSel клавіш не
-    /// бачить (DR-454).
-    pub(crate) fn selection_key(&mut self, cx: &mut Context<Self>) {
+    /// Клавіша прийшла (MK-3.1): ClipSel знімає будь-яка, і копіювання теж
+    /// (I-4.17b). Знімається він уже після розсилки: команді копіювання він ще
+    /// потрібен. PriSel клавіш не бачить (DR-454). Кличе гачок клавіш вікна:
+    /// слухач `on_key_down` клавіш із прив'язками (F9, стрілки) не бачить. Самий
+    /// модифікатор GPUI теж подає клавішею, коли його відпустили, — він нічого
+    /// не знімає.
+    pub(crate) fn selection_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        if matches!(keystroke.key.as_str(), "shift" | "control" | "alt" | "platform" | "function") {
+            return;
+        }
         if !self.selection.as_ref().is_some_and(|s| s.kind == SelectionKind::Clip) {
             return;
         }
-        self.keep_clip = false;
         let this = cx.entity().downgrade();
         cx.defer(move |cx| {
             this.update(cx, |this, cx| {
-                if !std::mem::take(&mut this.keep_clip) && this.selection.as_ref().is_some_and(|s| s.kind == SelectionKind::Clip) {
+                if this.selection.as_ref().is_some_and(|s| s.kind == SelectionKind::Clip) {
                     this.selection = None;
                     cx.notify();
                 }
             })
             .ok();
         });
-    }
-
-    /// Команда копіювання взяла ClipSel: копіювання виділення не знімає.
-    pub(crate) fn keep_clip_selection(&mut self) {
-        self.keep_clip = true;
     }
 
     /// ClipSel — його бере явна команда копіювання; PriSel — ні (DR-454).
