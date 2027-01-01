@@ -1,3 +1,60 @@
+zmc (0.22.0) stable; urgency=medium
+
+  * new: Several pasted lines and a long command are shown in full in
+    the command line: it grows up to half of the window, so you see
+    everything before you press Enter.
+  * new: A double click selects a word, a path or a file name for Ctl-
+    Ins, and a triple click selects the row, also in the terminal and in
+    the status line of the viewer and the editor.
+  * changed: F3 in the viewer closes the file and puts the panel it was
+    opened from on that file; F10 and Esc only close it.
+  * changed: When the saved directory of a panel is missing or cannot be
+    read, the panel opens the last available directory from its history,
+    or the home directory, without an error.
+  * fix: Text selected in the terminal is copied even if the program has
+    redrawn the screen before Ctl-Ins, as Claude Code does.
+  * fix: A selection started in the status line stays in that line when
+    the mouse slips below it.
+  * fix: An input field no longer looks empty when a short history entry
+    follows a long one.
+  * fix: Esc in the Ctl-r history search closes only the search and
+    keeps the lines pasted in the command line.
+  * changed: The README tells how to turn on code navigation with
+    lscode, which is now published, and the Code index dialog shows
+    where to download it.
+  * fix: Ctl-z in a Claude Code chat no longer leaves it frozen: ZMC
+    shows a shell with a prompt, and the chat keeps running on its own
+    screen. The same works for any program started outside a shell that
+    waits for "fg".
+  * fix: Fake half tabs work in files that are not indented by 4: the
+    editor takes the indent step from the file itself, and Tab inserts a
+    real tab where the file uses tabs.
+  * fix: New JavaScript, TypeScript, JSON, YAML and Markdown files are
+    indented by 2, not by 4.
+  * new: "Tab spacing" in the editor options sets the indent step and
+    the tab width for files that do not show their own.
+  * new feature: Sht-F6 in the editor renames the symbol under the
+    cursor in the whole project: ZMC lists every place from the code
+    index, you unmark what should stay, and Enter changes the rest.
+  * new: While Alt is held in the editor, the word under the cursor is
+    highlighted everywhere on the screen.
+  * new: The code index of a project is updated by itself when enough
+    lines have changed; it needs an lscode that reports changes, and
+    "Reindex after" in the editor options sets the threshold.
+  * changed: The right column of the Alt-F9 window shows the projects of
+    the valise under the bar, not always of the current one; Enter on a
+    project of another valise switches to that valise and opens the
+    project.
+  * new: Ctl-l in the viewer reads the file again and stays at the same
+    place, in text, hex, Markdown and pictures.
+  * new: The keys that act on a row in lists (F3, F4, F7, F8, F9, Del)
+    are set in the keymap, and holding Ctl and Alt shows the ones that
+    work in the list you are in.
+  * fix: Esc while a big file is being opened stops reading it at once,
+    and no false error appears afterwards.
+
+ -- ZMC Project <zmc@svami.in.ua>  Fri, 01 Jan 2027 16:50:44 +0200
+
 zmc (0.21.2) stable; urgency=medium
 
   * changed: The README tells a newcomer what ZMC is, how to try it in

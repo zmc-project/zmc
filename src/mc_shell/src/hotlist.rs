@@ -457,8 +457,10 @@ impl HotlistDialog {
 }
 
 impl Dialog for HotlistDialog {
+    /// Розділ keymap — лише там, де його команда діє: список переміщення й
+    /// список з'єднань — просто діалог.
     fn context(&self) -> &'static str {
-        "hotlist"
+        if self.moving.is_some() || self.vfs.is_some() { "dialog" } else { "hotlist" }
     }
 
     /// Кнопки режиму; список фокуса не бере (I-11.11a), тож Tab і стрілки
@@ -536,16 +538,22 @@ impl Dialog for HotlistDialog {
                     return DialogKey::Done;
                 }
             }
-            "delete" if !moving => {
-                cx.set_focus(change_to());
-                return self.remove(cx);
-            }
             _ => return DialogKey::Pass,
         }
         let view = self.view_mut();
         let len = rows(&shell.hotlist, &view.path).len();
         view.clamp(len, lines);
         DialogKey::Taken
+    }
+
+    /// `Delete` — кнопка Remove над рядком; під «Moving …» і в списку
+    /// з'єднань прибирати нічого.
+    fn action(&mut self, action: &dyn gpui::Action, cx: &mut DialogCx) -> DialogKey {
+        if !action.as_any().is::<Delete>() || self.moving.is_some() || self.vfs.is_some() {
+            return DialogKey::Pass;
+        }
+        cx.set_focus(change_to());
+        self.remove(cx)
     }
 
     /// Рядок мишею (`listbox_mouse_callback`): вибрати; подвійний клік —

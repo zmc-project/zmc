@@ -63,8 +63,14 @@ enum Second {
     Gone,
 }
 
+/// Результат другого етапу і його задача. Задача тут, доки перший етап не
+/// став, далі — в `EditStage`: відпускати її (`detach`) не можна — закритий
+/// екран має кидати читання в Opsbox (FO-7.8).
 #[derive(Clone, Default)]
-struct Opening(Rc<RefCell<Second>>);
+struct Opening {
+    second: Rc<RefCell<Second>>,
+    task: Rc<RefCell<Option<gpui::Task<()>>>>,
+}
 
 /// Половина першого етапу: кинута, не ставши на екран, — відкриття кінчене.
 struct FirstHalf(Opening);
@@ -72,7 +78,7 @@ struct FirstHalf(Opening);
 impl FirstHalf {
     /// Другий етап уже відмовив — екрана не ставити (OP-1.2).
     fn refused(&self) -> Option<anyhow::Error> {
-        let mut state = self.0.0.borrow_mut();
+        let mut state = self.0.second.borrow_mut();
         match std::mem::take(&mut *state) {
             Second::Failed(err) => {
                 *state = Second::Gone;
@@ -85,21 +91,26 @@ impl FirstHalf {
         }
     }
 
-    /// Екран став: готова раніше репліка — йому.
-    fn placed(self) -> Option<Built> {
-        match std::mem::replace(&mut *self.0.0.borrow_mut(), Second::Placed) {
+    /// Екран став: готова раніше репліка й задача другого етапу — йому.
+    fn placed(self) -> (Option<Built>, Option<gpui::Task<()>>) {
+        let built = match std::mem::replace(&mut *self.0.second.borrow_mut(), Second::Placed) {
             Second::Ready(built) => Some(built),
             _ => None,
-        }
+        };
+        (built, self.0.task.take())
     }
 }
 
 impl Drop for FirstHalf {
     fn drop(&mut self) {
-        let mut state = self.0.0.borrow_mut();
-        if !matches!(*state, Second::Placed) {
+        {
+            let mut state = self.0.second.borrow_mut();
+            if matches!(*state, Second::Placed) {
+                return;
+            }
             *state = Second::Gone;
         }
+        drop(self.0.task.take());
     }
 }
 
@@ -127,6 +138,9 @@ pub(crate) struct EditStage {
     /// Репліка переноситься поза екраном після зміни налаштувань чи ширини:
     /// підміна чекає кінця, а задача його ловить (FO-9.2, SS-2.4, R-50).
     rewrap: Option<gpui::Task<()>>,
+    /// Другий етап, поки йде: екран закрито — задача кинута, а з нею й
+    /// читання файла в Opsbox (FO-7.8).
+    second: Option<gpui::Task<()>>,
 }
 
 impl crate::views::FileScreen {
@@ -302,7 +316,7 @@ pub fn editor_command_class(command: &str) -> Option<StageClass> {
         "Find" | "FindUsages" | "TypeInfo" => Read(Piece),
         // Виділення першого етапу — зміщеннями файла (AS-3.2).
         "Store" => Read(FileWindow),
-        "Complete" | "CompareWithDisk" | "BlockSave" | "Bookmark" | "BookmarkFlush" | "InsertOverwrite" | "SyntaxChoose" => Whole,
+        "Complete" | "CompareWithDisk" | "BlockSave" | "Bookmark" | "BookmarkFlush" | "InsertOverwrite" | "SyntaxChoose" | "RenameSymbol" => Whole,
         // Результат залежить від тексту поза шматком, а шляху через вікно
         // нема (AS-1.2): закладки редакторові вікна не ставлять (R-18),
         // позначення — до країв файла чи всього файла (R-83, N-02), парна
@@ -345,7 +359,7 @@ pub(crate) const GLOBAL_WINDOW: &[&str] = &[
     "Reindex", "FindSymbol", "MoveCamp", "HotListAdd", "Find", "Panelize", "PanelInfo", "PanelQuickView", "PanelListing", "OptionsPanel",
     "OptionsConfirm", "OptionsLayout", "CommandRun", "RunToPanels", "TerminalInterrupt", "TerminalSuspend", "TerminalPageUp", "TerminalPageDown", "PromptPageUp", "PromptPageDown", "FreshPrompt", "CommandRunNewShell", "SuperFreshPrompt",
     "RunsPrev", "MainLogPrev", "RunsNext", "MainLogNext", "RunsView", "MainLogView", "RunsSearch", "MainLogSearch", "AnswerQuestion", "DismissQuestion",
-    "QuestionLeft", "QuestionRight", "QuestionHome", "QuestionEnd", "PromptLeft", "PromptRight", "PromptHome", "PromptEnd", "Shell", "ShowShell", "ViewLast",
+    "QuestionLeft", "QuestionRight", "QuestionHome", "QuestionEnd", "PromptLeft", "PromptRight", "PromptHome", "PromptEnd", "PromptUp", "PromptDown", "Shell", "ShowShell", "ViewLast",
     "EditLast", "CommandHistoryPrev", "CommandHistoryNext", "Link", "LinkSymbolic", "LinkSymbolicRelative", "View", "Edit", "CompareFiles", "BackupFile", "HunkNext",
     "HunkPrev", "Merge", "MergeOther", "EditOther", "ShowSymbols", "ShowNumbers", "SplitFull", "SplitEqual", "SplitMore", "SplitLess", "Tab2", "Tab3", "Tab4", "Tab8",
     "LeftQuick", "RightQuick", "Home", "Sort", "Options", "CompareDirs", "ViewFile", "ViewFiltered", "UserMenu", "CopySingle", "MoveSingle", "DeleteSingle", "DeletePermanent", "EditAlternative", "CommandPalette", "ViewRaw",
@@ -359,7 +373,7 @@ pub(crate) const GLOBAL_WINDOW: &[&str] = &[
     "ScreenClose", "Copy", "Move", "MakeDir", "Delete", "ShowMenu", "Quit", "DialogOk", "DialogCancel", "DialogNext", "DialogPrev", "DialogToggle", "ConflictYes",
     "ConflictNo", "ConflictAll", "ConflictNone", "ConflictAppend", "ConflictReget", "ConflictOlder", "ConflictSmaller", "ConflictSizeDiffers", "ConflictAbort",
     "ConflictZeroGuard", "ErrorRetry", "ErrorSkip", "ErrorIgnoreAll", "OpSkip", "OpSuspend", "ChmodMark", "ChmodSetAll", "ChmodMarkedAll", "ChmodSetMarked",
-    "ChmodClearMarked", "Left", "HalfPageDown", "HalfPageUp", "FindAgain", "FindSuspend", "Right", "ChownSetAll", "ChownSetGroups", "ChownSetUsers", "MenuNext",
+    "ChmodClearMarked", "Left", "HalfPageDown", "HalfPageUp", "FindAgain", "FindSuspend", "Clear", "RemoveScreenshots", "Right", "ChownSetAll", "ChownSetGroups", "ChownSetUsers", "MenuNext",
     "MenuPrev", "MenuFirst", "MenuLast", "MenuRight", "MenuLeft", "MenuRun", "FullScreen",
 ];
 
@@ -438,12 +452,12 @@ impl McShell {
                         match viewed {
                             Ok((file, viewed)) => this.edit_stage_one(request, file, viewed, replica, sent, window, cx),
                             Err(err) => {
-                                this.modals.message("Edit", err.to_string());
+                                this.open_failed("Edit", &request, err);
                             }
                         }
                     }
                     Err(err) => {
-                        this.modals.message("Edit", err.to_string());
+                        this.open_failed("Edit", &request, err);
                     }
                 }
                 cx.notify();
@@ -472,7 +486,7 @@ impl McShell {
                 match viewed {
                     Ok(viewed) => this.edit_stage_one(request, object, viewed, replica, sent, window, cx),
                     Err(err) => {
-                        this.modals.message("Edit", err.to_string());
+                        this.open_failed("Edit", &request, err);
                     }
                 }
                 cx.notify();
@@ -568,7 +582,7 @@ impl McShell {
                         }
                         Err(err) => {
                             drop(replica);
-                            this.modals.message("Edit", err.to_string());
+                            this.open_failed("Edit", &request, err);
                             cx.notify();
                         }
                     })
@@ -611,14 +625,19 @@ impl McShell {
                 this.bind_entry(id, key, cx);
             }
             this.opened(id, then, reply, window, cx);
-            if let Some(built) = first.placed() {
+            let (built, task) = first.placed();
+            if let Some(stage) = this.file_by_id_mut(id).and_then(FileScreen::stage_mut) {
+                stage.second = task;
+            }
+            if let Some(built) = built {
                 this.stage_ready(built, token, window, cx);
             }
             Some(id)
         });
         let landing = aim.map(|aim| Rc::new(RefCell::new(Some(super::window::Landing::fresh(aim)))));
         self.open_window(path, text, probe, pos, Some(caret), place_fn, landing, window, cx);
-        self.edit_stage_two(replica, token, opening, watch, window, cx);
+        let task = self.edit_stage_two(replica, token, opening.clone(), watch, window, cx);
+        *opening.task.borrow_mut() = Some(task);
     }
 
     /// Другий етап відмовив раніше, ніж перший став на екран (OP-1.2):
@@ -628,7 +647,7 @@ impl McShell {
         if matches!(err.downcast_ref::<mc_vfs::VfsError>(), Some(mc_vfs::VfsError::TooLarge(_))) {
             self.ask_too_large(request, cx);
         } else {
-            self.modals.message("Edit", format!("{err}"));
+            self.open_failed("Edit", &request, err);
         }
         cx.notify();
     }
@@ -640,17 +659,23 @@ impl McShell {
         self.attach_doc(screen, path, |editor| Doc::Stage { editor, win, stage: Box::new(EditStage::new(token)) }, editor, window, cx)
     }
 
-    /// Другий етап: репліка поза екраном (FO-7.4). Готова — чекає дії людини,
-    /// а з чергою правок стає на місце одразу.
     /// Другий етап для першого, що вже на екрані (F4 з вікна переглядача).
     pub(super) fn edit_stage_two_placed(&mut self, replica: gpui::Task<anyhow::Result<LoadedDoc>>, token: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit_stage_two(replica, token, Opening(Rc::new(RefCell::new(Second::Placed))), None, window, cx);
+        let opening = Opening { second: Rc::new(RefCell::new(Second::Placed)), ..Default::default() };
+        let task = self.edit_stage_two(replica, token, opening, None, window, cx);
+        if let Some(stage) = self.screen_of_stage(token).and_then(|id| self.file_by_id_mut(id)).and_then(FileScreen::stage_mut) {
+            stage.second = Some(task);
+        }
     }
 
-    fn edit_stage_two(&mut self, replica: gpui::Task<anyhow::Result<LoadedDoc>>, token: u64, opening: Opening, watch: Option<crate::open::TypeaheadWatch>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Другий етап: репліка поза екраном (FO-7.4). Готова — чекає дії людини,
+    /// а з чергою правок стає на місце одразу. Задача — викликачеві: живе
+    /// вона стільки, скільки відкриття чи його екран.
+    #[must_use = "кинута задача скасовує другий етап"]
+    fn edit_stage_two(&mut self, replica: gpui::Task<anyhow::Result<LoadedDoc>>, token: u64, opening: Opening, watch: Option<crate::open::TypeaheadWatch>, window: &mut Window, cx: &mut Context<Self>) -> gpui::Task<()> {
         // Відкриття кинуте (Esc до постановки, перший етап не став) — репліка
         // не будується й не переноситься (OP-2.1, R-66).
-        let dropped = move |opening: &Opening| match &*opening.0.borrow() {
+        let dropped = move |opening: &Opening| match &*opening.second.borrow() {
             Second::Gone => true,
             Second::Waiting => watch.as_ref().is_some_and(crate::open::TypeaheadWatch::cancelled),
             _ => false,
@@ -665,7 +690,7 @@ impl McShell {
                     Ok(loaded) => loaded,
                     // Перший етап ще не став — відмова чекає його (OP-1.2).
                     Err(err) => {
-                        let mut state = opening.0.borrow_mut();
+                        let mut state = opening.second.borrow_mut();
                         if matches!(*state, Second::Waiting) {
                             *state = Second::Failed(err);
                         } else {
@@ -688,7 +713,7 @@ impl McShell {
                 return;
             }
             // Перший етап ще не став — готова репліка чекає його (OP-1.1).
-            let mut state = opening.0.borrow_mut();
+            let mut state = opening.second.borrow_mut();
             if matches!(*state, Second::Waiting) {
                 *state = Second::Ready(built);
                 return;
@@ -696,7 +721,6 @@ impl McShell {
             drop(state);
             this.update_in(cx, |this, window, cx| this.stage_ready(built, token, window, cx)).ok();
         })
-        .detach();
     }
 
     /// Репліка готова. Екрана її етапу вже нема (закрили до готовності) —
@@ -717,10 +741,9 @@ impl McShell {
     /// закриває. Завеликий файл — питання з позицією екрана, як у
     /// `editor_loading` (FS-5.1).
     fn stage_failed(&mut self, token: u64, err: anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.screen_of_stage(token) else {
-            self.modals.message("Edit", format!("{err}"));
-            return;
-        };
+        // Екран закрито — відмова відкриття, якого ніхто не чекає: слова про
+        // неї не показувати, вона каже про закритий пункт, а не про файл.
+        let Some(id) = self.screen_of_stage(token) else { return };
         let too_large = matches!(err.downcast_ref::<mc_vfs::VfsError>(), Some(mc_vfs::VfsError::TooLarge(_)));
         let lost = self.file_by_id(id).is_some_and(FileScreen::stage_edits);
         // Позиція, яку людина бачила, — питанню (SB-4.1).
@@ -750,7 +773,7 @@ impl McShell {
             // питання, а не закритий (SB-4.1).
             let key = (too_large && !lost).then(|| self.file_by_id_mut(id).and_then(FileScreen::take_entry)).flatten();
             request.claim = key.map(|key| EntryClaim { entry: key.number(), key: Some(key), fresh: true });
-            let next = self.file_by_id_mut(id).and_then(FileScreen::take_close);
+            let next = self.file_by_id_mut(id).map(FileScreen::take_close).unwrap_or_default();
             self.answer_close_file(id, 1, next, window, cx);
         }
         if too_large && !lost {
@@ -867,7 +890,7 @@ impl McShell {
     /// «Save before close?» екрана з чергою першого етапу (FS-3.4): крок
     /// закриття — той самий, що в зміненого редактора; закритий екран покаже
     /// `next` (FileNext).
-    pub(crate) fn stage_close_question(&mut self, id: u64, next: Option<mc_vfs::VfsPath>, cx: &Context<Self>) -> Box<dyn crate::dialog::Dialog> {
+    pub(crate) fn stage_close_question(&mut self, id: u64, next: AfterClose, cx: &Context<Self>) -> Box<dyn crate::dialog::Dialog> {
         if let Some(stage) = self.file_by_id_mut(id).and_then(FileScreen::stage_mut) {
             stage.asking = true;
         }
@@ -881,7 +904,7 @@ impl McShell {
 
     /// «Yes» — чекати репліку із заглушкою, виконати чергу, записати й
     /// закрити; «No» — кинути чергу й закрити; «Cancel» — лишитися.
-    fn answer_stage_close(&mut self, id: u64, answer: usize, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
+    fn answer_stage_close(&mut self, id: u64, answer: usize, next: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(stage) = self.file_by_id_mut(id).and_then(FileScreen::stage_mut) {
             stage.asking = false;
         }
@@ -1141,7 +1164,7 @@ impl McShell {
                     // «Yes» на закриття з чергою: черга вже в репліці — запис і
                     // закриття, як «Yes» редактора.
                     if closing.is_some() {
-                        this.update(cx, |this, cx| this.answer_close_file(id, 0, None, window, cx)).ok();
+                        this.update(cx, |this, cx| this.answer_close_file(id, 0, AfterClose::Nothing, window, cx)).ok();
                     }
                     for key in held {
                         crate::keypress::resend(key, window, cx);
@@ -1169,7 +1192,7 @@ impl McShell {
         self.window_base(id, cx);
         let wrap = self.conf.config().editor.wrap;
         let (width, rows) = (window.viewport_size().width, self.file_rows(window));
-        cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let Ok(LoadedDoc { loaded, mirror, opened, events }) = load.await else { return };
             let Ok((state, wait)) = this.update_in(cx, |this, window, cx| {
                 let mut state = mc_editor::McEditor::open_loaded(loaded, window, cx);
@@ -1190,8 +1213,10 @@ impl McShell {
                 }
             })
             .ok();
-        })
-        .detach();
+        });
+        if let Some(FileView::Window { win, .. }) = self.file_by_id_mut(id).and_then(FileScreen::view_mut) {
+            win.loading_full(task);
+        }
     }
 
     /// Перше F3 після F4 на великому буфері (FO-8.2): вікно файла над текстом

@@ -67,6 +67,7 @@ editor.conf [Display] syntax_highlighting
 editor.conf [Display] line_numbers
 editor.conf [Display] full_file_name
 editor.conf [Tabs] fake_half_tabs
+editor.conf [Tabs] tab_spacing
 editor.conf [Other options] word_wrap_line_length
 editor.conf [Other options] fallback_codepage
 editor.conf [Other options] filesize_threshold
@@ -111,3 +112,4 @@ editor.conf [Save mode] backup_extension
 layout.conf [Other options] window_title
 panels.conf [Main] auto_save_panels
 shell.conf [Runner] terminal_programs
+editor.conf [Code index] reindex_after

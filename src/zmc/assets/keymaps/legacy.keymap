@@ -239,6 +239,8 @@ JumpForward = Alt-+
 # використання, тип, реалізації й символи — нашого.
 Find = Alt-Enter
 FindUsages = Alt-Sht-Enter
+# Перейменувати символ у проєкті; у панелях та сама клавіша перейменовує файл.
+RenameSymbol = Sht-F6
 TypeInfo = Alt-h
 FindImplementations = Alt-I
 FindSymbol = Alt-f
@@ -382,6 +384,8 @@ FilePrev = Ctl-b
 JumpBack = Alt--
 JumpForward = Alt-+
 History = Alt-E
+# Перечитати файл; у MC Ctl-l перемальовує екран.
+Refresh = Ctl-l
 Reindex = Alt-R
 # Пошук символу в проєкті lscode — і з перегляду (SPEC lscode LC-5.4).
 FindSymbol = Alt-f
@@ -408,6 +412,42 @@ Shell = Ctl-o
 ClipboardCopy = Ctl-Ins; Ctl-c
 ClipboardCut = Sht-Del
 ClipboardPaste = Ctl-V
+
+# Списки, що вміють більше, ніж вибрати рядок: команди над рядком, розділ на список.
+[projects]
+Edit = F4
+Delete = F8; Del
+
+[chats]
+Search = F7
+Delete = F8; Del
+RemoveScreenshots = F9
+
+[sessions]
+Delete = F8; Del
+
+[extensions]
+Delete = F8; Del
+
+# Клавіші списку MC ([listbox]): забути файл, забути всі.
+[filehistory]
+View = F3
+Edit = F4
+Delete = Del; d
+Clear = Sht-Del; D
+
+# Список Shells, Runs і Run screens: Del закриває Shell чи Runs.
+[shellscreens]
+Delete = Del
+
+# Місця, де перейменувати символ: зняти чи поставити позначку, усі навпаки.
+# Space — теж позначка (DialogToggle).
+[rename]
+Mark = Ins
+SelectInvert = Num*; Alt-*
+
+[hotlist]
+Delete = Del
 
 [quicksearch]
 Search = Ctl-s
@@ -489,6 +529,10 @@ PromptLeft = Left
 PromptRight = Right
 PromptHome = Home
 PromptEnd = End
+# Лише в тексті з переводами рядка: між рядками; з крайнього клавіша йде далі —
+# історії чи панелі.
+PromptUp = Up
+PromptDown = Down
 # Вільний Shell гортається PgUp і PgDn без Sht (B-188); під Panels і в
 # Runs клавіша йде їм.
 PromptPageUp = PgUp

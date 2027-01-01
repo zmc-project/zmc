@@ -22,6 +22,7 @@ mod session_view;
 mod palette;
 mod gate;
 mod prompt;
+mod promptrows;
 mod modal;
 // Меню й модалки — частини шару вводу: їхній сирий стан видно лише в ньому
 // (codeReview261018 R-51).
@@ -140,6 +141,7 @@ mod runs;
 mod shells;
 mod shelllayer;
 mod strip;
+mod termselect;
 mod runscroll;
 mod scrolling;
 mod keypress;
@@ -148,6 +150,7 @@ mod runs_screen;
 mod viewerlink;
 mod doclink;
 mod keyhints;
+mod sameword;
 
 use gpui::AppContext as _;
 use gpui::prelude::FluentBuilder as _;
@@ -248,6 +251,10 @@ actions!(
         ChownSetGroups,
         /// Chown: застосувати тільки власника до всіх позначених.
         ChownSetUsers,
+        /// Історія файлів: забути всі (`CK_Clear` списку, `listbox.c:322`).
+        Clear,
+        /// Діалог chats: прибрати старі знімки екрана з chat (CS-5.7).
+        RemoveScreenshots,
         /// Результати пошуку: знову відкрити діалог пошуку (`Again`).
         FindAgain,
         /// Результати пошуку: призупинити або продовжити (`Suspend`).
@@ -318,7 +325,8 @@ actions!(
         BlockMarkLine,
         BlockMarkAll,
         BlockUnmark,
-        /// Ctl-l: перемалювати (`CK_Refresh`).
+        /// Ctl-l: у переглядачі — перечитати файл, деінде — перемалювати
+        /// (`CK_Refresh`).
         Refresh,
         /// Пошук і заміна редактора: F7, Sht-F7, F4, Sht-F4.
         EditorSearch,
@@ -517,6 +525,8 @@ actions!(
         /// lscode (bigjob lscode): реалізації, символи, доповнення, опис і
         /// індексація проєкту.
         LspImplementations,
+        /// Перейменувати символ під курсором у проєкті (LC-5.9).
+        LspRename,
         LspFindSymbol,
         LspFileSymbols,
         LspComplete,
@@ -644,6 +654,10 @@ actions!(
         PromptRight,
         PromptHome,
         PromptEnd,
+        /// ↑, ↓ у тексті Prompt із переводами рядка: курсор рядком екрана; на
+        /// крайньому — відмова, і клавіша йде історії чи панелі (SH-7.13).
+        PromptUp,
+        PromptDown,
         /// Історія команд списком.
         CommandHistory,
         /// Про програму.
@@ -863,6 +877,7 @@ pub struct McShell {
     drag_paint: Option<bool>,
     /// Оверлей підказок клавіш на Ctl-Alt (B-002, KH-1).
     key_hints: crate::keyhints::KeyHints,
+    same_word: crate::sameword::SameWord,
     /// Клавіші, набрані, поки каталог читається у фоні.
     typeahead: std::rc::Rc<std::cell::RefCell<crate::panelload::Typeahead>>,
     /// Старт вікна, поки перший Shell не відкрився (SL-5.8b): з цієї миті.
@@ -1042,6 +1057,7 @@ impl McShell {
             this: gpui::WeakEntity::new_invalid(),
             drag_paint: None,
             key_hints,
+            same_word: Default::default(),
             typeahead: Default::default(),
             startup_shell: Some(std::time::Instant::now()),
             shown_chat: None,
@@ -1144,6 +1160,7 @@ impl McShell {
             if !window.is_window_active() {
                 keypress::release();
                 this.key_hints_hide(cx);
+                this.same_word_hide(cx);
             }
             cx.notify();
         })
@@ -1189,7 +1206,11 @@ impl McShell {
             }
             // Будь-яка клавіша прибирає оверлей і відлік, і та, що її забере
             // прив'язка (KH-1.2, SPEC key-place KP-6.1).
-            weak.update(cx, |this, cx| this.key_hints_hide(cx)).ok();
+            weak.update(cx, |this, cx| {
+                this.key_hints_hide(cx);
+                this.same_word_hide(cx);
+            })
+            .ok();
             // Тимчасове виділення знімає будь-яка клавіша (I-4.17b, MK-3.1), і
             // та, що її забере прив'язка.
             weak.update(cx, |this, cx| this.selection_key(&event.keystroke, cx)).ok();
@@ -1397,6 +1418,8 @@ impl McShell {
         actions.add(crate::dialog::dialog_only::<ChownSetUsers>);
         actions.add(crate::dialog::dialog_only::<FindAgain>);
         actions.add(crate::dialog::dialog_only::<FindSuspend>);
+        actions.add(crate::dialog::dialog_only::<Clear>);
+        actions.add(crate::dialog::dialog_only::<RemoveScreenshots>);
         actions.add(Self::half_page_down);
         actions.add(Self::half_page_up);
         actions.add(crate::dialog::dialog_only::<OpSkip>);
@@ -1434,6 +1457,7 @@ impl McShell {
         actions.add(Self::lsp_usages);
         actions.add(Self::lsp_hover);
         actions.add(Self::lsp_implementations);
+        actions.add(Self::lsp_rename);
         actions.add(Self::lsp_find_symbol);
         actions.add(Self::lsp_file_symbols);
         actions.add(Self::lsp_complete);
@@ -1482,6 +1506,8 @@ impl McShell {
         actions.add(|this, _: &PromptRight, window, cx| this.prompt_motion("right", window, cx));
         actions.add(|this, _: &PromptHome, window, cx| this.prompt_motion("home", window, cx));
         actions.add(|this, _: &PromptEnd, window, cx| this.prompt_motion("end", window, cx));
+        actions.add(|this, _: &PromptUp, _, cx| this.prompt_step(false, cx));
+        actions.add(|this, _: &PromptDown, _, cx| this.prompt_step(true, cx));
         actions.add(Self::edit);
         actions.add(Self::compare_files);
         actions.add(crate::dialog::dialog_only::<HunkNext>);
@@ -1524,7 +1550,7 @@ impl McShell {
         actions.add(Self::block_mark_line);
         actions.add(Self::block_mark_all);
         actions.add(Self::block_unmark);
-        actions.add(|_, _: &Refresh, _, cx| cx.notify());
+        actions.add(Self::refresh);
         actions.add(Self::editor_search);
         actions.add(Self::editor_search_continue);
         actions.add(Self::editor_replace);
@@ -1691,13 +1717,17 @@ impl Render for McShell {
                 }
                 keypress::modifiers(event.modifiers);
                 this.key_hints_modifiers(&event.modifiers, window, cx);
+                this.same_word_modifiers(&event.modifiers, window, cx);
             }))
             // Оверлей і тимчасове виділення прибирає гачок клавіш вікна
             // (`attach_window`, KP-6.1, I-4.17b).
             .on_mouse_up(gpui::MouseButton::Right, cx.listener(|this, _, _, _| this.drag_paint = None))
             // Клік у паузі знімає її, як перша клавіша (ST-5.3, ST-7.4), — це
             // вирішує шар миші на відпусканні (MK-3.3): протягування паузу лишає.
-            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.key_hints_hide(cx)))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.key_hints_hide(cx);
+                this.same_word_hide(cx);
+            }))
             // Середня кнопка вставляє PRIMARY туди, де вводять (I-4.17d, MK-2.3):
             // у поле, Prompt, програму термінала. Редактор ловить її сам.
             .on_mouse_down(

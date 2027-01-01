@@ -144,20 +144,33 @@ impl CodeScreen {
 pub(crate) struct Room {
     pub code: CodeScreen,
     pub rows: usize,
+    /// Скільки рядків просить Prompt (SH-7.13); звичайний — один.
+    pub prompt: usize,
 }
 
 impl Room {
+    /// Вікно з Prompt на один рядок.
+    pub(crate) fn new(code: CodeScreen, rows: usize) -> Self {
+        Self { code, rows, prompt: 1 }
+    }
+
+    /// Рядки Prompt (SH-7.13): скільки просить, але не більше половини вікна, а
+    /// під Panels — ще й не більше, ніж лишає їхній мінімум (ST-2.4).
+    pub(crate) fn prompt_rows(self) -> usize {
+        self.prompt.min(self.rows / 2).min(self.rows.saturating_sub(self.code.min_rows())).max(1)
+    }
+
     /// Місткість strip (ST-3.5, ST-12.3): третина рядків вікна, округлена
     /// вниз, а під Panels ще й не більше, ніж лишає мінімум Panels (ST-2.4).
     pub(crate) fn capacity(self) -> usize {
         (self.rows / 3).min(self.rows.saturating_sub(self.code.min_rows()))
     }
 
-    /// Strip у спокої (ST-3.3): один рядок під Panels з Command prompt; нуль
+    /// Strip у спокої (ST-3.3): рядки Prompt під Panels з Command prompt; нуль
     /// без нього і під Viewer, Editor і Diff, а поки є питання Run, чий
     /// terminal не показано (`question`), — один рядок-повідомлення.
     pub(crate) fn rest(self, question: bool) -> usize {
-        let rest = if self.code.prompt_row() { 1 } else { usize::from(question) };
+        let rest = if self.code.prompt_row() { self.prompt_rows() } else { usize::from(question) };
         rest.min(self.rows)
     }
 }
@@ -345,6 +358,17 @@ impl ShellLayer {
         self.trail.iter().rev().find(|screen| items.contains(screen)).copied().or_else(|| items.first().copied())
     }
 
+    /// Вільний Shell, показаний останнім; не показували жодного — перший
+    /// вільний.
+    pub(crate) fn free_shell(&self) -> Option<u64> {
+        let free = |id: &u64| self.shells.get(*id).is_some_and(crate::shells::ShellView::free);
+        let seen = self.trail.iter().rev().filter_map(|screen| match screen {
+            ShellScreen::Shell(id) => Some(*id),
+            _ => None,
+        });
+        seen.chain(self.shells.ids()).find(free)
+    }
+
     /// Скільки нижніх рядків вікна в Code layer займає strip (ST-3.5): вікно
     /// бере висоту лише тут і саме нічого не вирішує (ST-2.2); згладжування
     /// росту, якщо його колись робитимуть, — теж тут (ST-3.8). Поки показу
@@ -356,14 +380,14 @@ impl ShellLayer {
     /// Висоту дає модель показу (`Display::strip_rows`); strip, що в спокої
     /// має нуль рядків, займає рядок-повідомлення, поки є питання Run, чий
     /// terminal не показано (ST-3.3).
-    pub(crate) fn strip_rows(&self, code: CodeScreen, window_rows: usize) -> usize {
-        self.display.strip_rows(self.shown(), Room { code, rows: window_rows }, self.question_notice().is_some())
+    pub(crate) fn strip_rows(&self, room: Room) -> usize {
+        self.display.strip_rows(self.shown(), room, self.question_notice().is_some())
     }
 
     /// Рядки strip у спокої (ST-3.5) — без команди й паузи, хоч би що зараз
     /// показано: від них панель рахує вікно списку (ST-2.3).
-    pub(crate) fn strip_rest_rows(&self, code: CodeScreen, window_rows: usize) -> usize {
-        Room { code, rows: window_rows }.rest(self.question_notice().is_some())
+    pub(crate) fn strip_rest_rows(&self, room: Room) -> usize {
+        room.rest(self.question_notice().is_some())
     }
 
     /// Shell закрито: прибрати з траси; Prompt він відпускає на найближчому
@@ -597,7 +621,8 @@ mod show {
         /// Замовлення висоти strip (ST-3.5): у спокої — `Room::rest`; з
         /// командою — її рядки; у паузі — рядки команди й рядок спокою під
         /// ними. Для Shell рядок спокою під Panels — його нове запрошення,
-        /// яким рядки команди кінчаються, тож окремо він не додається; для
+        /// яким рядки команди кінчаються, тож окремо він не додається — лише
+        /// рядки, на які Prompt виріс (SH-7.13); для
         /// Run — окремий рядок. Більше за місткість strip не буває: те, що не
         /// влазить, обрізається згори (ST-5.5).
         pub(crate) fn strip_rows(&self, shown: Option<ShellScreen>, room: Room, question: bool) -> usize {
@@ -608,7 +633,7 @@ mod show {
                 StripState::Command(_) => showing.fit.rows.min(room.capacity()),
                 StripState::Pause(screen) => {
                     let extra = match screen {
-                        ShellScreen::Shell(_) if room.code.prompt_row() => 0,
+                        ShellScreen::Shell(_) if room.code.prompt_row() => rest.saturating_sub(1),
                         _ => rest,
                     };
                     (showing.fit.rows + extra).min(room.capacity()).max(rest)
@@ -1059,7 +1084,7 @@ mod tests {
         use crate::navigation::code_screen_rows;
         let layer = ShellLayer::default();
         let split = |code| {
-            let strip = layer.strip_rows(code, 30);
+            let strip = layer.strip_rows(Room::new(code, 30));
             (strip, code_screen_rows(30, strip))
         };
         assert_eq!(split(PANELS), (1, 29));
@@ -1067,7 +1092,7 @@ mod tests {
         assert_eq!(split(CodeScreen::File), (0, 30));
         for rows in 0..=60 {
             for code in [PANELS, NO_PROMPT, CodeScreen::File] {
-                let strip = layer.strip_rows(code, rows);
+                let strip = layer.strip_rows(Room::new(code, rows));
                 assert_eq!(strip + code_screen_rows(rows, strip), rows, "{code:?}, вікно {rows}");
             }
         }
@@ -1083,7 +1108,7 @@ mod tests {
         use mc_config::Layout;
         use crate::navigation::PANEL_MINHEIGHT as MINHEIGHT;
         let layer = ShellLayer::default();
-        let lines = code_screen_rows(30, layer.strip_rows(PANELS, 30));
+        let lines = code_screen_rows(30, layer.strip_rows(Room::new(PANELS, 30)));
         let vertical = Layout::default();
         for side in [Side::Left, Side::Right] {
             assert_eq!(panel_rect_for(&vertical, false, side, 80, lines).3, 29);
@@ -1129,7 +1154,7 @@ mod tests {
 
     impl Win {
         fn new(code: CodeScreen, rows: usize) -> Self {
-            Self { display: Display::default(), shown: None, room: Room { code, rows }, trail: None }
+            Self { display: Display::default(), shown: None, room: Room::new(code, rows), trail: None }
         }
 
         /// Виконати перехід, як вікно: `show_shell_screen`, `hide`.
@@ -1233,7 +1258,7 @@ mod tests {
         assert_eq!((win.strip(), win.code_rows()), (5, 25));
         for rows in 0..=60 {
             for code in [PANELS, NO_PROMPT, HORIZONTAL, FILE] {
-                let room = Room { code, rows };
+                let room = Room::new(code, rows);
                 for command in 1..=room.capacity() {
                     let mut win = Win::new(code, rows);
                     win.launch(SHELL1, win.here(), lines(command));
@@ -1652,11 +1677,11 @@ mod tests {
         assert_eq!((win.display.showing(), win.strip()), (None, 1));
         let mut layer = ShellLayer::default();
         assert_eq!(layer.command_launched(SHELL1, FROM_PANELS, FROM_PANELS, false, lines(3)), Go::Strip);
-        assert_eq!((layer.input_terminal(), layer.strip_rows(PANELS, 30)), (Some(SHELL1), 3));
+        assert_eq!((layer.input_terminal(), layer.strip_rows(Room::new(PANELS, 30))), (Some(SHELL1), 3));
         layer.shell_closed(1);
-        assert_eq!((layer.input_terminal(), layer.strip_rows(PANELS, 30)), (None, 1));
+        assert_eq!((layer.input_terminal(), layer.strip_rows(Room::new(PANELS, 30))), (None, 1));
         let layer = ShellLayer::default();
-        assert_eq!((layer.showing(), layer.strip_rows(PANELS, 30)), (None, 1), "нова сесія — без показу");
+        assert_eq!((layer.showing(), layer.strip_rows(Room::new(PANELS, 30))), (None, 1), "нова сесія — без показу");
     }
 
     /// ST-10.1, ST-5.6: тихий Run показу не має; кінець з кодом 0 — нічого; з

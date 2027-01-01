@@ -790,7 +790,7 @@ impl McShell {
                         let edit = this.file().map(|file| file.mode() == crate::views::FileMode::Edit);
                         this.file_history_open(&chosen, edit, window, cx);
                     }
-                    crate::chooser::ChooserEnd::Key(key, _) => this.file_history_open(&chosen, Some(key == "f4"), window, cx),
+                    crate::chooser::ChooserEnd::Row(command, _) => this.file_history_open(&chosen, Some(command == crate::chooser::RowCommand::Edit), window, cx),
                     crate::chooser::ChooserEnd::Cancelled => {}
                 });
             },

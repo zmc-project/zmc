@@ -31,7 +31,7 @@ use text::BufferId;
 
 use crate::journal::{self, Journal};
 use crate::server::spawn_local;
-use crate::vfs_calls::blocking;
+use crate::vfs_calls::{blocking, cancellable};
 use doc::{Doc, Place, journal_format};
 use entry::{DocsHubImpl, SessionList, restore_lists};
 use registry::{Docs, drafts_opened, drafts_ready};
@@ -172,34 +172,34 @@ fn from_draft(docs: &Rc<RefCell<Docs>>, recovered: journal::Recovered) -> Option
 }
 
 /// Читає файл у новий документ; номер — `id`, а нема — новий.
+///
+/// Декодування й буфер — теж у пулі, а не тут: потік документів один на всі
+/// сесії, і великий файл спинив би в ньому всі документи й саме закриття
+/// свого екрана (FO-7.8). Кинуте майбутнє спиняє роботу між кроками.
 async fn load(docs: &Rc<RefCell<Docs>>, drafts: Drafts, path: DocPlace, fallback: Option<Charset>, id: Option<Uuid>) -> Result<Doc, VfsError> {
     let read_path = path.clone();
-    let (bytes, stamp, place) = blocking(move || {
+    let buffer_id = BufferId::new(docs.borrow_mut().next_buffer()).map_err(|err| VfsError::Io(err.to_string()))?;
+    let (place, stamp, text, format, buffer) = cancellable(move |transfer| {
         let place = Place::probe(read_path.clone());
         let (bytes, stamp) = match &read_path {
             // Файл без імені — порожній документ; запишеться в Save As.
             DocPlace::Unnamed => (Vec::new(), None),
             DocPlace::Path(other) => {
                 let stamp = stamp_of(other);
-                match mc_vfs::block_on(mc_vfs::read_all(other)) {
+                match mc_vfs::block_on(mc_vfs::read_all_under(other, transfer)) {
                     Ok(bytes) => (bytes, stamp),
                     Err(VfsError::NotFound) => (Vec::new(), None),
                     Err(err) => return Err(err),
                 }
             }
         };
-        Ok((bytes, stamp, place))
+        transfer.control.check_blocking()?;
+        let (text, format) = mc_textfile::decode(bytes, Reading::Detect(fallback.as_ref())).map_err(VfsError::Io)?.into_parts();
+        transfer.control.check_blocking()?;
+        let buffer = text::Buffer::new_normalized(ReplicaId::LOCAL, buffer_id, format.line_ending, text::Rope::from(text.as_str()));
+        Ok((place, stamp, text, format, buffer))
     })
     .await?;
-    let decoded = mc_textfile::decode(bytes, Reading::Detect(fallback.as_ref())).map_err(VfsError::Io)?;
-    let buffer_id = docs.borrow_mut().next_buffer();
-    let (text, format) = decoded.into_parts();
-    let buffer = text::Buffer::new_normalized(
-        ReplicaId::LOCAL,
-        BufferId::new(buffer_id).map_err(|err| VfsError::Io(err.to_string()))?,
-        format.line_ending,
-        text::Rope::from(text.as_str()),
-    );
     let saved = buffer.version();
     let journal = Journal::new(id.unwrap_or_else(Uuid::new_v4), path.stored(), journal_format(&format), stamp, drafts.dir(), draft_sink());
     Ok(Doc::new(place, buffer, saved, format, stamp, text, journal))

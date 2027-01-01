@@ -55,7 +55,7 @@ pub(crate) struct ShellView {
     canvas: Canvas,
     attached: bool,
     scroll: Option<crate::runscroll::RunScroll>,
-    selection: Option<mc_termview::canvas::Selection>,
+    selection: Option<crate::termselect::TermSelection>,
     /// Набране, поки Shell не приймав вводу (SL-3.8): Prompt забере, щойно
     /// стане над цим бекендом.
     typeahead: Vec<u8>,
@@ -232,12 +232,17 @@ impl ShellView {
         &mut self.scroll
     }
 
+    /// Де малювати виділене.
     pub(crate) fn selection(&self) -> Option<mc_termview::canvas::Selection> {
-        self.selection
+        self.selection.as_ref().and_then(crate::termselect::TermSelection::span)
     }
 
-    pub(crate) fn set_selection(&mut self, selection: Option<mc_termview::canvas::Selection>) {
-        self.selection = selection;
+    pub(crate) fn taken(&self) -> Option<&crate::termselect::TermSelection> {
+        self.selection.as_ref()
+    }
+
+    pub(crate) fn taken_mut(&mut self) -> &mut Option<crate::termselect::TermSelection> {
+        &mut self.selection
     }
 
     /// Набране наперед — Prompt; після цього черга порожня.
@@ -1617,26 +1622,19 @@ impl McShell {
     }
 
     /// Миша на screen Shell (SL-5): звіт програмі, якщо вона просила (без
-    /// Sht), інакше виділення, як на Run screen.
-    pub(crate) fn shell_mouse(&mut self, id: u64, position: gpui::Point<gpui::Pixels>, pressed: bool, shift: bool, cx: &mut Context<Self>) {
+    /// Sht), інакше виділення, як на Run screen. `clicks` — натиснули й котрий
+    /// це клік поспіль, `None` — відпустили.
+    pub(crate) fn shell_mouse(&mut self, id: u64, position: gpui::Point<gpui::Pixels>, clicks: Option<usize>, shift: bool, cx: &mut Context<Self>) {
         let at = self.screen_cell(position);
-        let point = self.terminal_point(crate::runscroll::Scroller::Shell(id), position);
         let Some(shell) = self.session.shell.shells.get_mut(id) else { return };
         if !shift
             && shell.scroll().is_none()
-            && let Some(bytes) = shell.canvas().mouse_report(at, 0, pressed, false)
+            && let Some(bytes) = shell.canvas().mouse_report(at, 0, clicks.is_some(), false)
         {
             shell.handle().input(&bytes);
             return;
         }
-        // Протягнуте лишається виділеним для явної команди копіювання: у
-        // PRIMARY — лише Sht-протягування, виділенням вікна (B-189).
-        if pressed {
-            shell.set_selection(point.map(|p| (p, p)));
-        } else if !shell.selection().is_some_and(|(a, b)| a != b) {
-            shell.set_selection(None);
-        }
-        cx.notify();
+        self.terminal_select(crate::runscroll::Scroller::Shell(id), position, clicks, cx);
     }
 
     /// Протягування: виділення до точки під мишею.
@@ -1651,13 +1649,7 @@ impl McShell {
             shell.handle().input(&bytes);
             return;
         }
-        let point = self.terminal_point(crate::runscroll::Scroller::Shell(id), position);
-        if let Some(shell) = self.session.shell.shells.get_mut(id)
-            && let (Some((start, _)), Some(point)) = (shell.selection(), point)
-        {
-            shell.set_selection(Some((start, point)));
-            cx.notify();
-        }
+        self.terminal_select_to(crate::runscroll::Scroller::Shell(id), position, cx);
     }
 }
 

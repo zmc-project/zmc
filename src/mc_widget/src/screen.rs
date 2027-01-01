@@ -63,6 +63,9 @@ pub struct Grid {
     /// Чиє протягування без Sht у клітинці (B-189, I-4.17e). Заливка поверх
     /// (діалог) знімає.
     own: Vec<DragOwner>,
+    /// Номер власного бокса клітинки (`record_box`); 0 — бокс лише за лініями.
+    /// Заливка поверх знімає.
+    boxes: Vec<u16>,
 }
 
 /// Чиє протягування без Sht у клітинці.
@@ -79,6 +82,10 @@ pub enum DragOwner {
     /// Prompt) і міткою: жест розпізнає вікно, клік — на відпусканні,
     /// протягування — виділення елемента від точки до точки.
     Select(u64),
+    /// Вікна, але клік тут має свою дію (запис панелі, кнопка рамки,
+    /// заголовок колонки): протягування — виділення вікна, а подвійний клік —
+    /// елемента, слова він не бере (I-4.17f).
+    Click,
 }
 
 impl Grid {
@@ -90,6 +97,7 @@ impl Grid {
             colors: vec![None; cols * rows],
             tails: vec![None; cols * rows],
             own: vec![DragOwner::Window; cols * rows],
+            boxes: vec![0; cols * rows],
         }
     }
 
@@ -116,6 +124,14 @@ impl Grid {
         for row in top.max(0)..=bottom.min(self.rows as isize - 1) {
             for col in left.max(0)..=right.min(self.cols as isize - 1) {
                 self.own[row as usize * self.cols + col as usize] = own;
+            }
+        }
+    }
+
+    fn set_box(&mut self, top: isize, left: isize, bottom: isize, right: isize, number: u16) {
+        for row in top.max(0)..=bottom.min(self.rows as isize - 1) {
+            for col in left.max(0)..=right.min(self.cols as isize - 1) {
+                self.boxes[row as usize * self.cols + col as usize] = number;
             }
         }
     }
@@ -242,6 +258,7 @@ impl Grid {
 
     pub fn clear(&mut self, top: isize, left: isize, bottom: isize, right: isize, colors: Option<Colors>) {
         self.set_own(top, left, bottom, right, DragOwner::Window);
+        self.set_box(top, left, bottom, right, 0);
         for row in top..=bottom {
             for col in left..=right {
                 self.set(row, col, Cell::Blank);
@@ -250,25 +267,29 @@ impl Grid {
         }
     }
 
-    /// Бокс, у якому лежить клітинка: до найближчих ліній з чотирьох боків.
-    /// Для клітинки, що сама є лінією, боксу нема.
+    /// Бокс, у якому лежить клітинка: до найближчих ліній з чотирьох боків або
+    /// до межі власного бокса (`record_box`), її чи сусіднього: рядок стану
+    /// ліній під собою не має, а виділення з нього не виходить. Для клітинки,
+    /// що сама є лінією, боксу нема.
     pub fn box_at(&self, row: usize, col: usize) -> Option<CellRect> {
         if row >= self.rows || col >= self.cols || matches!(self.get(row, col), Cell::Line(_)) {
             return None;
         }
+        let number = self.boxes[row * self.cols + col];
+        let other = |row: usize, col: usize| self.boxes[row * self.cols + col] != number;
         let left = (0..col)
             .rev()
-            .find(|&c| self.get(row, c).is_vertical_line())
+            .find(|&c| self.get(row, c).is_vertical_line() || other(row, c))
             .map_or(0, |c| c + 1);
         let right = (col + 1..self.cols)
-            .find(|&c| self.get(row, c).is_vertical_line())
+            .find(|&c| self.get(row, c).is_vertical_line() || other(row, c))
             .map_or(self.cols - 1, |c| c - 1);
         let top = (0..row)
             .rev()
-            .find(|&r| self.get(r, col).is_horizontal_line())
+            .find(|&r| self.get(r, col).is_horizontal_line() || other(r, col))
             .map_or(0, |r| r + 1);
         let bottom = (row + 1..self.rows)
-            .find(|&r| self.get(r, col).is_horizontal_line())
+            .find(|&r| self.get(r, col).is_horizontal_line() || other(r, col))
             .map_or(self.rows - 1, |r| r - 1);
         Some(CellRect {
             top,
@@ -390,6 +411,8 @@ enum Op {
     Cells(Bounds<Pixels>, Vec<RecordedCell>, Colors),
     /// Елемент із власним протягуванням без Sht (`Grid::drag_owner`).
     Own(Bounds<Pixels>, DragOwner),
+    /// Власний бокс виділення (`Grid::box_at`).
+    Box(Bounds<Pixels>),
 }
 
 /// Клітинка термінала для сітки: рядок і колонка від кута елемента.
@@ -453,16 +476,23 @@ impl ScreenRecorder {
         (y - self.origin.y) / self.line_height
     }
 
-    fn fill(&self, grid: &mut Grid, b: &Bounds<Pixels>, colors: Option<Colors>) {
+    /// Клітинки під межами елемента: верх, лівий край, низ, правий край (включно).
+    fn cells_of(&self, b: &Bounds<Pixels>) -> (isize, isize, isize, isize) {
         let left = self.col_of(b.origin.x).round() as isize;
         let right = self.col_of(b.origin.x + b.size.width).round() as isize - 1;
         let top = self.row_of(b.origin.y).round() as isize;
         let bottom = self.row_of(b.origin.y + b.size.height).round() as isize - 1;
+        (top, left, bottom, right)
+    }
+
+    fn fill(&self, grid: &mut Grid, b: &Bounds<Pixels>, colors: Option<Colors>) {
+        let (top, left, bottom, right) = self.cells_of(b);
         grid.clear(top, left, bottom, right, colors);
     }
 
     fn build(&mut self) {
         let mut grid = Grid::new(self.cols, self.rows);
+        let mut boxes = 0;
         // Півпікселя всередину, щоб край штриха на межі клітинок не зачепив
         // сусідню.
         let inset = gpui::px(0.5);
@@ -497,11 +527,13 @@ impl ScreenRecorder {
                     }
                 }
                 Op::Own(b, owner) => {
-                    let left = self.col_of(b.origin.x).round() as isize;
-                    let right = self.col_of(b.origin.x + b.size.width).round() as isize - 1;
-                    let top = self.row_of(b.origin.y).round() as isize;
-                    let bottom = self.row_of(b.origin.y + b.size.height).round() as isize - 1;
+                    let (top, left, bottom, right) = self.cells_of(b);
                     grid.set_own(top, left, bottom, right, *owner);
+                }
+                Op::Box(b) => {
+                    boxes += 1;
+                    let (top, left, bottom, right) = self.cells_of(b);
+                    grid.set_box(top, left, bottom, right, boxes);
                 }
                 Op::Cells(b, cells, colors) => {
                     self.fill(&mut grid, b, Some(*colors));
@@ -603,6 +635,23 @@ pub fn record_drag_select(tag: u64) -> impl IntoElement {
 /// не жест чи виділення елемента під накладкою.
 pub fn record_window_drag() -> impl IntoElement {
     record_owner(DragOwner::Window)
+}
+
+/// Супутник елемента, чий клік має свою дію (I-4.17f): подвійний клік тут — його,
+/// а не виділення слова.
+pub fn record_click() -> impl IntoElement {
+    record_owner(DragOwner::Click)
+}
+
+/// Супутник елемента, що сам собі бокс виділення, хоч ліній навколо нього нема
+/// (рядок стану, I-4.17). Ставиться після записів тексту елемента: його заливка
+/// знімає позначку.
+pub fn record_box() -> impl IntoElement {
+    canvas(|bounds, _: &mut Window, cx: &mut App| push(cx, Op::Box(bounds)), |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }
 
 fn record_owner(owner: DragOwner) -> impl IntoElement {
@@ -746,6 +795,21 @@ mod tests {
             })
         );
         assert_eq!(g.box_at(0, 1), None);
+    }
+
+    /// I-4.17: рядок стану — бокс сам собою, і текст під ним до нього не заходить;
+    /// заливка поверх (діалог) знімає.
+    #[test]
+    fn власний_бокс_без_ліній() {
+        let mut g = Grid::new(8, 4);
+        g.set_box(0, 0, 0, 7, 1);
+        assert_eq!(g.box_at(0, 3), Some(CellRect { top: 0, left: 0, bottom: 0, right: 7 }));
+        assert_eq!(g.box_at(2, 3), Some(CellRect { top: 1, left: 0, bottom: 3, right: 7 }));
+        // Два рядки стану поруч (порівняння файлів) — два бокси.
+        g.set_box(0, 4, 0, 7, 2);
+        assert_eq!(g.box_at(0, 1), Some(CellRect { top: 0, left: 0, bottom: 0, right: 3 }));
+        g.clear(0, 0, 3, 7, None);
+        assert_eq!(g.box_at(0, 3), Some(CellRect { top: 0, left: 0, bottom: 3, right: 7 }));
     }
 
     #[test]

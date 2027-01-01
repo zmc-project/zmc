@@ -466,7 +466,7 @@ impl McShell {
 
     /// Картинка — байтами з Opsbox (P-6.2).
     #[allow(clippy::too_many_arguments)]
-    fn open_image(&mut self, _path: VfsPath, file: ViewFile, probe: mc_session::Probe, format: gpui::ImageFormat, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_image(&mut self, _path: VfsPath, file: ViewFile, probe: mc_session::Probe, format: gpui::ImageFormat, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let bytes = Self::file_bytes(&file, &probe);
         cx.spawn_in(window, async move |this, cx| {
             let bytes = bytes.await;
@@ -915,7 +915,7 @@ impl McShell {
 
 /// Файл пункту для перегляду з відповіддю `Entry.view` (знімок буфера, його
 /// сторінка); без пункту — файл з диска за шляхом.
-async fn open_entry_viewed(viewed: Option<Found<ViewFile, mc_session::document::Viewed>>, host: mc_session::Session, path: VfsPath) -> mc_vfs::VfsResult<(ViewFile, mc_session::document::Viewed)> {
+pub(super) async fn open_entry_viewed(viewed: Option<Found<ViewFile, mc_session::document::Viewed>>, host: mc_session::Session, path: VfsPath) -> mc_vfs::VfsResult<(ViewFile, mc_session::document::Viewed)> {
     match viewed {
         Some(Found { object, reply }) => reply.await.map(|viewed| (object, viewed)),
         None => open_file(host, path).await.map(|(file, probe)| (file, mc_session::document::Viewed { probe, pos: None, buffered: false, modified: false, codepage: String::new() })),

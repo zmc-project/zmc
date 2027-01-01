@@ -428,12 +428,15 @@ impl McShell {
         // Валіза вікна стає поточною; точка повернення, що чекала, — лише
         // новій сесії (WB-1.2).
         let restore = self.binding.start();
+        // Проєкт — лише новій сесії: у підхопленої своя точка повернення, і
+        // вибрала її людина вже після проєкту.
+        let picked = self.link.take_pending_project().filter(|_| matches!(start, Start::Opened { .. }));
         match start {
             Start::Opened { dirs } => {
                 if let Some(carried) = self.link.take_pending_dirs() {
                     let home = VfsPath::Local(self.host_facts().home().unwrap_or_else(|| "/".into()));
                     for (side, dir) in [Side::Left, Side::Right].into_iter().zip(carried) {
-                        self.load_nearest(side, dir.unwrap_or_else(|| home.clone()), None, cx);
+                        self.navigate(side, crate::panelload::Nav::Place(dir.unwrap_or_else(|| home.clone())), cx);
                     }
                 } else if let Some(point) = restore {
                     self.restore_point(point, cx);
@@ -456,6 +459,10 @@ impl McShell {
                     self.show_return_screen(&screen, cx);
                 }
             }
+        }
+        // Після точки повернення: вона ставить свій проєкт і каталоги.
+        if let Some(crate::link::ProjectPick { name, chats }) = picked {
+            self.with_window(move |this, window, cx| this.project_chosen(name, chats, window, cx), cx);
         }
         self.send_valise(cx);
     }
@@ -847,7 +854,7 @@ impl McShell {
             list.sort.exec_first = panel.exec_first.unwrap_or(typical.exec_first);
             let dir = VfsPath::parse_stored(panel.dir.as_str()).unwrap_or_else(|| list.cwd.clone());
             let select = (!panel.current.is_empty()).then(|| mc_vfs::name::to_path(&panel.current).into_os_string());
-            self.load_nearest(side, dir, select, cx);
+            self.navigate_selecting(side, crate::panelload::Nav::Place(dir), select, cx);
         }
         self.active = if point.right_active { Side::Right } else { Side::Left };
         // Активна — панель зі списком, як після меню (R-74).
@@ -894,60 +901,6 @@ impl McShell {
             }
             _ => {}
         }
-    }
-
-    /// Панель — у `dir`, а якщо його на хості табору нема, — у найближчий
-    /// наявний вище, з кореня — у домашній каталог (P-10.3).
-    pub(crate) fn load_nearest(&mut self, side: Side, dir: VfsPath, select: Option<std::ffi::OsString>, cx: &mut Context<Self>) {
-        let Some(host) = self.quiet() else {
-            self.load_and_select(side, dir, select, cx);
-            return;
-        };
-        let panel = self.nav_target(side);
-        cx.spawn(async move |this, cx| {
-            // Вгору — лише коли каталогу нема (P-10.3). Сервер, що питає
-            // пароль чи недосяжний (`Connect`), — той самий шлях звичайним
-            // завантаженням: воно дасть питання чи діалог з'єднання (P-5.4),
-            // а не мовчазну домівку (R-87).
-            let mut candidate = Some(dir.clone());
-            let mut found = None;
-            let mut connect = false;
-            while let Some(path) = candidate {
-                match host.files().metadata(&path, true).await {
-                    Ok(meta) if meta.is_dir() => {
-                        found = Some(path);
-                        break;
-                    }
-                    Err(mc_vfs::VfsError::Connect(_) | mc_vfs::VfsError::ConnectAsks) => {
-                        connect = true;
-                        break;
-                    }
-                    _ => {}
-                }
-                candidate = path.parent();
-            }
-            this.update(cx, |this, cx| {
-                // Людина вже повела панель далі — не перекидати її назад.
-                if !this.still(&panel) {
-                    return;
-                }
-                if connect {
-                    this.load_and_select(side, dir, select, cx);
-                    return;
-                }
-                let exact = found.as_ref() == Some(&dir);
-                // Підйом дійшов до кореня хоста табору — не корінь, а домівка
-                // (P-10.3, R-107): `/` є завжди, і без цього гілка домівки
-                // була б недосяжна.
-                let found = found.filter(|path| exact || !matches!(path, VfsPath::Local(local) if local.parent().is_none()));
-                let target = found
-                    .or_else(|| this.host_facts().home().map(VfsPath::Local))
-                    .unwrap_or_else(|| VfsPath::Local("/".into()));
-                this.load_and_select(side, target, if exact { select } else { None }, cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 }
 

@@ -12,7 +12,9 @@ const TITLE: &str = "Code index";
 const DESCRIPTION: &str = ".lscode.json";
 /// Промпт для агента, який lscode ставить поруч із собою.
 const PROMPT: &str = "/usr/share/lscode/prompt.md";
-const INSTALL: &str = "sudo apt install lscode";
+/// Адреса, а не `apt install`: у репозиторіях Debian lscode нема, і хто взяв ZMC
+/// з GitHub, того пакета не знайде.
+const INSTALL: &str = "https://github.com/zmc-project/lscode/releases";
 /// Рядків помилки останньої індексації, що видно в діалозі.
 const ERROR_ROWS: usize = 6;
 

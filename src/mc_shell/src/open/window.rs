@@ -363,12 +363,47 @@ pub(crate) struct FileWin {
     /// У той бік шматок не декодується сторінкою вікна: росту нема (FO-2.5).
     stuck_up: bool,
     stuck_down: bool,
+    /// Повний вигляд, що вантажиться на місце вікна (FO-8.3): зникло вікно —
+    /// кинуто й завантаження (FO-7.8).
+    full: Option<gpui::Task<()>>,
 }
 
 impl FileWin {
+    /// Текст вікна — зі старого файла (PT-6.24): нове вікно зміряє все наново;
+    /// файл тепер `size` байтів.
+    fn outdate(&mut self, size: u64) {
+        self.size = size;
+        self.stale = true;
+        self.base = None;
+        self.lines = None;
+        self.asking_base = None;
+        self.asking_lines = None;
+        self.stuck_up = false;
+        self.stuck_down = false;
+    }
+
+    /// Файл вікна відкрито наново (Refresh).
+    pub(super) fn reread(&mut self, text: WinText, size: u64) {
+        self.text = text;
+        self.unreadable = false;
+        self.outdate(size);
+    }
+
+    /// Верх показаного як рядок файла (з одиниці) й байт у ньому — місце, що
+    /// переживає перечитування. Номер рядка ще не порахований — `None`.
+    pub(super) fn line_at(&self, row: u32, col: usize) -> Option<(u64, u64)> {
+        let line = self.base? + u64::from(row) + 1;
+        Some((line, (self.cut_of(row).1 + col) as u64))
+    }
+
     /// Номер вікна (FQ-3.3, SB-2.7).
     pub(crate) fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Завантаження повного вигляду — вікну, замість якого він стане.
+    pub(super) fn loading_full(&mut self, task: gpui::Task<()>) {
+        self.full = Some(task);
     }
 
     /// Вікно сховано разом зі своїм виглядом (SB-2.2): його запити кидаються,
@@ -794,6 +829,7 @@ impl McShell {
                     undecodable: false,
                     asking_base: None,
                     asking_lines: None,
+                    full: None,
                     growing: false,
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
                     jump: None,
@@ -1211,7 +1247,14 @@ impl McShell {
             win.selection = Some(selection);
             self.window_selection_apply(id, cx);
         }
+        // Нове вікно замість вікна, яке людина вже бачила з номерами рядків
+        // (Refresh, повернення з HEX), — теж із ними.
+        let counted = jumped && matches!(aim, Aim::Top(_) | Aim::Edge { .. });
         self.aim_screen(id, aim, jumped, window, cx);
+        if counted {
+            self.window_base(id, cx);
+            self.window_lines(id, cx);
+        }
         if let Some(request) = after {
             self.open_edit_now(request, window, cx);
         }
@@ -1475,18 +1518,22 @@ impl McShell {
         let Some((found, probe)) = refound else { return false };
         let Some(win) = self.file_by_id_mut(id).and_then(FileScreen::win_mut) else { return true };
         win.text.refound(found);
-        win.size = probe.size;
-        win.stale = true;
-        win.base = None;
-        win.lines = None;
-        win.asking_base = None;
-        win.asking_lines = None;
-        win.stuck_up = false;
-        win.stuck_down = false;
+        win.outdate(probe.size);
         if rebuild {
             self.window_rebuild(id, cx);
         }
         true
+    }
+
+    /// Refresh (Ctl-l, B-225): `text` — файл, відкритий наново, — стає текстом
+    /// вікна екрана `id`, і нове вікно стає верхом на `top`; файл став коротшим
+    /// за це місце — на останню сторінку, а не на порожнечу за кінцем. Тіло тим
+    /// часом стало виглядом над буфером — він і так теперішній.
+    pub(super) fn window_reread(&mut self, id: u64, text: WinText, size: u64, top: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(win) = self.file_by_id_mut(id).and_then(FileScreen::win_mut) else { return };
+        win.reread(text, size);
+        let aim = if top < size { Aim::Top(top) } else { Aim::Edge { bottom: true, size: Some(size) } };
+        self.window_jump(id, aim, None, window, cx);
     }
 
     /// Вікно зі старого файла — нове вікно навколо його верху (FO-4.5,

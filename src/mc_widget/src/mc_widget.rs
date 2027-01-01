@@ -10,6 +10,7 @@ use mc_text::usertext::UserText as _;
 use mc_text::{TextMetrics, display_width, pad_right, strip_hotkey};
 use mc_theme::{Style, Theme};
 
+pub mod input_rows;
 pub mod screen;
 
 use screen::{record_fill, record_stroke, record_text};
@@ -959,6 +960,8 @@ pub struct Input {
     /// стоїть курсор, і курсор з ним; протягування мишею позначає, не
     /// рушаючи курсора.
     mark: Option<(ByteCol, ByteCol)>,
+    /// Рядки екрана, на які лягає текст Prompt (`input_rows`).
+    rows: std::cell::RefCell<input_rows::Rows>,
 }
 
 /// Історія поля вводу (`WInput.history`, B-019): назва, записи від старих
@@ -988,6 +991,7 @@ impl Input {
             masked: false,
             history: None,
             mark: None,
+            rows: Default::default(),
         }
     }
 
@@ -1651,6 +1655,11 @@ impl Input {
     /// `input.c:1216`): поки курсор видно, зсув не змінюється; коли вийшов —
     /// курсор стає на третину поля.
     /// Зсув і курсор — у знакомісцях: широкий знак займає два.
+    ///
+    /// Зсув лишається від попереднього тексту, тож самого «курсор видно» мало:
+    /// після довгого запису історії коротший стояв би весь ліворуч від видимого, і
+    /// поле здавалося порожнім (так у MC). Тому те, що влазить цілком, видно з
+    /// початку, а перед курсором у кінці тексту завжди є третина поля.
     fn visible_from(&self, field: usize) -> ByteCol {
         let text = self.value.as_str();
         let first = text.floor_grapheme(text.clip(self.first_shown.get().get()));
@@ -1659,13 +1668,21 @@ impl Input {
         let first_col = self.shown_width(text.start(), first);
         // Графема під курсором має влізти в поле повністю.
         let cursor_width = self.shown_width(self.cursor, text.next_grapheme(self.cursor)).max(1);
-        let first = if self.cursor < first || cursor_col + cursor_width > first_col + field {
+        let tail_hidden = self.cursor == text.end() && cursor_col < first_col + field / 3;
+        let first = if self.fits(field) {
+            text.start()
+        } else if self.cursor < first || cursor_col + cursor_width > first_col + field || tail_hidden {
             self.at_shown_col(text.start(), cursor_col.saturating_sub(field / 3))
         } else {
             first
         };
         self.first_shown.set(first);
         first
+    }
+
+    /// Текст і курсор за його останнім знаком влазять у `field` знакомісць.
+    pub fn fits(&self, field: usize) -> bool {
+        field > 0 && self.at_shown_col(self.value.start(), field - 1) == self.value.end()
     }
 
     pub fn render(&self, theme: &Theme, metrics: &TextMetrics) -> AnyElement {
@@ -1734,6 +1751,45 @@ impl Input {
         let button = history.map(|c| format!("[{c}]")).unwrap_or_default();
         let field = width.saturating_sub(button.len()).max(1);
         let start = self.visible_from(field);
+        let pieces = self.pieces(start, self.value.end(), field, style, true);
+        div()
+            .flex()
+            .w(metrics.width_of(width))
+            .children(pieces.into_iter().map(|piece| piece.element(metrics)))
+            .when(!button.is_empty(), |row| row.child(text(button, style, metrics)))
+            .into_any_element()
+    }
+}
+
+/// Шматок рядка поля: текст, кольори і чи стоїть на його лівому краї риска
+/// курсора.
+struct Piece {
+    text: String,
+    style: Style,
+    bar: bool,
+}
+
+impl Piece {
+    fn element(self, metrics: &TextMetrics) -> AnyElement {
+        let cell = text(self.text, self.style, metrics);
+        if !self.bar {
+            return cell;
+        }
+        // Риска кольором тексту цієї клітинки — видно і на позначеному, і поза
+        // ним.
+        div()
+            .relative()
+            .flex_none()
+            .child(cell)
+            .child(div().absolute().top_0().left_0().w(px(2.)).h(metrics.line_height).bg(self.style.fg))
+            .into_any_element()
+    }
+}
+
+impl Input {
+    /// Текст від `from` до `to` шматками рядка в `field` знакомісць, доповнений
+    /// пропусками. Курсор і позначене — лише в полі з фокусом (`focused`).
+    fn pieces(&self, from: ByteCol, to: ByteCol, field: usize, style: Style, focused: bool) -> Vec<Piece> {
         // Позначене — інверсією, як `inputmark` MC (cyan;black проти
         // black;cyan поля). Курсор без позначеного — теж інверсією клітинки;
         // з позначеним — вузькою рискою на лівому краї своєї клітинки, бо
@@ -1741,16 +1797,16 @@ impl Input {
         // виглядало б на знак коротшим чи довшим (курсор MC — курсор
         // термінала, не колір клітинки).
         let inverted = Style::new(style.bg, style.fg);
-        let marked = self.marked();
+        let marked = self.marked().filter(|_| focused);
+        let cursor_at = focused.then_some(self.cursor);
         let text_all = self.value.as_str();
-        // Шматок: текст, кольори і чи стоїть на його лівому краї риска курсора.
-        let mut runs: Vec<(String, Style, bool)> = Vec::new();
-        let mut push = |piece: &str, piece_style: Style, bar: bool| match runs.last_mut() {
-            Some((run, run_style, _)) if *run_style == piece_style && !bar => run.push_str(piece),
-            _ => runs.push((piece.to_string(), piece_style, bar)),
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut push = |text: &str, style: Style, bar: bool| match pieces.last_mut() {
+            Some(last) if last.style == style && !bar => last.text.push_str(text),
+            _ => pieces.push(Piece { text: text.to_string(), style, bar }),
         };
-        let (mut at, mut used) = (start, 0usize);
-        while at < text_all.end() {
+        let (mut at, mut used) = (from, 0usize);
+        while at < to {
             let next = text_all.next_grapheme(at);
             let shown = self.shown(text_all.part(at..next));
             let w = shown.width();
@@ -1758,40 +1814,26 @@ impl Input {
                 break;
             }
             let in_mark = marked.is_some_and(|(first, last)| at >= first && at < last);
-            let cursor = at == self.cursor;
+            let cursor = cursor_at == Some(at);
             let inverted_cell = if marked.is_some() { in_mark } else { cursor };
             push(&shown, if inverted_cell { inverted } else { style }, cursor && marked.is_some());
             used += w;
             at = next;
         }
-        if self.cursor == text_all.end() && used < field {
-            match marked {
-                Some(_) => push(" ", style, true),
-                None => push(" ", inverted, false),
+        // За текстом — кінець поля чи рядка: там стоїть курсор, а позначений
+        // перевід рядка видно клітинкою, бо свого знака він не має.
+        let ends = at == to && (to == text_all.end() || text_all.after(to).starts_with('\n'));
+        if ends && used < field {
+            let cursor = cursor_at == Some(to);
+            let in_mark = marked.is_some_and(|(first, last)| to >= first && to < last);
+            if cursor || in_mark {
+                let inverted_cell = if marked.is_some() { in_mark } else { cursor };
+                push(" ", if inverted_cell { inverted } else { style }, cursor && marked.is_some());
+                used += 1;
             }
-            used += 1;
         }
         push(&" ".repeat(field.saturating_sub(used)), style, false);
-
-        div()
-            .flex()
-            .w(metrics.width_of(width))
-            .children(runs.into_iter().map(|(piece, piece_style, bar)| {
-                let cell = text(piece, piece_style, metrics);
-                if !bar {
-                    return cell;
-                }
-                // Риска кольором тексту цієї клітинки — видно і на
-                // позначеному, і поза ним.
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(cell)
-                    .child(div().absolute().top_0().left_0().w(px(2.)).h(metrics.line_height).bg(piece_style.fg))
-                    .into_any_element()
-            }))
-            .when(!button.is_empty(), |row| row.child(text(button, style, metrics)))
-            .into_any_element()
+        pieces
     }
 }
 
@@ -2011,6 +2053,32 @@ mod tests {
         let start = input.visible_from(6);
         let shown = input.value().after(start).width() + 1;
         assert!(shown <= 6, "{shown}");
+    }
+
+    /// Після довгого запису історії коротший видно, хоч би де лишився зсув; те,
+    /// що влазить, — з початку.
+    #[test]
+    fn коротший_текст_після_довгого_видно() {
+        let mut input = Input::new("x".repeat(200), 30);
+        assert_eq!(input.visible_from(30).get(), 190);
+        for (text, from) in [("ls -la", 0), ("29 знаків: рівно на поле з кур", 0)] {
+            input.set_value("x".repeat(200));
+            let _ = input.visible_from(30);
+            input.set_value(text.chars().take(29).collect::<String>());
+            assert_eq!(input.visible_from(30).get(), from, "{text}");
+        }
+        // Не влазить, але кінчається лівіше за старий зсув або одразу за ним.
+        for length in [60, 189, 190, 191, 199] {
+            input.set_value("x".repeat(200));
+            let _ = input.visible_from(30);
+            input.set_value("y".repeat(length));
+            let shown = length - input.visible_from(30).get();
+            assert!((10..30).contains(&shown), "{length}: видно {shown}");
+        }
+        // Посеред тексту зсув стоїть, поки курсор видно, як у MC.
+        let from = input.visible_from(30);
+        input.set_value_at("z".repeat(200), from.get() + 2);
+        assert_eq!(input.visible_from(30), from);
     }
 
     #[test]

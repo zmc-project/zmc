@@ -100,6 +100,9 @@ pub enum RunEvent {
     /// Копії Run не вдалося повернути на місце (bigjob entities EN-4.4):
     /// їх лишено людині.
     CopiesReturned(Vec<CopyFailure>),
+    /// На Ctl-z програма віддала термінал; Opsbox її вже розбудив, і вона
+    /// працює далі (SH-4.10).
+    Suspended,
 }
 
 impl RunEvent {
@@ -911,6 +914,11 @@ impl run_sink::Server for RunSinkImpl {
 
     async fn answered(self: capnp::capability::Rc<Self>, _: run_sink::AnsweredParams, _: run_sink::AnsweredResults) -> Result<(), capnp::Error> {
         self.0.deliver(RunEvent::Answered);
+        Ok(())
+    }
+
+    async fn suspended(self: capnp::capability::Rc<Self>, _: run_sink::SuspendedParams, _: run_sink::SuspendedResults) -> Result<(), capnp::Error> {
+        self.0.deliver(RunEvent::Suspended);
         Ok(())
     }
 

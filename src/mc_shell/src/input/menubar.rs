@@ -197,6 +197,7 @@ impl McShell {
                     Item::Separator,
                     // Оголошення — мовним сервером lscode (`editmenu.c:159`).
                     Item::entry("&Find declaration", LspDefinition),
+                    Item::entry("Rena&me symbol...", LspRename),
                     Item::entry("Back to &previous place", JumpBack),
                     Item::entry("For&ward to next place", JumpForward),
                     Item::Separator,

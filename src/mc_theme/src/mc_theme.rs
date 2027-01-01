@@ -307,6 +307,9 @@ pub struct Theme {
     /// `editor.bookmarkfound`).
     pub editor_bookmark: Style,
     pub editor_bookmark_found: Style,
+    /// Те саме слово всюди на екрані, поки тримають Alt (`editor.sameword`,
+    /// свій елемент ZMC).
+    pub editor_same_word: Style,
 }
 
 /// Кольори закладок редактора для рядкової підсвітки Zed: вона бере колір
@@ -376,6 +379,7 @@ impl Theme {
             viewer_bold_underline: Style::new(p.yellow, p.blue),
             editor_bookmark: Style::new(p.white, p.red),
             editor_bookmark_found: Style::new(p.black, p.green),
+            editor_same_word: Style::new(p.white, p.gray),
             commandline: Style::new(p.default_fg, p.default_bg),
         }
     }
@@ -601,6 +605,7 @@ impl Theme {
                     "viewer.viewboldunderline" => Some(&mut theme.viewer_bold_underline),
                     "editor.bookmark" => Some(&mut theme.editor_bookmark),
                     "editor.bookmarkfound" => Some(&mut theme.editor_bookmark_found),
+                    "editor.sameword" => Some(&mut theme.editor_same_word),
                     _ => None,
                 };
                 match slot {

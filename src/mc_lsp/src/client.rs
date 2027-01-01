@@ -51,9 +51,44 @@ impl IndexState {
     }
 }
 
+/// Що змінилося на диску після індексації (LC-4.5): відповідь на
+/// `lscode.changes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Changes {
+    /// Скільки рядків і в яких файлах; файли — URI, як їх бере `reindex`.
+    Known { lines: u64, files: Vec<String> },
+    /// Відліку в lscode нема.
+    Unknown,
+}
+
+impl Changes {
+    fn from_reply(reply: Option<&serde_json::Value>) -> Result<Self> {
+        let Some(reply) = reply.filter(|reply| !reply.is_null()) else {
+            return Ok(Self::Unknown);
+        };
+        let lines = reply.get("lines").and_then(|lines| lines.as_u64());
+        let files = reply.get("files").and_then(|files| files.as_array());
+        let (Some(lines), Some(files)) = (lines, files) else {
+            anyhow::bail!("unexpected reply {reply}");
+        };
+        Ok(Self::Known { lines, files: files.iter().filter_map(|file| file.as_str()).map(str::to_string).collect() })
+    }
+}
+
+const REINDEX: &str = "lscode.reindex";
+const CHANGES: &str = "lscode.changes";
+
+/// Чи оголошено команду `lscode.changes`: старіший lscode її не має.
+fn counts_changes(reply: &serde_json::Value) -> bool {
+    let commands = reply.pointer("/capabilities/executeCommandProvider/commands").and_then(|commands| commands.as_array());
+    commands.is_some_and(|commands| commands.iter().any(|command| command.as_str() == Some(CHANGES)))
+}
+
 /// Запущений lscode.
 pub struct Client {
     pub server: Arc<LanguageServer>,
+    /// lscode вміє сказати, що змінилося після індексації.
+    pub counts_changes: bool,
     /// Останні рядки stderr — для повідомлення про падіння.
     pub stderr: Arc<Mutex<Option<String>>>,
     pub root: PathBuf,
@@ -153,10 +188,27 @@ pub async fn start(
     // після нього міг би обігнати його (LC-2.5a, R-113).
     server.notify_ordered::<lsp::notification::Initialized>(lsp::InitializedParams {})?;
     let state = IndexState::from_reply(&reply);
-    Ok((Client { server: Arc::new(server), stderr, root: root.to_path_buf(), _subscriptions: subscriptions }, state))
+    Ok((Client { server: Arc::new(server), counts_changes: counts_changes(&reply), stderr, root: root.to_path_buf(), _subscriptions: subscriptions }, state))
 }
 
 impl Client {
+    async fn command(&self, command: &str, arguments: Vec<serde_json::Value>) -> Result<Option<serde_json::Value>> {
+        let params = lsp::ExecuteCommandParams { command: command.into(), arguments, work_done_progress_params: Default::default() };
+        self.server.request::<lsp::request::ExecuteCommand>(params, REQUEST_TIMEOUT).await.into_response()
+    }
+
+    /// Прохід індексації: файли (URI) чи весь проєкт. Рівно один об'єкт
+    /// (контракт §3): порожній масив `arguments` lscode не приймає.
+    pub async fn reindex(&self, files: Option<Vec<String>>) -> Result<()> {
+        let argument = files.map_or_else(|| serde_json::json!({}), |files| serde_json::json!({ "files": files }));
+        self.command(REINDEX, vec![argument]).await.map(drop)
+    }
+
+    /// Що змінилося після індексації; лише коли `counts_changes`.
+    pub async fn changes(&self) -> Result<Changes> {
+        Changes::from_reply(self.command(CHANGES, vec![serde_json::json!({})]).await?.as_ref())
+    }
+
     /// Звичайна зупинка (LC-2.2): `shutdown` і `exit`.
     pub async fn stop(&self) {
         if let Some(shutdown) = self.server.shutdown() {
@@ -198,6 +250,18 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn зміни_після_індексації() {
+        let known = serde_json::json!({ "lines": 12, "files": ["file:///p/a.rs"] });
+        assert_eq!(Changes::from_reply(Some(&known)).unwrap(), Changes::Known { lines: 12, files: vec!["file:///p/a.rs".into()] });
+        assert_eq!(Changes::from_reply(None).unwrap(), Changes::Unknown);
+        assert_eq!(Changes::from_reply(Some(&serde_json::Value::Null)).unwrap(), Changes::Unknown);
+        assert!(Changes::from_reply(Some(&serde_json::json!({ "lines": "many" }))).is_err());
+        let commands = |commands: &[&str]| serde_json::json!({ "capabilities": { "executeCommandProvider": { "commands": commands } } });
+        assert!(counts_changes(&commands(&["lscode.reindex", "lscode.changes"])));
+        assert!(!counts_changes(&commands(&["lscode.reindex"])));
+    }
 
     #[test]
     fn стан_індексу_з_відповіді_initialize() {

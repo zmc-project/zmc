@@ -231,6 +231,14 @@ pub const KEY_CONTEXTS: &[KeyContext] = &[
     dialog_overlay("jobs"),
     dialog_overlay("editsearch"),
     dialog_overlay("valises"),
+    // Списки з командами над рядком — свій розділ у кожного (DB-2.1a).
+    dialog_overlay("projects"),
+    dialog_overlay("chats"),
+    dialog_overlay("sessions"),
+    dialog_overlay("extensions"),
+    dialog_overlay("filehistory"),
+    dialog_overlay("shellscreens"),
+    dialog_overlay("rename"),
 ];
 
 /// Ім'я контексту з таблиці: у коді — лише так, тож опечатку в імені ловить
@@ -507,8 +515,8 @@ mod tests {
         layer.command_launched(ShellScreen::Shell(1), panels, panels, false, Fit { rows: 1, ..Fit::default() });
         assert_eq!(layer.input_terminal(), shell);
         assert_eq!(layer.prompt_at(true), None);
-        let room = crate::shelllayer::Room { code: CodeScreen::Panels { command_prompt: true, horizontal: false }, rows: 30 };
-        assert_eq!(layer.strip_rows(room.code, room.rows), 1);
+        let room = crate::shelllayer::Room::new(CodeScreen::Panels { command_prompt: true, horizontal: false }, 30);
+        assert_eq!(layer.strip_rows(room), 1);
     }
 
     /// ST-10.3 для Run: strip з командою Run — верхній шар `Run`, що забирає
@@ -541,12 +549,12 @@ mod tests {
         let panels = Back::Code(CodeAt::Panels);
         layer.command_launched(ShellScreen::Run(5), panels, panels, false, Fit { rows: 2, ..Fit::default() });
         assert_eq!((layer.input_terminal(), layer.prompt_at(true)), (run, None));
-        let room = crate::shelllayer::Room { code: CodeScreen::Panels { command_prompt: true, horizontal: false }, rows: 30 };
-        assert_eq!(layer.strip_rows(room.code, room.rows), 2);
+        let room = crate::shelllayer::Room::new(CodeScreen::Panels { command_prompt: true, horizontal: false }, 30);
+        assert_eq!(layer.strip_rows(room), 2);
         layer.command_finished(ShellScreen::Run(5), End { show: true, quiet: false }, Fit { rows: 2, ..Fit::default() });
         assert!(layer.paused(ShellScreen::Run(5)));
         assert_eq!((layer.input_terminal(), layer.prompt_at(true)), (None, Some(PromptAt::Panels)));
-        assert_eq!(layer.strip_rows(room.code, room.rows), 3, "рядок спокою під виводом Run");
+        assert_eq!(layer.strip_rows(room), 3, "рядок спокою під виводом Run");
     }
 
     /// OP-6.5: кожен контекст keymap є в таблиці, і кожен режим

@@ -513,9 +513,10 @@ impl Prompt {
     /// Esc прибирає вставку кількох рядків (SH-7.8): рядок — як до неї,
     /// кроком Ctl-_. Перевід рядка, що прийшов не вставкою (продовження
     /// неповної команди, запис історії), і вставку, після якої рядок
-    /// правили, Esc не чіпає (R-122).
+    /// правили, Esc не чіпає (R-122). Під Ctl-r Esc — пошуку: інакше вставка
+    /// зникла б непомітно, схована за ним.
     pub(crate) fn escape_paste(&mut self, keystroke: &gpui::Keystroke) -> bool {
-        if keystroke.key != "escape" {
+        if keystroke.key != "escape" || self.search.is_some() {
             return false;
         }
         let Some((before, after)) = self.pasted.take() else { return false };
@@ -668,6 +669,17 @@ impl McShell {
         self.prompt.search_accept();
         if let Ok(keystroke) = gpui::Keystroke::parse(key) {
             self.prompt.line_mut().handle_key(&keystroke);
+        }
+        cx.notify();
+    }
+
+    /// ↑, ↓ (SH-7.13): у тексті з переводами рядка — курсор на рядок вище чи
+    /// нижче. На крайньому рядку й у тексті без переводів, хоч і перенесеному, —
+    /// відмова: клавіша йде історії (Runs, Shell) чи панелі, як завжди.
+    pub(crate) fn prompt_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if !self.prompt_writable() || self.prompt.search.is_some() || !self.prompt.line.rows_step(down) {
+            cx.propagate();
+            return;
         }
         cx.notify();
     }
@@ -1102,15 +1114,22 @@ impl McShell {
         }
         let lines = self.screen_rows(window);
         let columns = self.window_columns(window);
-        let start_x = mc_text::display_width(&self.displayed_prompt(columns));
-        let prefix: String = line.chars().take(completion.word_start).collect();
         let count = candidates.len();
-        let start_y = lines.saturating_sub(1);
+        // Список стоїть над Prompt, хоч би на скільки рядків той був.
+        let start_y = self.prompt_list_row(window).unwrap_or(lines.saturating_sub(1));
         let h = (count + 2).min(start_y.max(3));
         let y = start_y.saturating_sub(h);
         let maxlen = candidates.iter().map(|c| mc_text::display_width(c)).max().unwrap_or(0);
         let w = (maxlen + 4).min(columns);
-        let mut x = (start_x + mc_text::display_width(&prefix)).saturating_sub(self.prompt.line.first_shown() + 2);
+        // Ліворуч — на початку слова: у кількох рядках його колонку знає курсор.
+        let word_width: usize = line.chars().take(cursor).skip(completion.word_start).map(mc_text::char_width).sum();
+        let word_x = if self.prompt_block(window).is_some() {
+            self.prompt.line.cursor_column().saturating_sub(word_width)
+        } else {
+            let prefix: String = line.chars().take(completion.word_start).collect();
+            (mc_text::display_width(&self.displayed_prompt(columns)) + mc_text::display_width(&prefix)).saturating_sub(self.prompt.line.first_shown())
+        };
+        let mut x = word_x.saturating_sub(2);
         if x + w > columns {
             x = columns.saturating_sub(w);
         }
@@ -1205,7 +1224,7 @@ impl McShell {
         };
         let columns = self.window_columns(window);
         let anchor = (
-            self.screen_rows(window).saturating_sub(1),
+            self.prompt_list_row(window).unwrap_or(self.screen_rows(window).saturating_sub(1)),
             mc_text::display_width(&self.displayed_prompt(columns)),
         );
         self.show_history("Command history", crate::chooser::ChooserKeys::Plain, items, current, anchor, window, |this, end, chosen, _, _| {
@@ -1340,6 +1359,17 @@ mod paste_tests {
         let edited = format!("{}z", prompt.line().value());
         prompt.line_mut().set_value(edited);
         assert!(!prompt.escape_paste(&key("escape")), "рядок правили після вставки");
+    }
+
+    /// Esc під Ctl-r закриває пошук, а вставка за ним лишається.
+    #[test]
+    fn esc_під_пошуком_вставки_не_чіпає() {
+        let mut prompt = Prompt::default();
+        prompt.paste("echo a\necho b");
+        prompt.search_history();
+        assert!(!prompt.escape_paste(&key("escape")) && prompt.command_key(&key("escape")));
+        assert_eq!((prompt.search_line(), prompt.line().value()), (None, "echo a\necho b"));
+        assert!(prompt.escape_paste(&key("escape")), "наступний Esc — уже вставці");
     }
 }
 

@@ -206,68 +206,6 @@ impl McShell {
         clipboard::write_file_uris_with(&clip.files, cut, extra, cx);
     }
 
-    /// Виділення термінала — у буфер обміну (SH-10.7), одне для Run і Shell:
-    /// текст береться з документа — рядки полотна й буфера прокрутки, решта
-    /// — з Opsbox. Логічний рядок — без `\n` усередині, пробіли в кінці —
-    /// геть.
-    pub(crate) fn copy_terminal_selection(&mut self, screen: ShellScreen, cx: &mut Context<Self>) {
-        let shell = &self.session.shell;
-        type Lines = futures::future::LocalBoxFuture<'static, mc_vfs::VfsResult<mc_session::run::DocLines>>;
-        let (selection, canvas, scroll, lines): (_, _, _, Box<dyn FnOnce(u64, u32) -> Lines>) = match screen {
-            ShellScreen::Run(id) => {
-                let Some(run) = shell.runs.get(id) else { return };
-                let handle = run.handle().clone();
-                (run.selection(), run.canvas(), run.scroll(), Box::new(move |from, count| Box::pin(handle.lines(from, count))))
-            }
-            ShellScreen::Shell(id) => {
-                let Some(term) = shell.shells.get(id) else { return };
-                let handle = term.handle().clone();
-                (term.selection(), term.canvas(), term.scroll(), Box::new(move |from, count| Box::pin(handle.lines(from, count))))
-            }
-            ShellScreen::Runs => return,
-        };
-        let Some((a, b)) = selection else { return };
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        // Полотно, буфер і рядки Opsbox — в одних номерах документа: знімок
-        // скінченого Run Opsbox переводить у рядки файла виводу (DR-431).
-        let mut known = canvas.line_texts();
-        if let Some(scroll) = scroll {
-            for (index, line) in scroll.lines.iter().enumerate() {
-                known.entry(scroll.start + index).or_insert_with(|| mc_text::sgr::strip(line));
-            }
-        }
-        let missing = (start.line..=end.line).any(|line| !known.contains_key(&line));
-        let asked = missing.then(|| lines(start.line as u64, (end.line - start.line + 1) as u32));
-        cx.spawn(async move |_, cx| {
-            // Рядки, що випали з емулятора, не копіюються (TM-3.6).
-            let mut first = 0;
-            if let Some(asked) = asked {
-                let found = asked.await.unwrap_or_else(|err| {
-                    log::warn!("рядки термінала для копіювання: {err}");
-                    Default::default()
-                });
-                first = found.first as usize;
-                for (index, line) in found.lines.iter().enumerate() {
-                    known.entry(found.at as usize + index).or_insert_with(|| mc_text::sgr::strip(line));
-                }
-            }
-            let mut out = Vec::new();
-            for line in start.line.max(first)..=end.line {
-                let text = known.get(&line).cloned().unwrap_or_default();
-                let chars: Vec<char> = text.chars().collect();
-                let from = if line == start.line { start.ch.min(chars.len()) } else { 0 };
-                let to = if line == end.line { (end.ch + 1).min(chars.len()) } else { chars.len() };
-                let piece: String = chars[from..to.max(from)].iter().collect();
-                out.push(piece.trim_end().to_string());
-            }
-            let text = out.join("\n");
-            if !text.is_empty() {
-                cx.update(|cx| mc_clipboard::write_text(text, cx));
-            }
-        })
-        .detach();
-    }
-
     /// Куди йде вставка (MK-2.3): шар вводу, а не своя перевірка екранів
     /// (OP-6.6).
     pub(crate) fn paste_target(&mut self) -> PasteTarget {

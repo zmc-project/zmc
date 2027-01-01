@@ -41,7 +41,7 @@ impl McShell {
                 self.render_pause_rows(screen, rows - rest, new_prompt, cx)
             }
         };
-        let rest = (rest > 0).then(|| self.render_rest_line(columns, room));
+        let rest = (rest > 0).then(|| self.render_rest_line(columns, room, window));
         Some(
             div()
                 .w_full()
@@ -58,9 +58,9 @@ impl McShell {
 
     /// Рядок спокою (ST-3.3): під Panels — рядок Prompt; під Viewer, Editor
     /// і без Command prompt — рядок-повідомлення про питання Run.
-    fn render_rest_line(&self, columns: usize, room: Room) -> AnyElement {
+    fn render_rest_line(&self, columns: usize, room: Room, window: &Window) -> AnyElement {
         if room.code.prompt_row() {
-            return self.render_prompt_line(columns);
+            return self.render_prompt_line(columns, window);
         }
         self.render_question_notice(columns).unwrap_or_else(|| div().into_any_element())
     }
@@ -152,13 +152,13 @@ impl McShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.shell_mouse(id, canvas_point(event.position), true, event.modifiers.shift, cx);
+                    this.shell_mouse(id, canvas_point(event.position), Some(event.click_count), event.modifiers.shift, cx);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    this.shell_mouse(id, canvas_point(event.position), false, event.modifiers.shift, cx);
+                    this.shell_mouse(id, canvas_point(event.position), None, event.modifiers.shift, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
@@ -238,13 +238,13 @@ impl McShell {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.run_mouse(id, canvas_point(event.position), true, event.modifiers.shift, cx);
+                        this.run_mouse(id, canvas_point(event.position), Some(event.click_count), event.modifiers.shift, cx);
                     }),
                 )
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                        this.run_mouse(id, canvas_point(event.position), false, event.modifiers.shift, cx);
+                        this.run_mouse(id, canvas_point(event.position), None, event.modifiers.shift, cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
@@ -296,8 +296,8 @@ impl McShell {
     }
 
     /// Рядок Prompt: під Panels і внизу Main log; питання програми — на його
-    /// місці (SH-8.8).
-    pub(crate) fn render_prompt_line(&self, columns: usize) -> AnyElement {
+    /// місці (SH-8.8). Набране в кілька рядків — блоком (SH-7.13).
+    pub(crate) fn render_prompt_line(&self, columns: usize, window: &Window) -> AnyElement {
         let style = self.theme.commandline;
         // Курсор один — там, куди йде набір (SH-7.10): над діалогом, меню чи
         // швидким пошуком курсора Prompt нема.
@@ -306,6 +306,9 @@ impl McShell {
             crate::input::InputLayer::Modal => self.modals.top_dialog().is_some_and(|dialog| dialog.types_into_prompt()),
             _ => false,
         };
+        if let Some(block) = self.prompt_block(window) {
+            return self.render_prompt_block(block, columns, focused);
+        }
         if let Some(question) = self.question_text() {
             let width = mc_text::display_width(&question).min(columns.saturating_sub(8));
             let shown = mc_text::truncate_left(&question, width);
@@ -341,7 +344,7 @@ impl McShell {
             let hint_width = mc_text::display_width(&hint);
             // `? waits` — і тут, ліворуч від підказки: зайнятий бекенд Prompt
             // не робить Run, що чекає, менш помітним (SH-8.5a, R-202).
-            let mark = self.session.shell.waits_unseen().then_some(" ? waits ");
+            let mark = self.prompt_mark();
             let mark_width = mark.map_or(0, mc_text::display_width);
             return div()
                 .flex()
@@ -349,12 +352,11 @@ impl McShell {
                 .bg(style.bg)
                 .children(self.current_screen_row(columns.saturating_sub(hint_width + mark_width)))
                 .child(div().flex_1())
-                .children(mark.map(|mark| self.text(mark.to_string(), mc_theme::Style::new(self.theme.palette.gray, style.bg), Some(mark_width))))
+                .children(mark.map(|mark| self.waits_text(mark)))
                 .child(self.text(hint, mc_theme::Style::new(self.theme.palette.gray, style.bg), Some(hint_width)))
                 .into_any_element();
         }
-        // Позначка в кінці рядка: Run чекає відповіді (SH-8.5a).
-        let mark = self.session.shell.waits_unseen().then_some(" ? waits ");
+        let mark = self.prompt_mark();
         let mark_width = mark.map_or(0, mc_text::display_width);
         // Бекенд — Shell: рядок мітки `B` його screen, запрошення намалював
         // bash, Prompt — після нього (SL-3.5, SL-7.1, DR-293). Parent shell —
@@ -377,13 +379,13 @@ impl McShell {
             .bg(style.bg)
             .child(prefix)
             .child(self.prompt_field(width, focused))
-            .children(mark.map(|mark| self.text(mark.to_string(), mc_theme::Style::new(self.theme.palette.gray, style.bg), Some(mark_width))))
+            .children(mark.map(|mark| self.waits_text(mark)))
             .into_any_element()
     }
 
     /// Запрошення bash у рядку мітки `B` Shell (SL-3.5): клітинки сітки до
     /// стовпця мітки — елемент і його ширина.
-    fn shell_prompt_prefix(&self, id: u64, columns: usize) -> Option<(AnyElement, usize)> {
+    pub(crate) fn shell_prompt_prefix(&self, id: u64, columns: usize) -> Option<(AnyElement, usize)> {
         let shell = self.session.shell.shells.get(id)?;
         let place = shell.prompt_place();
         let (row, col) = (usize::from(place.row), usize::from(place.col).min(columns));
@@ -409,10 +411,11 @@ impl McShell {
     /// Run, повідомлення синхронізації конфігу, диктування): у Code layer —
     /// до верху strip, щоб не закривати його рядків (ST-2.3). У Shell layer
     /// strip нема (ST-2.5), і написи стоять над нижнім рядком screen, як і
-    /// досі: там Prompt Runs.
+    /// досі: там Prompt Runs, а коли він на кілька рядків — над ним усім.
     pub(crate) fn notice_rows(&self, window: &Window) -> usize {
         if self.session.shell.shown().is_some() {
-            1
+            let rows = self.screen_rows(window);
+            self.prompt_block(window).filter(|block| block.top + block.rows == rows).map_or(1, |block| block.rows)
         } else {
             self.strip_rows(window)
         }

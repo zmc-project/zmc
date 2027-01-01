@@ -131,7 +131,7 @@ impl McShell {
     /// Рядки strip (ST-2.2): вікно бере їх у Shell layer і саме нічого не
     /// вирішує.
     pub(crate) fn strip_rows(&self, window: &Window) -> usize {
-        self.session.shell.strip_rows(self.code_screen(), self.screen_rows(window))
+        self.session.shell.strip_rows(self.strip_room_in(window))
     }
 
     /// Екран Code layer над strip (ST-2.2): від нього залежать висота strip у
@@ -147,14 +147,14 @@ impl McShell {
 
     /// Вікно очима strip (ST-3.5, ST-3.6), коли вікна під рукою нема (подія
     /// terminal): рядки — ті, що востаннє взяв розмір screen Shell, а він іде
-    /// за вікном (`settle`).
+    /// за вікном (`settle`). Від Prompt місткість не залежить.
     pub(crate) fn strip_room(&self) -> crate::shelllayer::Room {
-        crate::shelllayer::Room { code: self.code_screen(), rows: usize::from(self.session.shell.shells.size.1) }
+        crate::shelllayer::Room::new(self.code_screen(), usize::from(self.session.shell.shells.size.1))
     }
 
     /// Вікно очима strip (ST-3.5, ST-3.6).
     pub(crate) fn strip_room_in(&self, window: &Window) -> crate::shelllayer::Room {
-        crate::shelllayer::Room { code: self.code_screen(), rows: self.screen_rows(window) }
+        crate::shelllayer::Room { code: self.code_screen(), rows: self.screen_rows(window), prompt: self.prompt_wants(self.window_columns(window)) }
     }
 
     /// Рядки екрана Code layer (ST-2.1): усі рядки вікна мінус strip.
@@ -303,9 +303,11 @@ impl McShell {
     /// командою чи паузою, список не зсуває, а закриває його низ, і коли
     /// strip меншає, список стоїть, де стояв. Клавіш панель у цей час не
     /// бере (ST-3.1), а її власний рух рахує видиму висоту (`page_items`).
+    /// Prompt на кілька рядків — теж спокій: панель клавіші бере, тож її курсор
+    /// має бути видно (DR-563).
     pub(crate) fn adjust_tops(&mut self, window: &Window) {
         let rows = self.screen_rows(window);
-        let rest = self.session.shell.strip_rest_rows(self.code_screen(), rows);
+        let rest = self.session.shell.strip_rest_rows(self.strip_room_in(window));
         let code_rows = list_window_code_rows(rows, self.strip_rows(window), rest);
         for side in [Side::Left, Side::Right] {
             let items = self.page_items_at(side, window, code_rows);

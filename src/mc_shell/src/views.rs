@@ -254,14 +254,6 @@ impl McShell {
         }
     }
 
-    /// Що робити, коли файл закрито: сусідній файл, якщо екран його ніс
-    /// (FileNext / FilePrev).
-    pub(crate) fn after_close_file(&mut self, next: Option<VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = next {
-            self.open_file(crate::open::OpenRequest::view(path), window, cx);
-        }
-    }
-
     /// F1 (`ShowPanels`): панелі зверху Code layer; із Shell layer — спершу
     /// сховати shell (SPEC §35.3). Файл лишається.
     pub(crate) fn show_panels(&mut self, _: &ShowPanels, window: &mut Window, cx: &mut Context<Self>) {
@@ -305,7 +297,7 @@ impl McShell {
         self.active_list_mut().move_to(index);
         // Сусідній файл — у крок закриття, а не в екран заздалегідь: закриття,
         // що вже чекає запису, лишається своїм (SPEC save-end SE-3.1, R-202).
-        self.close_active_then(Some(path), window, cx);
+        self.close_active_then(crate::open::AfterClose::View(path), window, cx);
     }
 
     // --- Перегляд ------------------------------------------------------------
@@ -603,7 +595,7 @@ impl McShell {
                 div()
                     .w_full()
                     .bg(self.theme.status_bar.bg)
-                    .child(self.text(pad_right(&name, columns), self.theme.status_bar, Some(columns))),
+                    .child(self.status_row(pad_right(&name, columns), None, columns)),
             )
             .child(
                 div().flex_1().p(self.metrics.cell_width).child(

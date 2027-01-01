@@ -15,13 +15,14 @@ use std::rc::Rc;
 use super::*;
 
 mod edit;
+mod refresh;
 mod screen;
 mod view;
 pub(crate) mod aim;
 pub(crate) mod stages;
 pub(crate) mod window;
 
-pub(crate) use screen::{Body, Doc, FileMode, FileScreen, FileView, GotoBy, Holder, Shown};
+pub(crate) use screen::{AfterClose, Body, Doc, FileMode, FileScreen, FileView, GotoBy, Holder, Shown};
 pub(crate) use aim::Aim;
 pub(crate) use window::{Asked, Placed, WinText};
 
@@ -368,6 +369,14 @@ impl McShell {
             // Екран того самого пункту вже є — запит ляже на нього.
             match self.known_screen(&request) {
                 Some((screen, entry)) => {
+                    // Вже відкритий файл узято з панелі ще раз: F3 вестиме
+                    // сюди.
+                    if self.active_screen() == crate::screens::PANELS {
+                        let side = self.active;
+                        if let Some(file) = self.file_by_id_mut(screen) {
+                            file.from = Some(side);
+                        }
+                    }
                     request.screen = Some(screen);
                     request.claim = entry.map(|entry| EntryClaim { entry, key: None, fresh: false });
                 }
@@ -455,7 +464,7 @@ impl McShell {
                         }
                     }
                     Err(err) => {
-                        this.modals.message(what, err.to_string());
+                        this.open_failed(what, &request, err);
                     }
                 }
                 cx.notify();
@@ -463,6 +472,14 @@ impl McShell {
             .ok();
         })
         .detach();
+    }
+
+    /// Відкриття не вдалося — слово про це; скасоване Esc мовчить: відповідь,
+    /// що прийшла по ньому, нічого не робить (FO-6.2).
+    fn open_failed(&mut self, title: &'static str, request: &OpenRequest, err: impl std::fmt::Display) {
+        if !request.typeahead.as_ref().is_some_and(TypeaheadHold::cancelled) {
+            self.modals.message(title, err.to_string());
+        }
     }
 
     /// Пункт, який дав `Documents.add`, — запиту; `false` — запит

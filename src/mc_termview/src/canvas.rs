@@ -282,6 +282,13 @@ impl Canvas {
         Some(DocPoint { line: line.line, ch })
     }
 
+    /// Шматок логічного рядка, що на екрані: номер його першого знака й текст.
+    pub fn line_piece(&self, line: usize) -> Option<(usize, String)> {
+        let mut rows = self.lines.iter().filter(|row| row.line == line).peekable();
+        let offset = rows.peek()?.offset;
+        Some((offset, rows.flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str())).collect()))
+    }
+
     /// Текст логічних рядків документа, що цілком на екрані: номер рядка → текст
     /// (копіювання без запиту, SH-10.7).
     pub fn line_texts(&self) -> std::collections::HashMap<usize, String> {
@@ -499,6 +506,8 @@ mod tests {
         // Колонка 4 — за широким знаком (дві колонки): знаки a, b, 界 — 3 + 3.
         assert_eq!(canvas.point_at((0, 4)), Some(DocPoint { line: 7, ch: 6 }));
         assert!(!canvas.line_texts().contains_key(&7), "рядок починається над екраном");
+        assert_eq!(canvas.line_piece(7), Some((3, "ab界e\u{301}".to_string())));
+        assert_eq!(canvas.line_piece(8), None);
         let selection = Some((DocPoint { line: 7, ch: 4 }, DocPoint { line: 7, ch: 5 }));
         let (cells, _) = canvas.cells(&Palette::default(), true, selection);
         let plain = canvas.cells(&Palette::default(), true, None).0;

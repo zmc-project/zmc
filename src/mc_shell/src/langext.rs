@@ -30,9 +30,9 @@ impl McShell {
                     this.extension_chosen((*installed).clone(), index, cx);
                 }
             })
-            .keys(crate::chooser::ChooserKeys::Rows)
-            .on_key(move |this, key, index, list, _, cx| {
-                this.extension_key(key, index, &keys, list, cx);
+            .keys(crate::chooser::ChooserKeys::Rows("extensions"))
+            .on_key(move |this, command, index, list, _, cx| {
+                this.extension_key(command, index, &keys, list, cx);
             })
             .window(rows, width)
             .boxed(),
@@ -130,9 +130,9 @@ impl McShell {
         }, cx);
     }
 
-    /// F8 у списку установлених — видалити, з питанням.
-    pub(crate) fn extension_key(&mut self, key: &str, index: usize, installed: &[mc_editor::extensions::Installed], list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
-        if !matches!(key, "f8" | "delete") {
+    /// `Delete` у списку установлених — видалити, з питанням.
+    pub(crate) fn extension_key(&mut self, command: crate::chooser::RowCommand, index: usize, installed: &[mc_editor::extensions::Installed], list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
+        if command != crate::chooser::RowCommand::Delete {
             return false;
         }
         let Some(ext) = installed.get(index).cloned() else {

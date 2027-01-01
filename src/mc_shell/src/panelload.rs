@@ -72,6 +72,9 @@ pub(crate) enum Nav {
     Up,
     /// У каталог.
     Load(VfsPath),
+    /// На записане місце (P-10.3): нема його чи не читається — мовчки назад по
+    /// історії панелі, а не повідомлення.
+    Place(VfsPath),
     /// У каталог, а не вийшло — це повідомлення (`cd`, Quick cd, hotlist:
     /// «Cannot change directory to» MC, `cd_error_message`, а не загальне про читання каталогу).
     Cd(VfsPath, String),
@@ -86,6 +89,7 @@ pub(crate) enum Nav {
 /// Що зробити, коли каталог прочитано.
 enum Step {
     Load(VfsPath),
+    Place(VfsPath),
     /// Ціль, повідомлення невдачі і запасні цілі.
     Cd(VfsPath, String, Vec<VfsPath>),
     Up { from: VfsPath },
@@ -160,6 +164,7 @@ impl McShell {
             },
             Nav::Up => Self::up_step(list),
             Nav::Load(path) => Some(Step::Load(path)),
+            Nav::Place(path) => Some(Step::Place(path)),
             Nav::Cd(path, failure) => Some(Step::Cd(path, failure, Vec::new())),
             Nav::CdSearch(mut paths, failure) => (!paths.is_empty()).then(|| {
                 let first = paths.remove(0);
@@ -179,7 +184,7 @@ impl McShell {
             return;
         };
         let target = match &step {
-            Step::Load(path) | Step::Cd(path, ..) => path.clone(),
+            Step::Load(path) | Step::Place(path) | Step::Cd(path, ..) => path.clone(),
             Step::Up { from } => from.parent().unwrap_or_else(|| from.clone()),
             Step::History { to, .. } => list.history()[*to].clone(),
         };
@@ -292,6 +297,17 @@ impl McShell {
     /// передає її разом з іменем наступному переходу.
     #[allow(clippy::too_many_arguments)]
     fn apply_step(&mut self, side: Side, step: Step, listing: Result<mc_panel::Listing, VfsError>, opened: Option<Opened>, select: Option<std::ffi::OsString>, reply: NavReply, cx: &mut Context<Self>) {
+        // Записане місце не прочиталось — назад по історії (P-10.3). Машина, що
+        // питає пароль чи недосяжна (`Connect`), — не «місця нема»: далі йде
+        // звичайне питання (R-87). До `startup_panel`: вікно відкривається вже з
+        // тим каталогом, де панель стане.
+        if let (Step::Place(lost), Err(err)) = (&step, &listing)
+            && !matches!(err, VfsError::Connect(_) | VfsError::ConnectAsks)
+            && self.quiet().is_some()
+        {
+            self.back_from(side, lost.clone(), reply, cx);
+            return;
+        }
         // Перший перелік — частина першого стану вікна (`startup`).
         self.startup_panel(side, cx);
         // Не прочитався — панель лишається, як була, і каже чому; сервер,
@@ -301,7 +317,7 @@ impl McShell {
             Ok(listing) => listing,
             Err(err @ (VfsError::Connect(_) | VfsError::ConnectAsks)) => {
                 let target = match &step {
-                    Step::Load(path) | Step::Cd(path, ..) => Some(path.clone()),
+                    Step::Load(path) | Step::Place(path) | Step::Cd(path, ..) => Some(path.clone()),
                     Step::Up { from } => from.parent(),
                     Step::History { to, .. } => self.list(side).history().get(*to).cloned(),
                 };
@@ -338,7 +354,7 @@ impl McShell {
                     // Вхід у каталог (Enter, Directory history) не вдався —
                     // `cd_error_message` MC з іменем каталогу; вгору (`..`,
                     // Ctl-PgUp) каталог пройдено, а не прочиталось (R-150).
-                    Step::Load(path) => format!("Cannot change directory to\n{}\n{err}", path.display()),
+                    Step::Load(path) | Step::Place(path) => format!("Cannot change directory to\n{}\n{err}", path.display()),
                     Step::History { to, .. } => match self.list(side).history().get(*to) {
                         Some(path) => format!("Cannot change directory to\n{}\n{err}", path.display()),
                         None => format!("Cannot read directory contents\n{err}"),
@@ -359,7 +375,7 @@ impl McShell {
         let list = self.list_mut(side);
         // Перехід — подією моделі з прочитаним каталогом (B-124).
         let applied = match step {
-            Step::Load(_) | Step::Cd(..) => {
+            Step::Load(_) | Step::Place(_) | Step::Cd(..) => {
                 list.open(listing);
                 true
             }
@@ -394,6 +410,53 @@ impl McShell {
             self.sync_shell_dir(cx);
         }
         reply.send(Ok(()));
+    }
+
+    /// Записаного місця `lost` нема чи його не прочитати: панель стає в
+    /// останньому доступному каталозі своєї історії, а як такого нема — у
+    /// домашньому (P-10.3, DR-564). Історія тут лише читається: записи, яких на
+    /// цьому хості не відкрити, знадобляться на іншому — валіза одна.
+    fn back_from(&mut self, side: Side, lost: VfsPath, reply: NavReply, cx: &mut Context<Self>) {
+        let Some(host) = self.quiet() else { return };
+        // Дані про всі каталоги питаються одразу, одним заходом у мережу, а
+        // читається лише той, до якого дійшла черга.
+        let places: Vec<_> = places_back(self.list(side).history(), &lost)
+            .into_iter()
+            .map(|path| {
+                let meta = host.files().metadata(&path, true);
+                (path, async move { meta.await.is_ok_and(|meta| meta.is_dir()) })
+            })
+            .collect();
+        let panel = self.nav_target(side);
+        let task = cx.spawn(async move |this, cx| {
+            let found = first_open(places, async |path| {
+                // Чи читається, каже лише саме читання: `/root` звичайному
+                // користувачеві видно, а переліку нема.
+                let (opened, read) = this.update(cx, |this, _| this.open_dir(path, false)).ok()?;
+                Some((opened, read.await.ok()?))
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                // Людина вже повела панель далі — не перекидати її назад.
+                let Some(side) = this.target_side(&panel) else { return };
+                match found {
+                    Some((opened, listing)) => {
+                        let path = listing.path().clone();
+                        // Панель там уже стоїть (`land_on`) — і курсор, де був.
+                        let list = this.list(side);
+                        let select = (list.cwd == path).then(|| list.selected().map(|entry| entry.name.clone())).flatten();
+                        this.apply_step(side, Step::Load(path), Ok(listing), opened, select, reply, cx);
+                    }
+                    None => {
+                        let home = this.host_facts().home().unwrap_or_else(|| "/".into());
+                        this.go(side, Nav::Load(VfsPath::Local(home)), None, reply, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.content_mut(side).loading = Some(task);
     }
 
     /// Каталог переходу лягає у вміст `side` (P-6.1, PT-6.21): панель
@@ -703,12 +766,80 @@ impl McShell {
     }
 }
 
+/// Куди панель вертається з місця `lost` (P-10.3): її історія від найсвіжішого
+/// запису. Лише каталоги самого хоста: адреса іншої машини під час запуску
+/// пішла б підключатися й питати пароль, а архів і документ Markdown лежать у
+/// каталозі, який в історії є своїм записом.
+fn places_back(history: &[VfsPath], lost: &VfsPath) -> Vec<VfsPath> {
+    history.iter().rev().filter(|path| path.is_local() && *path != lost).cloned().collect()
+}
+
+/// Перше з `places`, що є каталогом і відкрилось, — у порядку переліку, хоч би
+/// чия відповідь прийшла раніше.
+async fn first_open<T>(places: Vec<(VfsPath, impl Future<Output = bool>)>, mut open: impl AsyncFnMut(VfsPath) -> Option<T>) -> Option<T> {
+    for (path, is_dir) in places {
+        if is_dir.await
+            && let Some(opened) = open(path).await
+        {
+            return Some(opened);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cmd_server::{CommandReply, PANEL_WENT_ELSEWHERE};
     use futures::channel::oneshot;
     use mc_cmd::protocol::Status;
+
+    fn local(path: &str) -> VfsPath {
+        VfsPath::Local(path.into())
+    }
+
+    /// Де панель стане, коли `lost` не відкрилось: `dirs` — каталоги хоста,
+    /// `closed` — ті з них, що не читаються.
+    fn stands(history: &[&str], lost: &str, dirs: &[&str], closed: &[&str]) -> (Option<String>, Vec<String>) {
+        let history: Vec<VfsPath> = history.iter().map(|path| VfsPath::parse_stored(path).unwrap()).collect();
+        let (dirs, closed): (Vec<_>, Vec<_>) = (dirs.iter().map(|d| local(d)).collect(), closed.iter().map(|d| local(d)).collect());
+        let mut tried = Vec::new();
+        let places = places_back(&history, &local(lost)).into_iter().map(|path| {
+            let is_dir = dirs.contains(&path);
+            (path, async move { is_dir })
+        });
+        let found = futures::executor::block_on(first_open(places.collect(), async |path| {
+            tried.push(path.display());
+            (!closed.contains(&path)).then(|| path.display())
+        }));
+        (found, tried)
+    }
+
+    /// P-10.3: вийшли на хості з `/root`, відкрили валізу там, де він чужий, —
+    /// останній каталог історії, що читається; читають лише наявні.
+    #[test]
+    fn назад_по_історії_до_доступного() {
+        let history = ["/home/u/old", "/home/u/src", "/home/u/gone", "/root", "/root/deploy"];
+        let (found, tried) = stands(&history, "/root/deploy", &["/home/u/old", "/home/u/src", "/root"], &["/root"]);
+        assert_eq!(found.as_deref(), Some("/home/u/src"));
+        assert_eq!(tried, ["/root", "/home/u/src"]);
+    }
+
+    /// Адреси інших машин, архіви й документи — повз: запуск не підключається.
+    #[test]
+    fn назад_по_історії_лише_каталогами_хоста() {
+        let history = ["/home/u", "sftp://forge/root", "ops://forge/srv", "/home/u/a.md/md://", "/root"];
+        let history: Vec<VfsPath> = history.iter().map(|path| VfsPath::parse_stored(path).unwrap()).collect();
+        assert!(!history[3].is_local(), "{:?}", history[3]);
+        assert_eq!(places_back(&history, &local("/root")), [local("/home/u")]);
+    }
+
+    /// Нема куди вертатися — домівка (вибирає `back_from`).
+    #[test]
+    fn назад_по_порожній_історії_нікуди() {
+        assert_eq!(stands(&[], "/root", &["/root"], &["/root"]), (None, vec![]));
+        assert_eq!(stands(&["/gone", "/root"], "/root", &["/root"], &["/root"]), (None, vec![]));
+    }
 
     fn status(receiver: &mut oneshot::Receiver<crate::cmd_server::Reply>) -> Option<(Status, String)> {
         receiver.try_recv().ok().flatten().map(|reply| (reply.status(), reply.message().to_string()))

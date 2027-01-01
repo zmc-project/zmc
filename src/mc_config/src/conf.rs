@@ -783,6 +783,14 @@ fn editor() -> Vec<Opt> {
             editor.fake_half_tabs
         ),
         Opt {
+            section: T,
+            key: "tab_spacing",
+            help: "Indent step and tab width. A file that is already indented keeps its own step,\nand a new file in a language with a usual step (JSON, YAML, JavaScript: 2) takes\nthat one.",
+            kind: Kind::Int { min: 1, max: 16 },
+            get: |c| Value::Int(i64::from(c.editor.tab_spacing)),
+            set: |c, v| c.editor.tab_spacing = i(v) as u32,
+        },
+        Opt {
             section: O,
             key: "word_wrap_line_length",
             help: "Line width for Format paragraph ({editor:ParagraphFormat}).",
@@ -797,6 +805,14 @@ fn editor() -> Vec<Opt> {
             kind: Kind::Text,
             get: |c| Value::Text(c.editor.fallback_codepage.clone()),
             set: |c, v| c.editor.fallback_codepage = t(v),
+        },
+        Opt {
+            section: "Code index",
+            key: "reindex_after",
+            help: "The code index of a project is updated by itself when changed lines times\nminutes since the last indexing reach this number: with 3000, a thousand lines\nwait 3 minutes and fifty lines an hour. 0 — only Reindex ({editor:Reindex}) does it.",
+            kind: Kind::Int { min: 0, max: 1_000_000 },
+            get: |c| Value::Int(i64::from(c.editor.reindex_after)),
+            set: |c, v| c.editor.reindex_after = i(v) as u32,
         },
         flag!(
             O,

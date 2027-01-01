@@ -267,7 +267,7 @@ impl McShell {
                     Err(err) if matches!(err.downcast_ref::<mc_vfs::VfsError>(), Some(mc_vfs::VfsError::TooLarge(_))) => this.ask_too_large(request, cx),
                     // Відкриття не вдалось: продовження не викликається.
                     Err(err) => {
-                        this.modals.message("Edit", format!("{err}"));
+                        this.open_failed("Edit", &request, err);
                     }
                 }
                 cx.notify();

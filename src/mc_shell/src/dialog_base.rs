@@ -387,7 +387,7 @@ mod tests {
         out
     }
 
-    /// DB-8.1: усі 34 діалоги на базі (палітра команд, SPEC §62, — замість Quick cd) — кожен, крім Insert literal
+    /// DB-8.1: усі 35 діалогів на базі (палітра команд, SPEC §62, — замість Quick cd) — кожен, крім Insert literal
     /// (`rawkey`, будь-яка клавіша закриває) і палітри (стрілки й набір фільтра бере сама), описує віджети; Esc, що не
     /// закриває одразу (`Escape::Back`), — лише у вкладених рівнях hotlist і
     /// Advanced chown (їхні тести — там).
@@ -398,9 +398,9 @@ mod tests {
         let sources: Vec<_> = sources.into_iter().filter(|(name, _)| name != "dialog_base.rs").collect();
         let count = |pattern: &str| sources.iter().map(|(_, text)| text.matches(pattern).count()).sum::<usize>();
         let impls = sources.iter().map(|(_, text)| text.lines().filter(|line| line.starts_with("impl ") && line.contains("Dialog for ")).count()).sum::<usize>();
-        assert_eq!(impls, 34, "діалогів має бути 34 — новий діалог додати до SPEC і цього тесту");
-        // 32 описи і типовий у трейті.
-        assert_eq!(count("fn widgets(&self) -> Vec<"), 33);
+        assert_eq!(impls, 35, "діалогів має бути 35 — новий діалог додати до SPEC і цього тесту");
+        // 33 описи і типовий у трейті.
+        assert_eq!(count("fn widgets(&self) -> Vec<"), 34);
         let escape: Vec<&str> = sources.iter().filter(|(_, text)| text.contains("fn escape(&mut self) -> Escape")).map(|(name, _)| name.as_str()).collect();
         let mut escape = escape;
         escape.sort();

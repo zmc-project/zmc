@@ -78,6 +78,9 @@ pub struct Editor {
     /// Fake half tabs: у відступі стрілки, Backspace і Delete ходять кроком
     /// відступу (`fake_half_tabs` MC; типово, як у MC, увімкнено).
     pub fake_half_tabs: bool,
+    /// Крок відступу й ширина табуляції там, де їх не знає ні файл, ні його
+    /// мова (`editor_tab_spacing` MC, де типово 8, а крок — половина).
+    pub tab_spacing: u32,
     /// Кодова сторінка файлів, що не читаються як UTF-8 (ім'я iconv). Інше —
     /// Alt-e у редакторі.
     pub fallback_codepage: String,
@@ -98,6 +101,9 @@ pub struct Editor {
     pub filesize_threshold: String,
     /// Ширина рядка для Format paragraph (`word_wrap_line_length` MC, 72).
     pub word_wrap_line_length: u32,
+    /// Коли індекс коду оновлюється сам: змінені рядки × хвилини від
+    /// індексації (SPEC §33, LC-4.5); 0 — лише рукою.
+    pub reindex_after: u32,
 }
 
 impl Editor {
@@ -149,6 +155,7 @@ impl Default for Editor {
             wrap: false,
             cursor_after_inserted_block: false,
             fake_half_tabs: true,
+            tab_spacing: 4,
             fallback_codepage: "ISO-8859-1".into(),
             backup_name: "{name}.{n}.bak".into(),
             check_posix_newline: false,
@@ -156,6 +163,7 @@ impl Default for Editor {
             line_numbers: false,
             filesize_threshold: "64M".into(),
             word_wrap_line_length: 72,
+            reindex_after: 3000,
         }
     }
 }

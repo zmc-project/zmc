@@ -12,7 +12,11 @@ use mc_lsp::lsp;
 use mc_text::column::TextPos;
 
 use super::*;
+use crate::sameword::word_at;
 use mc_textfile::usertext::UserText as _;
+
+mod pace;
+mod rename;
 
 /// Запит за позицією курсора (LC-5.2, LC-5.3).
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +25,7 @@ pub(crate) enum Call {
     Usages,
     Hover,
     Implementations,
+    Rename,
 }
 
 /// Місце для переходів: файл, рядок з 0 і стовпець у байтах UTF-8, як їх
@@ -181,6 +186,9 @@ pub(crate) struct LspRegistry {
     hover_ready: HoverReady,
     /// Лічильник `version` для `didChange` (lscode його не читає).
     version: Arc<AtomicI32>,
+    /// Коли востаннє питали, що змінилося після індексації (LC-4.5).
+    paced: Option<std::time::Instant>,
+    paces: std::collections::HashMap<PathBuf, pace::Pace>,
 }
 
 pub(crate) const DEFINITIONS_TITLE: &str = "Definitions";
@@ -615,6 +623,7 @@ impl McShell {
                     this.lsp_show_list(USAGES_TITLE, spots, window, cx);
                 }, window, cx);
             }
+            Call::Rename => self.rename_ask(client, root, at, cx),
             Call::Hover => {
                 let request = client.server.request::<lsp::request::HoverRequest>(
                     lsp::HoverParams { text_document_position_params: at, work_done_progress_params: Default::default() },
@@ -687,21 +696,9 @@ impl McShell {
         self.lscode_with(
             root.clone(),
             Box::new(move |_, client, window, cx| {
-                // Рівно один об'єкт; без `files` — весь проєкт (контракт §3):
-                // порожній масив `arguments` lscode не приймає.
-                let arguments = match files {
-                    Some(files) => {
-                        let uris: Vec<String> = files.iter().filter_map(|path| uri(&root.join(path))).map(|uri| uri.to_string()).collect();
-                        vec![mc_lsp::serde_json::json!({ "files": uris })]
-                    }
-                    None => vec![mc_lsp::serde_json::json!({})],
-                };
-                let request = client.server.request::<lsp::request::ExecuteCommand>(
-                    lsp::ExecuteCommandParams { command: "lscode.reindex".into(), arguments, work_done_progress_params: Default::default() },
-                    REQUEST_TIMEOUT,
-                );
+                let files = files.map(|files| files.iter().filter_map(|path| uri(&root.join(path))).map(|uri| uri.to_string()).collect());
                 cx.spawn_in(window, async move |this, cx| {
-                    let reply = request.await.into_response();
+                    let reply = client.reindex(files).await;
                     this.update_in(cx, |this, _, cx| match reply {
                         // Відповідь стану не міняє: «індексується» ставить лише
                         // `begin` (LC-4.2) — файли, яких опис не стосується,
@@ -931,6 +928,7 @@ impl McShell {
         self.lsp.described.retain(|root| dirs.contains(root));
         self.lsp.checked.retain(|root| dirs.contains(root));
         self.lsp.failed.retain(|root, _| dirs.contains(root));
+        self.lsp.paces.retain(|root, _| dirs.contains(root));
         for running in gone {
             self.lsp_drop_instance(running, cx);
         }
@@ -1106,11 +1104,6 @@ impl McShell {
             Err(text) => self.lsp_message(text, cx),
         }
     }
-}
-
-/// Слово під курсором — пропозиція для пошуку символу.
-fn word_at(text: &str, at: usize) -> String {
-    text.part(text.word_around(text.clip(at), |c| c.is_alphanumeric() || c == '_')).to_string()
 }
 
 fn spot(location: &lsp::Location) -> Option<Spot> {

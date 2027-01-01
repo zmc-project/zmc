@@ -159,6 +159,7 @@ fn reparse_on_new_languages(registry: &Arc<LanguageRegistry>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while changes.next().await.is_some() {
             cx.update(|cx| {
+                crate::indent::languages_changed(cx);
                 let buffers = &mut cx.global_mut::<Languages>().buffers;
                 buffers.retain(|buffer| buffer.upgrade().is_some());
                 let open: Vec<_> = buffers.iter().filter_map(WeakEntity::upgrade).collect();

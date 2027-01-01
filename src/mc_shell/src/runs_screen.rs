@@ -152,7 +152,7 @@ impl McShell {
         if self.session.shell.main_log_mut().full.as_ref().is_some_and(|full| full.loading) {
             return;
         }
-        let room = self.screen_rows(window).saturating_sub(1).max(1);
+        let room = self.main_log_room(window);
         let rows = self.main_log_rows();
         let (start, _) = main_log_window(rows.len(), room, self.session.shell.main_log().scroll);
         let (up, _) = above(&self.session.shell.main_log().glide, &self.metrics);
@@ -245,11 +245,15 @@ impl McShell {
         LogRows { rows, full }
     }
 
+    /// Рядки журналу над Prompt, що буває й на кілька рядків (SH-7.13).
+    fn main_log_room(&self, window: &Window) -> usize {
+        self.screen_rows(window).saturating_sub(self.runs_prompt_rows(window)).max(1)
+    }
+
     /// Main log на весь екран: записи й Prompt унизу.
     pub(crate) fn render_main_log(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let screen_rows = self.screen_rows(window);
         let columns = self.window_columns(window);
-        let room = screen_rows.saturating_sub(1);
+        let room = self.main_log_room(window);
         let rows = self.main_log_rows();
         let (start, _) = main_log_window(rows.len(), room, self.session.shell.main_log().scroll);
         // Малюється показане: воно відстає від місця (GL-5.3).
@@ -335,6 +339,10 @@ impl McShell {
             .overflow_hidden()
             .bg(palette.default_bg)
             .child(div().absolute().left_0().top(-over).w_full().h(line_height * (room + 1) as f32).child(grid.size_full()))
+            // Рядок згорнутого виводу — кнопка: подвійний клік слова не бере.
+            .children(folds.iter().map(|(row, _)| {
+                div().absolute().left_0().top(line_height * *row as f32 - over).w_full().h(line_height).child(mc_widget::screen::record_click())
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -351,7 +359,7 @@ impl McShell {
                 }
                 cx.notify();
             }));
-        div().size_full().flex().flex_col().bg(palette.default_bg).child(log).child(self.render_prompt_line(columns)).into_any_element()
+        div().size_full().flex().flex_col().bg(palette.default_bg).child(log).child(self.render_prompt_line(columns, window)).into_any_element()
     }
 
     /// Поле Prompt шириною `width`: набраний рядок, кнопка історії, миша
@@ -368,9 +376,7 @@ impl McShell {
                 .child(Input::new(found, 200).render_field(style, &self.metrics, width.saturating_sub(label_width), focused))
                 .into_any_element();
         }
-        // Вставка кількох рядків видна цілою й підсвіченою, поки її не
-        // виконали чи не прибрали Esc (SH-7.8).
-        let line_style = if self.prompt.line().value().contains('\n') { self.theme.input } else { style };
+        let line_style = self.prompt_style();
         let history = self.prompt.history_button().is_some();
         let field = self.prompt.line().render_field_with_history(line_style, &self.metrics, width, self.prompt.history_button(), focused);
         // `input_mouse_callback`: клік ставить курсор на знак під мишею, клік
@@ -380,12 +386,17 @@ impl McShell {
         mc_widget::on_cell_select(
             field,
             &self.metrics,
-            move |column, _, _, window, cx| {
+            move |column, _, event, window, cx| {
+                let clicks = event.click_count;
+                // Слово в Prompt узяв він, а не сітка Shell під ним.
+                if clicks >= 2 {
+                    cx.stop_propagation();
+                }
                 this.update(cx, |shell, cx| {
                     if history && column + 3 >= width {
                         shell.command_history_list(&CommandHistory, window, cx);
                     } else {
-                        shell.prompt.line_mut().click(column);
+                        shell.prompt_clicked(mc_widget::input_rows::Place::Line(column), clicks, cx);
                     }
                     cx.notify();
                 })
@@ -521,7 +532,7 @@ impl McShell {
 
     /// Прокрутка Main log клавішами.
     pub(crate) fn main_log_key(&mut self, keystroke: &gpui::Keystroke, window: &Window, cx: &mut Context<Self>) -> bool {
-        let page = self.screen_rows(window).saturating_sub(2).max(1);
+        let page = self.main_log_room(window).saturating_sub(1).max(1);
         let max = self.main_log_max_scroll(window);
         let m = &keystroke.modifiers;
         match keystroke.key.as_str() {
@@ -541,7 +552,7 @@ impl McShell {
     /// Інакше Ctl-Home і колесо за верх давали «мертву зону», з якої PgDn
     /// не виводив.
     fn main_log_max_scroll(&self, window: &Window) -> usize {
-        let room = self.screen_rows(window).saturating_sub(1).max(1);
+        let room = self.main_log_room(window);
         self.main_log_rows().len().saturating_sub(room)
     }
 
@@ -586,7 +597,7 @@ impl McShell {
                                 _ => rows.rows.iter().position(|row| matches!(row, Row::Output(_, true))).map(|index| rows.place(index)),
                             };
                             if let Some(row) = at {
-                                let room = this.screen_rows(window).saturating_sub(1).max(1);
+                                let room = this.main_log_room(window);
                                 this.session.shell.main_log_mut().stand(rows.len().saturating_sub(row + 1).saturating_sub(room / 2));
                             }
                         }
@@ -629,6 +640,16 @@ impl McShell {
         };
         let columns = self.window_columns(window);
         let prompt = prompt.map(|place| {
+            // Набране в кілька рядків — блок на всю ширину, із запрошенням на
+            // першому (SH-7.13).
+            if let Some(block) = self.prompt_block(window) {
+                return div()
+                    .absolute()
+                    .top(self.metrics.line_height * block.top as f32)
+                    .left_0()
+                    .w_full()
+                    .child(self.render_prompt_block(block, columns, focused));
+            }
             let col = usize::from(place.col).min(columns.saturating_sub(1));
             div()
                 .absolute()
@@ -640,6 +661,8 @@ impl McShell {
                 .child(self.prompt_field(columns - col, focused))
         });
         let line_height = self.metrics.line_height;
+        // Блок Prompt під запрошенням не вліз — сітка їде вгору разом із ним.
+        let lift = line_height * self.shell_lift(Scroller::Shell(id)) as f32;
         let rows = self.screen_rows(window) + 2;
         let height = line_height * (rows - 2) as f32;
         let grid = div()
@@ -651,7 +674,7 @@ impl McShell {
                 div()
                     .absolute()
                     .left_0()
-                    .top(-shift)
+                    .top(-shift - lift)
                     .w_full()
                     .h(line_height * rows as f32)
                     .child(crate::strip::term_grid(cells, cursor, &self.metrics, &self.theme.palette))
@@ -671,14 +694,14 @@ impl McShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.shell_mouse(id, event.position, true, event.modifiers.shift, cx);
+                    this.shell_mouse(id, event.position, Some(event.click_count), event.modifiers.shift, cx);
                     this.terminal_press(Scroller::Shell(id), event.position, height);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    this.shell_mouse(id, event.position, false, event.modifiers.shift, cx);
+                    this.shell_mouse(id, event.position, None, event.modifiers.shift, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
@@ -726,14 +749,14 @@ impl McShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.run_mouse(id, event.position, true, event.modifiers.shift, cx);
+                    this.run_mouse(id, event.position, Some(event.click_count), event.modifiers.shift, cx);
                     this.terminal_press(Scroller::Run(id), event.position, height);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    this.run_mouse(id, event.position, false, event.modifiers.shift, cx);
+                    this.run_mouse(id, event.position, None, event.modifiers.shift, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
@@ -758,26 +781,19 @@ impl McShell {
     }
 
     /// Миша на Run screen: звіт програмі, якщо вона просила (на живому екрані й
-    /// без Sht), інакше виділення.
-    pub(crate) fn run_mouse(&mut self, id: u64, position: gpui::Point<Pixels>, pressed: bool, shift: bool, cx: &mut Context<Self>) {
+    /// без Sht), інакше виділення. `clicks` — натиснули й котрий це клік поспіль,
+    /// `None` — відпустили.
+    pub(crate) fn run_mouse(&mut self, id: u64, position: gpui::Point<Pixels>, clicks: Option<usize>, shift: bool, cx: &mut Context<Self>) {
         let at = self.screen_cell(position);
-        let point = self.terminal_point(Scroller::Run(id), position);
         let Some(run) = self.session.shell.runs.get_mut(id) else { return };
         if !shift
             && run.scroll().is_none()
-            && let Some(bytes) = run.canvas().mouse_report(at, 0, pressed, false)
+            && let Some(bytes) = run.canvas().mouse_report(at, 0, clicks.is_some(), false)
         {
             run.handle().input(&bytes);
             return;
         }
-        // Протягнуте лишається виділеним для явної команди копіювання: у
-        // PRIMARY — лише Sht-протягування, виділенням вікна (B-189).
-        if pressed {
-            run.set_selection(point.map(|p| (p, p)));
-        } else if !run.selection().is_some_and(|(a, b)| a != b) {
-            run.set_selection(None);
-        }
-        cx.notify();
+        self.terminal_select(Scroller::Run(id), position, clicks, cx);
     }
 
     /// Протягування: виділення до точки під мишею.
@@ -791,13 +807,7 @@ impl McShell {
             run.handle().input(&bytes);
             return;
         }
-        let point = self.terminal_point(Scroller::Run(id), position);
-        if let Some(run) = self.session.shell.runs.get_mut(id)
-            && let (Some((start, _)), Some(point)) = (run.selection(), point)
-        {
-            run.set_selection(Some((start, point)));
-            cx.notify();
-        }
+        self.terminal_select_to(Scroller::Run(id), position, cx);
     }
 
     pub(crate) fn run_wheel(&mut self, id: u64, at: (usize, usize), delta: gpui::ScrollDelta, up: bool, cx: &mut Context<Self>) {

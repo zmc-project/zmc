@@ -207,9 +207,16 @@ pub(super) async fn open_replica(
     let (id, slot, base) = doc.borrow_mut().add_listener(listener).ok_or(VfsError::NotFound)?;
     let replica = Rc::new(Replica { id, bond: RefCell::new(Bond::Live(doc)), entry, docs, listener: slot, drafts });
     let mut unclaimed = Unclaimed(Some(replica));
-    for chunk in base.as_bytes().chunks(64 * 1024) {
+    let mut sent = 0;
+    while sent < base.len() {
+        let end = base.len().min(sent + 64 * 1024);
+        let mut chunk = Vec::with_capacity(end - sent);
+        for piece in base.bytes_in_range(sent..end) {
+            chunk.extend_from_slice(piece);
+        }
+        sent = end;
         let mut write = sink.write_request();
-        write.get().set_chunk(chunk);
+        write.get().set_chunk(&chunk);
         write.send().await.map_err(|err| VfsError::Protocol(err.to_string()))?;
     }
     sink.end_request().send().promise.await.map_err(|err| VfsError::Protocol(err.to_string()))?;

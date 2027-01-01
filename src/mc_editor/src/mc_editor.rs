@@ -17,6 +17,7 @@ mod line_axer;
 pub mod marks;
 mod offsets;
 mod shown;
+pub mod indent;
 mod syntax;
 
 pub use line_axer::{CONTINUATION_INDENT, LineAxer};
@@ -309,6 +310,8 @@ pub struct McEditor {
     marks: Option<Marks>,
     /// Що зараз підсвічено як виділення — щоб не перемальовувати зайве.
     shown_marks: RefCell<Vec<Range<usize>>>,
+    /// Підсвічені зараз однакові слова (`show_same_words`).
+    shown_same: RefCell<Vec<Range<usize>>>,
     /// Виділення Zed, яке вже перенесено у виділення (миша).
     mirrored: RefCell<Vec<Range<usize>>>,
     /// Байт, звідки тягнуть мишею (I-4.17e): береться з точки натискання на
@@ -448,6 +451,7 @@ impl McEditor {
         cx: &mut Context<T>,
     ) -> Self {
         let Loaded { path, buffer, cr_breaks, charset, saved } = loaded;
+        indent::take_from_text(&buffer, cx);
         let mut editor = Self::on_buffer(path, buffer, window, cx);
         if let Some(saved) = saved {
             editor.saved = saved;
@@ -786,6 +790,7 @@ impl McEditor {
             saved,
             marks: None,
             shown_marks: RefCell::new(Vec::new()),
+            shown_same: RefCell::new(Vec::new()),
             mirrored: RefCell::new(Vec::new()),
             drag_from: None,
             wrap_on: Cell::new(false),
@@ -801,8 +806,8 @@ impl McEditor {
     /// Fake half tabs (`right_of_four_spaces`, `left_of_four_spaces`): курсор у
     /// відступі (перед ним на рядку лише пробіли й таби), на межі кроку
     /// відступу, і позаду (`forward == false`) чи попереду — цілий крок
-    /// пробілами. Результат — довжина кроку в байтах. Крок — відступ мови
-    /// (`tab_size`): у MC пів табуляції з восьми — ті самі чотири пробіли.
+    /// пробілами. Результат — довжина кроку в байтах. Крок — відступ файла
+    /// (`indent`), а не пів табуляції з восьми, як у MC.
     fn half_tab<T: 'static>(&self, forward: bool, cx: &mut Context<T>) -> Option<usize> {
         if !self.fake_half_tabs {
             return None;
@@ -1501,6 +1506,46 @@ impl McEditor {
                 );
             }
             _ => editor.clear_highlights(editor::HighlightKey::BufferSearchHighlights, cx),
+        });
+    }
+
+    /// Слово `word` усюди в показаному тексті — стилем `style`; `None` —
+    /// підсвітки нема. Знайдене пошуком лишається своїм кольором.
+    pub fn show_same_words<T: 'static>(&self, word: Option<&str>, style: mc_theme::Style, cx: &mut Context<T>) {
+        const KEY: editor::HighlightKey = editor::HighlightKey::DocumentHighlightRead;
+        /// Довгий рядок без переносу входить у показане цілком.
+        const LIMIT: usize = 1 << 20;
+        let ranges = word.map_or_else(Vec::new, |word| {
+            let snapshot = self.snapshot(cx);
+            let (first, last) = self.visible_points(cx);
+            let start = offsets::byte(snapshot.point_to_offset(text::Point::new(first.0, 0)));
+            let end = offsets::byte(snapshot.point_to_offset(text::Point::new(last.0, snapshot.line_len(multi_buffer::MultiBufferRow(last.0)))));
+            let text = self.text_range(start..end.min(start + LIMIT), cx);
+            same_words(&text, word).map(|at| start + at..start + at + word.len()).collect()
+        });
+        if *self.shown_same.borrow() == ranges {
+            return;
+        }
+        *self.shown_same.borrow_mut() = ranges.clone();
+        self.editor.update(cx, |editor, cx| {
+            if ranges.is_empty() {
+                editor.clear_highlights(KEY, cx);
+                return;
+            }
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let found: Vec<Range<usize>> = editor
+                .text_highlights(editor::HighlightKey::BufferSearchHighlights, cx)
+                .map(|(_, found)| found.iter().map(|range| offsets::byte(range.start.to_offset(&snapshot))..offsets::byte(range.end.to_offset(&snapshot))).collect())
+                .unwrap_or_default();
+            let anchors = ranges
+                .into_iter()
+                .filter(|range| !found.iter().any(|found| found.start < range.end && range.start < found.end))
+                .map(|range| {
+                    let range = offsets::range(&snapshot, range);
+                    snapshot.anchor_before(range.start)..snapshot.anchor_before(range.end)
+                })
+                .collect();
+            editor.highlight_text(KEY, anchors, HighlightStyle { color: Some(style.fg), background_color: Some(style.bg), ..Default::default() }, cx);
         });
     }
 
@@ -2222,6 +2267,20 @@ impl McEditor {
     }
 }
 
+/// Знак слова: літера, цифра, `_`.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Початки `word` у `text`, де воно стоїть цілим словом.
+fn same_words<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    text.match_indices(word).map(|(at, _)| at).filter(move |at| {
+        let before = text.get(..*at).and_then(|before| before.chars().next_back());
+        let after = text.get(at + word.len()..).and_then(|after| after.chars().next());
+        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+    })
+}
+
 /// Тло рядка закладки з теми (`mc_theme::BookmarkColors`).
 fn bookmark_bg(cx: &gpui::App, kind: BookmarkKind) -> gpui::Hsla {
     cx.try_global::<mc_theme::BookmarkColors>().map_or(gpui::Hsla::default(), |colors| match kind {
@@ -2346,4 +2405,16 @@ fn wrap_width(editor: &mut editor::Editor, wrap_on: bool, width: gpui::Pixels, w
     }
     let gutter = editor.snapshot(window, cx).gutter_dimensions(font_id, font_size, &style, window, cx);
     Some(width - gutter.width - gutter.margin - em_width * 2.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn те_саме_слово_лише_цілим() {
+        let text = "side sideways (side) їside inside side_1 side";
+        let at: Vec<usize> = same_words(text, "side").collect();
+        assert_eq!(at, [0, 15, text.len() - 4]);
+    }
 }

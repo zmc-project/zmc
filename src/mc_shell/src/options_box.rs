@@ -264,8 +264,9 @@ fn form(kind: OptionsBox) -> Form {
                                 Check("Full file &name", (D, "full_file_name")),
                             ],
                         ),
-                        group("Tabulation", vec![Check("&Fake half tabs", ("Tabs", "fake_half_tabs"))]),
+                        group("Tabulation", vec![Check("&Fake half tabs", ("Tabs", "fake_half_tabs")), Field("Tab spacing:", ("Tabs", "tab_spacing"))]),
                         group("Languages", vec![Field("&Preload:", ("Languages", "preload_languages"))]),
+                        group("Code index", vec![Field("&Reindex after:", ("Code index", "reindex_after"))]),
                     ],
                     vec![group(
                         O,

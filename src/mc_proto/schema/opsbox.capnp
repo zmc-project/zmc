@@ -906,6 +906,8 @@ interface RunSink {
   # Копії Run повернуто на місце на кінці процесу; невдалі — тут (EN-4.4).
   # Новий приймач отримує їх знімком, доки Run не забуто.
   copiesReturned @5 (failures :List(CopyFailure)) -> ();
+  # На Ctl-z програма віддала термінал; Opsbox її вже розбудив (SH-4.10).
+  suspended @6 () -> ();
 }
 
 enum RunState { running @0; waiting @1; reading @2; finished @3; }

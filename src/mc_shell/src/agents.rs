@@ -469,9 +469,9 @@ impl McShell {
                 }
             })
             .selected(at)
-            .keys(crate::chooser::ChooserKeys::Rows)
-            .on_key(move |this, key, index, list, _, cx| {
-                this.chat_key(key, index, &keys.0, &keys.1, list, cx);
+            .keys(crate::chooser::ChooserKeys::Rows("chats"))
+            .on_key(move |this, command, index, list, _, cx| {
+                this.chat_key(command, index, &keys.0, &keys.1, list, cx);
             })
             .window(rows, width)
             .boxed(),
@@ -525,12 +525,13 @@ impl McShell {
         }
     }
 
-    /// F7, F8, F9 у діалозі chats (CS-5.5 — CS-5.7); після F8 і F9 людина
+    /// `Search`, `Delete` і `RemoveScreenshots` у діалозі chats (CS-5.5 — CS-5.7); після F8 і F9 людина
     /// повертається до списку (PJ-4.1).
-    pub(crate) fn chat_key(&mut self, key: &str, index: usize, project: &str, chats: &[mc_session::agent::ClaudeChat], list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn chat_key(&mut self, command: crate::chooser::RowCommand, index: usize, project: &str, chats: &[mc_session::agent::ClaudeChat], list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
+        use crate::chooser::RowCommand;
         let (project, chats) = (project.to_string(), chats.to_vec());
-        // F7 — пошук у транскриптах chats проєкту.
-        if key == "f7" {
+        // Пошук у транскриптах chats проєкту.
+        if command == RowCommand::Search {
             self.dismiss(list, cx);
             self.modals.show(crate::input_dialog::InputDialog::new("Chats", "Search chats for:".into(), Input::new("", 40), move |this, value, window, cx| {
                 this.search_chats(project, chats, value, window, cx);
@@ -538,11 +539,11 @@ impl McShell {
             cx.notify();
             return true;
         }
-        if key == "f9" {
+        if command == RowCommand::RemoveScreenshots {
             self.strip_ask(project, chats, index, list, cx);
             return true;
         }
-        if !matches!(key, "f8" | "delete") {
+        if command != RowCommand::Delete {
             return false;
         }
         let Some(chat) = index.checked_sub(1).and_then(|i| chats.get(i).cloned()) else {
@@ -563,7 +564,7 @@ impl McShell {
         true
     }
 
-    /// F9 у діалозі chats (CS-5.7): питання з розміром до й після, порахованим
+    /// `RemoveScreenshots` у діалозі chats (CS-5.7): питання з розміром до й після, порахованим
     /// на хості без зміни файла. Відкритий chat не чіпається: відмову `Live`
     /// дає сама дія (PT-6.28). Список лишається під питанням і
     /// повідомленнями (PJ-4.1).

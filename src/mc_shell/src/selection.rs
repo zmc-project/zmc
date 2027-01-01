@@ -20,11 +20,22 @@ use gpui::{
 use mc_widget::screen::{Cell, CellRect, Grid, ScreenRecorder, selection_rows};
 
 /// Знаки слова, крім літер і цифр, — `word-char-exceptions` gnome-terminal:
-/// Sht-подвійний клік бере шлях чи адресу цілком.
+/// подвійний клік бере шлях чи адресу цілком.
 const WORD_CHARS: &str = "-,./?%&#:_=+@~";
 
-fn is_word_char(ch: char) -> bool {
+pub(crate) fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || WORD_CHARS.contains(ch)
+}
+
+/// Межі слова навколо знака `at` (включно) — для термінала, чий текст лежить
+/// у документі, а не в сітці. Не слово — `None`.
+pub(crate) fn word_in(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    // Знак нульової ширини належить знаку ліворуч, як у клітинці сітки.
+    let in_word = |ch: &char| is_word_char(*ch) || mc_text::display_width(ch.encode_utf8(&mut [0; 4])) == 0;
+    chars.get(at).filter(|ch| in_word(ch))?;
+    let first = at - chars[..at].iter().rev().take_while(|ch| in_word(ch)).count();
+    let last = at + chars[at + 1..].iter().take_while(|ch| in_word(ch)).count();
+    Some((first, last))
 }
 
 /// Межі слова в рядку `row` навколо `col`, не за краями бокса `rect`
@@ -48,6 +59,14 @@ fn word_at(grid: &Grid, rect: CellRect, row: usize, col: usize) -> Option<(usize
         last += 1;
     }
     Some((first, last))
+}
+
+/// Узяте кліком поспіль: подвійний — слово під курсором, потрійний — рядок
+/// бокса. Не слово чи клітинка рамки — `None`.
+fn clicked(grid: &Grid, (row, col): (usize, usize), clicks: usize, kind: SelectionKind) -> Option<ScreenSelection> {
+    let rect = grid.box_at(row, col)?;
+    let (first, last) = if clicks >= 3 { (rect.left, rect.right) } else { word_at(grid, rect, row, col)? };
+    Some(ScreenSelection { kind, rect, anchor: (row, first), head: (row, last), dragging: true, word: true })
 }
 
 /// Частка відтінку теми в тлі виділення Sht (I-4.17).
@@ -80,7 +99,7 @@ pub(crate) struct ScreenSelection {
     anchor: (usize, usize),
     head: (usize, usize),
     dragging: bool,
-    /// Слово з Sht-подвійного кліку: протягування його не міняє, а
+    /// Слово чи рядок із кліків поспіль: протягування його не міняє, а
     /// відпускання не скидає, хоч би слово було й з одного знака.
     word: bool,
 }
@@ -255,19 +274,7 @@ impl McShell {
     /// позначені файли — постійні позначки MC, їх нове виділення не знімає.
     pub(crate) fn fresh_selection(&mut self, cx: &mut Context<Self>) {
         self.selection = None;
-        match self.selected_terminal() {
-            Some(crate::runs::ShellScreen::Run(id)) => {
-                if let Some(run) = self.session.shell.runs.get_mut(id) {
-                    run.set_selection(None);
-                }
-            }
-            Some(crate::runs::ShellScreen::Shell(id)) => {
-                if let Some(shell) = self.session.shell.shells.get_mut(id) {
-                    shell.set_selection(None);
-                }
-            }
-            Some(crate::runs::ShellScreen::Runs) | None => {}
-        }
+        self.unselect_terminal();
         if let Some(input) = self.input_field() {
             input.unmark();
         }
@@ -303,33 +310,10 @@ impl McShell {
         if self.active_markdown().is_some() && grid.drag_owner(row, col) == mc_widget::screen::DragOwner::Gesture {
             return false;
         }
-        // Sht-подвійний клік (B-088): слово під курсором, у межах бокса.
-        if event.click_count == 2 {
-            self.selection = grid.box_at(row, col).and_then(|rect| {
-                let (first, last) = word_at(&grid, rect, row, col)?;
-                Some(ScreenSelection {
-                    kind: SelectionKind::Primary,
-                    rect,
-                    anchor: (row, first),
-                    head: (row, last),
-                    dragging: true,
-                    word: true,
-                })
-            });
-            cx.notify();
-            return true;
-        }
-        // Sht-потрійний клік — рядок бокса, а не зняте виділення
-        // (codeReview260929 WGF #89).
-        if event.click_count >= 3 {
-            self.selection = grid.box_at(row, col).map(|rect| ScreenSelection {
-                kind: SelectionKind::Primary,
-                rect,
-                anchor: (row, rect.left),
-                head: (row, rect.right),
-                dragging: true,
-                word: true,
-            });
+        // Sht-подвійний клік (B-088) — слово в межах бокса, потрійний — рядок
+        // бокса, а не зняте виділення (codeReview260929 WGF #89).
+        if event.click_count >= 2 {
+            self.selection = clicked(&grid, (row, col), event.click_count, SelectionKind::Primary);
             cx.notify();
             return true;
         }
@@ -358,7 +342,21 @@ impl McShell {
             return false;
         };
         let grid = ScreenRecorder::grid(cx);
-        let target = match grid.drag_owner(cell.0, cell.1) {
+        let owner = grid.drag_owner(cell.0, cell.1);
+        // Клік поспіль там, де він нічого не робить, бере слово чи рядок, як із
+        // Sht, але для Ctl-Ins (I-4.17f). У діалозі й меню кліки — їхні.
+        if event.click_count >= 2
+            && !m.alt
+            && owner == mc_widget::screen::DragOwner::Window
+            && !matches!(self.input_layer().top(), crate::input::InputLayer::Menu | crate::input::InputLayer::Modal)
+            && let Some(selection) = clicked(&grid, cell, event.click_count, SelectionKind::Clip)
+            && !grid.selected_text(selection.rect, selection.anchor, selection.head).is_empty()
+        {
+            self.fresh_selection(cx);
+            self.selection = Some(selection);
+            return true;
+        }
+        let target = match owner {
             // Термінал і Markdown ставлять своє виділення самі, уже після шару
             // миші: попереднє — геть (MK-1.3, R-347).
             mc_widget::screen::DragOwner::Gesture => {
@@ -371,8 +369,8 @@ impl McShell {
             },
             // Alt-протягування поза елементами з власним виділенням лишено
             // під перетягування файлів (PRD V-7.9): натискання йде одразу.
-            mc_widget::screen::DragOwner::Window if m.alt => return false,
-            mc_widget::screen::DragOwner::Window => PressTarget::Window(grid.box_at(cell.0, cell.1)),
+            mc_widget::screen::DragOwner::Window | mc_widget::screen::DragOwner::Click if m.alt => return false,
+            mc_widget::screen::DragOwner::Window | mc_widget::screen::DragOwner::Click => PressTarget::Window(grid.box_at(cell.0, cell.1)),
         };
         let span = grid.owner_span(cell.0, cell.1);
         let layer = self.press_layer();
@@ -449,6 +447,9 @@ impl McShell {
     fn selection_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.mouse_replay {
             return false;
+        }
+        if event.button == MouseButton::Left {
+            self.remember_terminal_selection(cx);
         }
         // Відпускання там само, де натиснули, — клік: він знімає паузу
         // (ST-5.3, MK-3.3); протягування з Sht чи без паузу лишає.
@@ -555,7 +556,11 @@ impl McShell {
                     }
                 }
             }
-            SelectTarget::Prompt => self.prompt.line_mut().mark_columns(from, to),
+            SelectTarget::Prompt => {
+                let (cell, span) = (press.cell, press.span);
+                let to = ScreenRecorder::cell_near(cx, head).unwrap_or(cell);
+                self.prompt_dragged(cell, to, span, window);
+            }
             // Протягування ставить фокус у поле, як клік, — позначене буває
             // лише там, де його видно й бере копіювання (MK-1.4, R-45).
             SelectTarget::Field(ticket, id) => {

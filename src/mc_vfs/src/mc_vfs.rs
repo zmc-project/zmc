@@ -33,7 +33,7 @@ pub use machine::{Machine, comparable, inside, known_machine, local_machine_id, 
 pub use open::{Hold, archive_index, cached_archives, free_archives, hold, held, under};
 pub use ops::{Executor, executor, from_host, on_host};
 pub use pump::{copy_file, local_copy, pump};
-pub use source::{Access, ChunkSender, Source, Window, read, read_all};
+pub use source::{Access, ChunkSender, Source, Window, read, read_all, read_all_under};
 pub use temp::{TempCopy, TempDir, clean_temp_root};
 pub use meta::{AttributeFailure, AttributeStep, Attributes, Caps, DirEntry, FileType, Meta, ModeMasks, Stamp, Times, is_safe_name};
 pub use path::{DocPlace, MD_PREFIX, OPS_PREFIX, Server, Space, Stored, TAR_PREFIX, VfsPath};

@@ -158,7 +158,7 @@ fn main() {
         // Елемент редактора звертається до активної теми Zed при кожному кадрі.
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         // Крейти Zed беруть звідси версію застосунку (`AppVersion`).
-        release_channel::init("0.21.2".parse().expect("версія"), cx);
+        release_channel::init("0.22.0".parse().expect("версія"), cx);
 
         // Symlink робочого keymap — лише тут, на старті (SPEC key-place
         // KP-3.1); keymap, що не читається разом із `legacy` пакета, — пакет
@@ -483,6 +483,8 @@ action_table! {
         "PromptRight" => mc_shell::PromptRight,
         "PromptHome" => mc_shell::PromptHome,
         "PromptEnd" => mc_shell::PromptEnd,
+        "PromptUp" => mc_shell::PromptUp,
+        "PromptDown" => mc_shell::PromptDown,
         "Shell" => Shell,
         "ShowShell" => mc_shell::ShowShell,
         "ViewLast" => mc_shell::ViewLast,
@@ -636,6 +638,8 @@ action_table! {
         "HalfPageUp" => HalfPageUp,
         "FindAgain" => FindAgain,
         "FindSuspend" => FindSuspend,
+        "Clear" => mc_shell::Clear,
+        "RemoveScreenshots" => mc_shell::RemoveScreenshots,
         "Right" => Right,
         "ChownSetAll" => ChownSetAll,
         "ChownSetGroups" => ChownSetGroups,
@@ -776,6 +780,7 @@ editor_table! {
         "Find" => Box::new(mc_shell::LspDefinition),
         "FindUsages" => Box::new(mc_shell::LspUsages),
         "TypeInfo" => Box::new(mc_shell::LspHover),
+        "RenameSymbol" => Box::new(mc_shell::LspRename),
         "Search" => Box::new(mc_shell::EditorSearch),
         "SearchContinue" => Box::new(mc_shell::EditorSearchContinue),
         "Replace" => Box::new(mc_shell::EditorReplace),
@@ -823,6 +828,7 @@ fn viewer_action(command: &str) -> Option<Box<dyn gpui::Action>> {
         "FilePrev" => Box::new(mc_shell::ViewerFilePrev),
         // У переглядачі History — переглянуті й редаговані файли.
         "History" => Box::new(mc_shell::EditorViewerHistory),
+        "Refresh" => Box::new(mc_shell::Refresh),
         // Позначене — у буфер обміну командою вікна (MK-2.1).
         "Store" => Box::new(mc_shell::ClipboardCopy),
         _ => return None,

@@ -680,8 +680,9 @@ impl Doc {
 
     /// Нова репліка Pult: номер, слот приймача зі знімком першою подією
     /// (EN-9.1) — правки від відкриття поверх тексту основи — і текст
-    /// основи для потоку. Закритий документ репліки не дає.
-    pub(super) fn add_listener(&mut self, listener: document_listener::Client) -> Option<(u16, Rc<Slot<document_listener::Client>>, String)> {
+    /// основи для потоку — без копії: спільні вузли Rope. Закритий документ
+    /// репліки не дає.
+    pub(super) fn add_listener(&mut self, listener: document_listener::Client) -> Option<(u16, Rc<Slot<document_listener::Client>>, text::Rope)> {
         if self.closed {
             return None;
         }
@@ -691,7 +692,7 @@ impl Doc {
         let ops: Vec<Operation> = self.buffer.operations().values().cloned().collect();
         slot.attach(None, listener, &Listening { doc: self, ops: &ops });
         self.listeners.insert(replica, slot.clone());
-        Some((replica, slot, self.buffer.base_text().to_string()))
+        Some((replica, slot, self.buffer.base_text().clone()))
     }
 
     /// Pult підключився знову (P-5.8): приймач у слот `slot` і правки, яких

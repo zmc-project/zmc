@@ -254,14 +254,17 @@ impl<'a> Shown<'a> {
     }
 }
 
-/// Продовження екрана файла після запису (OP-4.3): закриття, що чекає
-/// запису, і що показати після нього.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum AfterSave {
-    /// Закрити екран («Save before close?», вихід).
-    Close,
-    /// Закрити й показати сусідній файл (FileNext / FilePrev).
+/// Що зробити, коли екран файла закрито. Їде з самим закриттям — через
+/// питання «Save before close?» і запис, якого воно чекає (OP-4.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AfterClose {
+    /// Лише закрити (F10, Esc, вихід): панелі — як їх лишили.
+    #[default]
+    Nothing,
+    /// Показати сусідній файл (FileNext / FilePrev).
     View(VfsPath),
+    /// Стати в панелі на закритий файл (F3, I-18.11).
+    Land,
 }
 
 /// Файл на екрані: шлях, тіло, документ і стан екрана. Створює й перемикає
@@ -275,6 +278,9 @@ pub(crate) struct FileScreen {
     pub(super) path: DocPlace,
     /// Тіло екрана (SB-1.1): що показано й що чекає.
     pub(super) body: Body,
+    /// Панель, з якої файл відкрито: на неї веде F3 (`AfterClose::Land`).
+    /// `None` — відкрито не з панелей.
+    pub(crate) from: Option<crate::Side>,
     /// Документ Opsbox, чия репліка — буфер редактора й вигляду сирців.
     pub(super) doc: Option<crate::doclink::DocLink>,
     /// Ключ пункту списку сесії, кешем якого є екран (bigjob screen-cache
@@ -287,7 +293,7 @@ pub(crate) struct FileScreen {
     /// запис скінчиться вдало. Є лише, поки закриття чекає; читають і міняють
     /// його лише методи екрана (SPEC save-end SE-3.1). Продовження належить
     /// екрану, а не вікну, і зникає з ним (SPEC dialog-continuation §1).
-    after_save: Option<AfterSave>,
+    after_save: Option<AfterClose>,
     /// Версія буфера, яку зараз пише Opsbox (OP-4.3): друге F2 тієї самої
     /// версії не пише вдруге, а після правки під час запису — пише.
     pub(crate) saving: Option<clock::Global>,
@@ -331,6 +337,7 @@ impl FileScreen {
         Self {
             path: path.clone(),
             body,
+            from: None,
             doc: None,
             key: None,
             after_save: None,
@@ -433,22 +440,26 @@ impl FileScreen {
         self.after_save.is_some()
     }
 
-    /// Закриття чекатиме запису й після нього покаже `next` (FileNext).
+    /// Закриття чекатиме запису, а після нього — `next`.
     /// Закриття, що вже чекає, лишається своїм: його не переписує ні
     /// FileNext, ні друге «Yes» (R-202).
-    pub(crate) fn await_close(&mut self, next: Option<VfsPath>) {
+    pub(crate) fn await_close(&mut self, next: AfterClose) {
         if self.after_save.is_none() {
-            self.after_save = Some(next.map_or(AfterSave::Close, AfterSave::View));
+            self.after_save = Some(next);
         }
     }
 
     /// Запис, якого чекало закриття, скінчився вдало: закриття знято, і ось
-    /// що показати далі.
-    pub(crate) fn take_close(&mut self) -> Option<VfsPath> {
-        match self.after_save.take() {
-            Some(AfterSave::View(next)) => Some(next),
-            _ => None,
-        }
+    /// що далі.
+    pub(crate) fn take_close(&mut self) -> AfterClose {
+        self.after_save.take().unwrap_or_default()
+    }
+
+    /// Файл, на який F3 ставить панель. Вивід команди й копія файла Pult
+    /// лежать у службових каталогах: вести туди панель нема чого.
+    pub(crate) fn landing(&self) -> Option<&VfsPath> {
+        let output = self.filter.is_some() || self.view().and_then(FileView::viewer).is_some_and(|viewer| viewer.command.is_some());
+        self.named().filter(|_| !output && self.pult_target().is_none())
     }
 
     /// Екран лишається відкритим: закриття, що чекало, скасовано.

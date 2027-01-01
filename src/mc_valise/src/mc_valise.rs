@@ -321,20 +321,30 @@ pub struct Entry {
     pub pointer: Option<String>,
 }
 
-/// Конфіг валізи запису `entry` каталогу `dir`; поінтер чи нечитаний —
-/// `None` (OP-8.2: валізи на диску читає лише `mc_valise`).
+/// Файли запису `entry` каталогу `dir` на цій машині: сама валіза, а для
+/// поінтера — кеш його оригіналу. `None` — ціль поінтера не розбирається.
+fn store_of(dir: &Path, entry: &Entry) -> Option<store::Store> {
+    match entry.pointer.as_deref() {
+        Some(target) => remote_target(target).map(|(machine, name)| store::Store::cache(&machine, &name)),
+        None => Some(store::Store::local(dir.join(&entry.name))),
+    }
+}
+
+/// Конфіг валізи запису `entry` каталогу `dir`; нечитаний чи поінтер, якого
+/// ще не відкривали, — `None` (OP-8.2: валізи на диску читає лише
+/// `mc_valise`; ідентифікатор і default camp поінтера — в кеші, R-239).
 pub fn read_conf(dir: &Path, entry: &Entry) -> Option<ValiseConf> {
-    // Поінтер — `valise.conf` з кешу його оригіналу: ідентифікатор і default
-    // camp валізи там (R-239); кешу ще нема — нічого.
-    let path = match entry.pointer.as_deref() {
-        Some(target) => {
-            let (machine, name) = remote_target(target)?;
-            return crate::store::Store::cache(&machine, &name).read(files::VALISE_CONF).ok().flatten().and_then(|bytes| ValiseConf::parse(&String::from_utf8_lossy(&bytes)));
-        }
-        None => dir.join(&entry.name).join(files::VALISE_CONF),
-    };
-    let text = std::fs::read_to_string(path).ok()?;
-    ValiseConf::parse(&text)
+    let bytes = store_of(dir, entry)?.read(files::VALISE_CONF).ok().flatten()?;
+    ValiseConf::parse(&String::from_utf8_lossy(&bytes))
+}
+
+/// Проєкти валізи запису `entry` каталогу `dir` (A-7.2) — лише з диска цієї
+/// машини, без мережі; `None` — поінтера ще не відкривали, і що в ньому,
+/// невідомо.
+pub fn read_projects(dir: &Path, entry: &Entry) -> Option<Vec<agents::Project>> {
+    let store = store_of(dir, entry).filter(|store| store.dir().is_dir())?;
+    let bytes = store.read(agents::PROJECTS).ok().flatten().unwrap_or_default();
+    Some(agents::parse_projects(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Перейменувати валізу чи поінтер `old` каталогу `dir` на `new`: назва
@@ -645,7 +655,23 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    // Тести готують файли валізи самі.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
+
+    /// A-7.2: проєкти валізи — з її каталогу; без `projects.conf` їх нема, а
+    /// поінтер, якого не відкривали, каже «невідомо», а не «нема».
+    #[test]
+    fn projects_of_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |name: &str, pointer: Option<&str>| Entry { name: name.into(), pointer: pointer.map(Into::into) };
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+        assert_eq!(read_projects(dir.path(), &entry("work", None)).map(|projects| projects.len()), Some(0));
+        std::fs::write(dir.path().join("work").join(agents::PROJECTS), "one; /srv/one; \ntwo; ; \n").unwrap();
+        let names: Vec<String> = read_projects(dir.path(), &entry("work", None)).unwrap().into_iter().map(|project| project.name).collect();
+        assert_eq!(names, ["one", "two"]);
+        assert!(read_projects(dir.path(), &entry("away", Some("no-such-host-b229:valise"))).is_none());
+    }
 
     /// OP-8.2: перейменування в зайняту назву — відмова; видалення поінтера
     /// лишає валізу, на яку він вів.
@@ -668,7 +694,7 @@ mod tests {
 
     #[test]
     fn назви() {
-        assert!(valid_name("kybase"));
+        assert!(valid_name("myproject"));
         assert!(valid_name("my valise"));
         for bad in ["", ".", "..", ".hidden", "a/b", "host:x", "a>b", "a\0b"] {
             assert!(!valid_name(bad), "{bad:?}");
@@ -677,10 +703,10 @@ mod tests {
 
     #[test]
     fn ціль_поінтера() {
-        assert_eq!(remote_target("workpc:kybase"), Some(("workpc".into(), "kybase".into())));
+        assert_eq!(remote_target("workpc:myproject"), Some(("workpc".into(), "myproject".into())));
         assert_eq!(remote_target("user@host:x"), Some(("user@host".into(), "x".into())));
         assert_eq!(remote_target("../dir:x/y"), None);
-        assert_eq!(remote_target("kybase"), None);
+        assert_eq!(remote_target("myproject"), None);
     }
 
     #[test]

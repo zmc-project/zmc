@@ -92,19 +92,34 @@ pub(crate) struct Pending {
     /// Каталоги панелей, які Move camp везе в новий табір; `None` на місці
     /// каталогу — домівка нового хоста.
     dirs: Option<[Option<mc_vfs::VfsPath>; 2]>,
+    /// Проєкт, заради якого людина перейшла в його валізу (A-7.2): стає
+    /// поточним у новій сесії.
+    project: Option<ProjectPick>,
+}
+
+/// Проєкт іншої валізи, вибраний у вікні валіз.
+pub(crate) struct ProjectPick {
+    pub(crate) name: String,
+    /// Після вибору — його chats (PJ-2.1).
+    pub(crate) chats: bool,
 }
 
 impl Pending {
     /// Каталоги панелей — у новий табір. Будує лише `carry_panels`: чи
     /// панелі в місці валізи вікна, знає прив'язка (WB-1.3).
     fn dirs(dirs: [mc_vfs::VfsPath; 2]) -> Self {
-        Self { dirs: Some(dirs.map(Some)) }
+        Self { dirs: Some(dirs.map(Some)), project: None }
+    }
+
+    /// Вибраний проєкт — у валізу, в яку йде вікно.
+    pub(crate) fn project(project: Option<ProjectPick>) -> Self {
+        Self { dirs: None, project }
     }
 
     /// Те саме для Move camp у табір `camp` (P-13.3): каталоги — як їх видно
     /// звідти.
     pub(crate) fn moved_to(self, camp: &crate::camp::Camp) -> Self {
-        Self { dirs: self.dirs.map(|dirs| dirs.map(|dir| dir.and_then(|dir| camp.carried(&dir)))) }
+        Self { dirs: self.dirs.map(|dirs| dirs.map(|dir| dir.and_then(|dir| camp.carried(&dir)))), ..self }
     }
 }
 
@@ -288,6 +303,11 @@ impl SessionLink {
     /// Каталоги, які Move camp привіз у цю сесію.
     pub(crate) fn take_pending_dirs(&mut self) -> Option<[Option<mc_vfs::VfsPath>; 2]> {
         self.pending.dirs.take()
+    }
+
+    /// Проєкт, по який вікно прийшло в цю сесію.
+    pub(crate) fn take_pending_project(&mut self) -> Option<ProjectPick> {
+        self.pending.project.take()
     }
 
 }
@@ -907,7 +927,7 @@ impl McShell {
     /// Каталог панелі з Opsbox (P-6.1, SC-2.6, PT-6.21): `Panel.open` і, з
     /// `watch`, конвеєром стеження на відкритому — одним пакетом; чекати
     /// лише прочитаного. Без сесії відкритого нема, а прочитане — помилка.
-    pub(crate) fn open_dir(&self, path: VfsPath, watch: bool) -> (Option<crate::panelload::Opened>, impl std::future::Future<Output = Result<mc_panel::Listing, VfsError>> + 'static) {
+    pub(crate) fn open_dir(&self, path: VfsPath, watch: bool) -> (Option<crate::panelload::Opened>, impl std::future::Future<Output = Result<mc_panel::Listing, VfsError>> + 'static + use<>) {
         let found = self.quiet().map(|host| host.panel().open(&path, mc_panel::cd_follows_links()));
         let (opened, reply) = match found {
             Some(mc_session::Found { object, reply }) => (Some(crate::panelload::Opened::new(object, watch)), Some(reply)),

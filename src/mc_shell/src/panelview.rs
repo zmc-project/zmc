@@ -440,6 +440,7 @@ impl McShell {
                 }),
             )
             .child(self.text(text.to_string(), self.theme.panel, Some(width)))
+            .child(mc_widget::screen::record_click())
             .into_any_element()
     }
 
@@ -551,7 +552,7 @@ impl McShell {
             if let Cell::Field(field, ..) = cell
                 && let Some(sort) = field.sort_field()
             {
-                element = element.on_mouse_down(
+                element = element.child(mc_widget::screen::record_click()).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                         this.set_active(side, cx);
@@ -572,6 +573,7 @@ impl McShell {
                     .top_0()
                     .w(self.metrics.width_of(width))
                     .h(self.metrics.line_height)
+                    .child(mc_widget::screen::record_click())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -772,7 +774,7 @@ impl McShell {
                 }
             });
         }
-        segment.into_any_element()
+        segment.child(mc_widget::screen::record_click()).into_any_element()
     }
 
     /// Колонка імені (`format_file`, `panel.c:722`): довше за колонку ім'я

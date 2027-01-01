@@ -5,7 +5,8 @@
 use super::*;
 
 mod stack;
-pub(crate) use stack::Screens;
+pub(crate) use stack::{PANELS, Screens};
+use crate::open::AfterClose;
 
 /// Ціль фокуса за показаним (RH-2.1).
 #[derive(Clone, PartialEq)]
@@ -90,7 +91,11 @@ impl McShell {
     /// Відкриває новий екран і робить його активним (F-12.1); повертає його
     /// номер.
     pub(crate) fn push_screen(&mut self, screen: Screen) -> u64 {
+        let from = self.screens.panels_shown().then_some(self.active);
         let id = self.screens.push(screen);
+        if let Some(file) = self.file_by_id_mut(id) {
+            file.from = from;
+        }
         self.shelve_find_results();
         id
     }
@@ -373,15 +378,16 @@ impl McShell {
         let rows = (lines * 2 / 3).min(items.len()).min(lines.saturating_sub(6)).max(1);
         items.reverse();
         let selected = items.len() - 1 - current.min(items.len() - 1);
-        // Delete закриває Shell чи Runs рядка — за тим самим знімком.
-        let screens = match &chosen {
-            Chosen::Shell(screens) => screens.clone(),
-            Chosen::Code(_) => Vec::new(),
+        // `Delete` закриває Shell чи Runs рядка — за тим самим знімком; у
+        // списку Code layer закривати нічого, і розділу keymap у нього нема.
+        let (screens, keys) = match &chosen {
+            Chosen::Shell(screens) => (screens.clone(), crate::chooser::ChooserKeys::Rows("shellscreens")),
+            Chosen::Code(_) => (Vec::new(), crate::chooser::ChooserKeys::Plain),
         };
         self.modals.show(
             crate::chooser::ChooserDialog::new("Screens", items, move |this, end, window, cx| this.screen_chosen(chosen, end, window, cx))
-                .keys(crate::chooser::ChooserKeys::Screens)
-                .on_key(move |this, key, index, list, _, cx| this.screen_list_key(&screens, key, index, list, cx))
+                .keys(keys)
+                .on_key(move |this, command, index, list, _, cx| this.screen_list_key(&screens, command, index, list, cx))
                 .selected(selected)
                 .window(rows, cols)
                 .boxed(),
@@ -389,11 +395,11 @@ impl McShell {
         cx.notify();
     }
 
-    /// Delete у списку екранів (SH-11.1, SL-12.5): закрити Shell чи Runs
+    /// `Delete` у списку екранів (SH-11.1, SL-12.5): закрити Shell чи Runs
     /// рядка тим самим шляхом, що Ctl-W; Run screen закриттям не
     /// закривається.
-    fn screen_list_key(&mut self, screens: &[crate::runs::ShellScreen], key: &str, index: usize, list: crate::modals::Ticket, cx: &mut Context<Self>) {
-        let Some(item) = screens.get(index).copied().filter(|item| key == "delete" && self.shell_items().contains(item)) else { return };
+    fn screen_list_key(&mut self, screens: &[crate::runs::ShellScreen], command: crate::chooser::RowCommand, index: usize, list: crate::modals::Ticket, cx: &mut Context<Self>) {
+        let Some(item) = screens.get(index).copied().filter(|item| command == crate::chooser::RowCommand::Delete && self.shell_items().contains(item)) else { return };
         match item {
             crate::runs::ShellScreen::Shell(id) => {
                 self.dismiss(list, cx);
@@ -591,11 +597,11 @@ impl McShell {
     /// F10, Esc, View (F3) у перегляді: крок закриття активного екрана.
     /// Файл — у будь-якому режимі закривається цілком (DR-065).
     pub(crate) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_active_then(None, window, cx);
+        self.close_active_then(AfterClose::Nothing, window, cx);
     }
 
     /// Крок закриття активного екрана; закритий, він покаже `next` (FileNext).
-    pub(crate) fn close_active_then(&mut self, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_active_then(&mut self, next: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.screens.active_id();
         match self.close_step(id, next, window, cx) {
             CloseStep::Ask(dialog) => {
@@ -614,7 +620,7 @@ impl McShell {
     /// належить екрану), чекати запису чи сказати, що зайнятий. Закритий
     /// екран показує далі `next` — сусідній файл (FileNext); закриття, що
     /// чекає запису, несе його в екрані (SPEC save-end SE-3.1).
-    pub(crate) fn close_step(&mut self, id: u64, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) -> CloseStep {
+    pub(crate) fn close_step(&mut self, id: u64, next: AfterClose, window: &mut Window, cx: &mut Context<Self>) -> CloseStep {
         // Закриття вже чекає запису після «Save before close?» Yes: нічого не
         // переписується (R-202).
         if self.file_by_id(id).is_some_and(crate::views::FileScreen::closing) {
@@ -648,7 +654,7 @@ impl McShell {
             // (DS-2.1).
             Screen::Diff(_) => {
                 self.diff_finish(id, crate::diff_view::Finish::Save, cx);
-                self.close_now(id, None, window, cx);
+                self.close_now(id, AfterClose::Nothing, window, cx);
                 CloseStep::Closed
             }
             // «Close file» (`edit_ok_to_quit`, `editcmd.c:1508`): `query_set_sel
@@ -676,7 +682,7 @@ impl McShell {
         let how = if answer == 0 { crate::diff_view::Finish::Save } else { crate::diff_view::Finish::Discard };
         // Кінець — до закриття екрана, однією послідовністю (DS-2.1).
         self.diff_finish(id, how, cx);
-        self.close_now(id, None, window, cx);
+        self.close_now(id, AfterClose::Nothing, window, cx);
     }
 
     /// Робить активним екран `index`.
@@ -746,7 +752,7 @@ impl McShell {
     /// Відповідь на «Close file»: 0 — зберегти й закрити, 1 — закрити без
     /// збереження, 2 — лишитися в редакторі. Закритий екран покаже `next`
     /// (FileNext).
-    pub(crate) fn answer_close_file(&mut self, screen: u64, answer: usize, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn answer_close_file(&mut self, screen: u64, answer: usize, next: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
         // Екрана вже нема (скидання сесії зняло й питання): відповідати
         // нікому.
         if self.file_by_id(screen).is_none() {
@@ -798,13 +804,13 @@ impl McShell {
     /// екран, активний він чи ні (OP-4.4), і показати те, що чекало, —
     /// сусідній файл (FileNext).
     pub(crate) fn finish_close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.file_by_id_mut(id).and_then(crate::views::FileScreen::take_close);
+        let next = self.file_by_id_mut(id).map(crate::views::FileScreen::take_close).unwrap_or_default();
         self.close_now(id, next, window, cx);
     }
 
     /// Закрити екран `id` (запис скінчився чи не потрібен, злиття вирішено):
-    /// позиція, закриття і далі — `next`, сусідній файл (FileNext).
-    fn close_now(&mut self, id: u64, next: Option<mc_vfs::VfsPath>, window: &mut Window, cx: &mut Context<Self>) {
+    /// позиція, закриття і далі — `next`.
+    fn close_now(&mut self, id: u64, next: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
         // Позиція — у закриття пункту (PT-5.11).
         let pos = self.screen_position(id, window, cx);
         self.position_closed(id, pos.as_ref());
@@ -812,10 +818,44 @@ impl McShell {
         if let Some(close) = self.file_by_id_mut(id).and_then(|file| file.close_entry(false, pos)) {
             self.debts.owe(close, cx);
         }
+        let place = self.file_by_id(id).and_then(|file| Some((file.landing()?.clone(), file.from)));
         self.close_screen_id(id, cx);
         self.focus_active(window, cx);
-        self.after_close_file(next, window, cx);
+        match next {
+            AfterClose::Nothing => {}
+            AfterClose::View(path) => self.open_file(crate::open::OpenRequest::view(path), window, cx),
+            AfterClose::Land => {
+                if let Some((path, from)) = place {
+                    self.land_on(&path, from, cx);
+                }
+            }
+        }
         cx.notify();
+    }
+
+    /// Панель — на файл, який щойно закрили клавішею F3 (I-18.11): та, з якої
+    /// його відкрили, стає активною. Лише коли закриття привело на панелі:
+    /// Runs, результати Find чи інший файл — це вже «туди, звідки відкрили».
+    fn land_on(&mut self, path: &mc_vfs::VfsPath, from: Option<crate::Side>, cx: &mut Context<Self>) {
+        let elsewhere = !self.screens.panels_shown() || self.session.shell.input_terminal().is_some() || self.modals.top_is::<crate::find_dialog::FindResults>();
+        if elsewhere {
+            return;
+        }
+        // Панель, з якої відкрили, могла стати Info чи Quick view.
+        let side = from.filter(|side| self.panels[side.index()].mode == crate::navigation::PanelMode::Listing).unwrap_or(self.active);
+        self.set_active(side, cx);
+        // Файл уже в списку (і в панелізованому) — лише курсор: без читання
+        // каталогу, як і має бути у F3, ↓, F3.
+        let list = &mut self.panels[side.index()].list;
+        if let Some(index) = list.entries().iter().position(|entry| entry.path() == *path) {
+            list.move_to(index);
+            return;
+        }
+        // Каталогу файла вже нема — ставити нема на що: панель лишається в
+        // останньому каталозі своєї історії, тобто де стояла.
+        if let Some(dir) = path.parent() {
+            self.navigate_selecting(side, crate::panelload::Nav::Place(dir), path.file_name(), cx);
+        }
     }
 
     /// Екран `id` лишається відкритим: людина чи запис скасували закриття
@@ -826,6 +866,15 @@ impl McShell {
         if let Some(file) = self.file_by_id_mut(id) {
             file.keep_open();
         }
+    }
+
+    /// Екран, що тримає документ файла `path` на хості: у редагуванні чи під
+    /// переглядом.
+    pub(crate) fn document_screen(&self, path: &std::path::Path) -> Option<u64> {
+        self.screens.with_ids().find_map(|(id, screen)| match screen {
+            Screen::File(file) if file.host_path() == Some(path) && file.doc_body().is_some() => Some(id),
+            _ => None,
+        })
     }
 
     /// Екран файла за номером.
@@ -867,7 +916,7 @@ impl McShell {
                 let request = crate::open::OpenRequest::view(file.path().clone()).screen(self.screens.active_id());
                 self.open_file(request, _w, cx);
             } else {
-                self.close_active(_w, cx);
+                self.close_active_then(AfterClose::Land, _w, cx);
             }
             return;
         }
@@ -1066,7 +1115,7 @@ impl McShell {
             .flex()
             .flex_col()
             .bg(self.theme.panel.bg)
-            .child(self.text(status, self.theme.status_bar, Some(columns)))
+            .child(self.status_row(status, None, columns))
             .child(div().relative().w_full().h(self.metrics.line_height * rows as f32).overflow_hidden().child(body))
             // У MC коліщатко гортає й переглядач (`mcview_mouse_callback`).
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
@@ -1719,12 +1768,14 @@ impl McShell {
 }
 
 /// `McShell::status_row` поза оболонкою: рядок, що будується під час розкладу
-/// кадру. `styles` — рядок стану й позначка незбереженого.
+/// кадру. `styles` — рядок стану й позначка незбереженого. Рядок — власний бокс
+/// виділення: ліній під ним нема, а миша, що з'їхала вниз, тягла б у скопійоване
+/// рядки під ним (I-4.17).
 pub(crate) fn status_element(metrics: &mc_text::TextMetrics, styles: (Style, Style), line: String, modified_at: Option<usize>, columns: usize) -> AnyElement {
     use crate::panelview::text_element;
     let (bar, error) = styles;
     let Some(at) = modified_at.filter(|at| *at < columns) else {
-        return text_element(metrics, line, bar, Some(columns));
+        return div().flex_none().child(text_element(metrics, line, bar, Some(columns))).child(mc_widget::screen::record_box()).into_any_element();
     };
     let head = mc_text::cut_right(&line, at);
     let rest = line.strip_prefix(head.as_str()).unwrap_or_default();
@@ -1737,6 +1788,7 @@ pub(crate) fn status_element(metrics: &mc_text::TextMetrics, styles: (Style, Sty
         .child(text_element(metrics, head, bar, Some(at)))
         .child(text_element(metrics, mark, error, Some(1)))
         .child(text_element(metrics, tail, bar, Some(columns - at - 1)))
+        .child(mc_widget::screen::record_box())
         .into_any_element()
 }
 
@@ -1785,6 +1837,7 @@ impl McShell {
                 }
             }
         }
+        self.same_word_sync(cx);
         cx.notify();
     }
 

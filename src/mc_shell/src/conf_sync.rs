@@ -83,6 +83,7 @@ pub(crate) fn apply_globals(config: &mc_config::Config, cx: &mut App) {
     mc_panel::set_cd_follows_links(config.options.cd_symlinks);
     // Поріг один (FO-10.3): файл понад нього повного розбору не має (FO-10.4).
     mc_editor::set_syntax_size_limit(config.editor.filesize_threshold(), cx);
+    mc_editor::indent::set_tab_spacing(config.editor.tab_spacing, cx);
     crate::scrolling::set(config.appearance.scrolling, cx);
 }
 

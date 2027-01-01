@@ -309,7 +309,7 @@ pub(crate) struct RunView {
     scroll: Option<crate::runscroll::RunScroll>,
     /// Виділення мишею — у точках документа (SH-10.7): не залежить ні від
     /// прокрутки, ні від нового виводу.
-    selection: Option<mc_termview::canvas::Selection>,
+    selection: Option<crate::termselect::TermSelection>,
     /// Chat Claude Code (SH-14.4).
     chat: Option<crate::agents::ChatShell>,
     /// Що востаннє сказано програмі про фокус (CS-9.1); `None` — нічого.
@@ -557,12 +557,17 @@ impl RunView {
         &mut self.scroll
     }
 
+    /// Де малювати виділене.
     pub(crate) fn selection(&self) -> Option<mc_termview::canvas::Selection> {
-        self.selection
+        self.selection.as_ref().and_then(crate::termselect::TermSelection::span)
     }
 
-    pub(crate) fn set_selection(&mut self, selection: Option<mc_termview::canvas::Selection>) {
-        self.selection = selection;
+    pub(crate) fn taken(&self) -> Option<&crate::termselect::TermSelection> {
+        self.selection.as_ref()
+    }
+
+    pub(crate) fn taken_mut(&mut self) -> &mut Option<crate::termselect::TermSelection> {
+        &mut self.selection
     }
 
     pub(crate) fn chat(&self) -> Option<&crate::agents::ChatShell> {
@@ -1083,6 +1088,7 @@ impl McShell {
             // Run зник за обрив (забутий за бюджетом): його логу більше нема
             // (archReview261011 §9.8).
             RunEvent::Gone => self.forget_runs(&[id], cx),
+            RunEvent::Suspended => self.run_suspended(id, cx),
             // Змінену програмою копію не вдалося повернути на місце: її лишено
             // людині (EN-4.4, `mc_ungetlocalcopy`).
             // Знімок шле весь список наново — показуються лише нові (RH-1.6).
@@ -1094,6 +1100,19 @@ impl McShell {
             }
         }
         cx.notify();
+    }
+
+    /// Ctl-z у програмі Run (SH-8.6): людина просила Prompt — вільний Shell, а
+    /// нема його — новий. Програма працює далі на своєму Run screen. Людина
+    /// вже пішла з нього сама — нікуди її не вести.
+    fn run_suspended(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.session.shell.input_terminal() != Some(ShellScreen::Run(id)) {
+            return;
+        }
+        match self.session.shell.free_shell() {
+            Some(shell) => self.show_shell_screen(ShellScreen::Shell(shell)),
+            None => self.open_shell(cx),
+        }
     }
 
     /// Рядки команди Run змінились (кадр, подія `screen`): Shell layer
@@ -1194,9 +1213,10 @@ impl McShell {
             run.facts.finish(finished);
             // Після кінця документ — файл виводу (DR-431), а буфер прокрутки й
             // виділення зібрано в номерах емулятора: їх — геть, щоб не
-            // зшивати одне з другим (SH-10.6a, R-198).
+            // зшивати одне з другим (SH-10.6a, R-198). Запам'ятований текст
+            // виділеного від номерів не залежить і лишається (DR-562).
             run.scroll = None;
-            run.selection = None;
+            run.selection = run.selection.take().and_then(crate::termselect::TermSelection::renumbered);
         }
         self.apply_go(go, cx);
         self.run_ended(id, cx);
@@ -1345,23 +1365,6 @@ impl McShell {
         }
         self.prompt.answer_mut().set_value("");
         cx.notify();
-    }
-
-    /// Термінал із власним виділенням (протягування без Sht), яке бере
-    /// явна команда копіювання (B-189): Run чи Shell на весь екран або той,
-    /// що в strip.
-    pub(crate) fn selected_terminal(&self) -> Option<ShellScreen> {
-        use crate::shelllayer::StripState;
-        let screen = self.session.shell.input_terminal().or(match self.session.shell.strip_state() {
-            StripState::Command(screen) | StripState::Pause(screen) => Some(screen),
-            StripState::Rest => None,
-        })?;
-        let selection = match screen {
-            ShellScreen::Run(id) => self.session.shell.runs.get(id)?.selection(),
-            ShellScreen::Shell(id) => self.session.shell.shells.get(id)?.selection(),
-            ShellScreen::Runs => None,
-        };
-        selection.is_some_and(|(a, b)| a != b).then_some(screen)
     }
 
     /// Ctl-z на Run screen (SH-8.6): на Panels, Run працює далі.

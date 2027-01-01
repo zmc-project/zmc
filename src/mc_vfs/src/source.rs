@@ -376,5 +376,39 @@ pub async fn read(path: &VfsPath, offset: u64, len: u64) -> VfsResult<Source> {
 
 /// Уміст файла цілком.
 pub async fn read_all(path: &VfsPath) -> VfsResult<Vec<u8>> {
-    read(path, 0, 0).await?.read_to_end().await
+    read_all_under(path, &crate::Transfer::quiet()).await
+}
+
+/// Те саме під передачею `transfer`: скасована зупиняє читання на найближчому
+/// шматку — `Cancelled`.
+pub async fn read_all_under(path: &VfsPath, transfer: &crate::Transfer) -> VfsResult<Vec<u8>> {
+    let mut source = Source::open(path, Access::Window { offset: 0, len: 0 }, transfer).await?;
+    let mut all = Vec::new();
+    loop {
+        transfer.control.check().await?;
+        let chunk = source.next(CHUNK).await?;
+        if chunk.is_empty() {
+            return Ok(all);
+        }
+        all.extend_from_slice(&chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Тести готують файли самі.
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+
+    /// Скасована передача спиняє читання файла цілком (FO-7.8).
+    #[test]
+    fn cancelled_transfer_stops_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "text").unwrap();
+        let (path, transfer) = (VfsPath::Local(file), crate::Transfer::quiet());
+        assert_eq!(crate::block_on(read_all_under(&path, &transfer)).unwrap(), b"text");
+        transfer.control.cancel();
+        assert!(matches!(crate::block_on(read_all_under(&path, &transfer)), Err(VfsError::Cancelled)));
+    }
 }

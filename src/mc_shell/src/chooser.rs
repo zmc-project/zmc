@@ -14,11 +14,39 @@ use crate::modal::ListPlace;
 pub(crate) enum ChooserEnd {
     /// Рядок вибрано (Enter, подвійний клік, гаряча клавіша).
     Chosen(usize),
-    /// Клавіша, що закриває список дією над рядком (F3/F4 історії файлів,
-    /// Delete екрана).
-    Key(&'static str, usize),
+    /// Команда, що закриває список дією над рядком (View і Edit історії
+    /// файлів).
+    Row(RowCommand, usize),
     /// Esc чи зняття ззовні.
     Cancelled,
+}
+
+/// Команда над рядком списку. Клавіші дає keymap, розділ списку, — не код:
+/// інакше їх не перепризначити, і шпаргалка про них не знає (DB-2.1a).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RowCommand {
+    View,
+    Edit,
+    Search,
+    Delete,
+    Clear,
+    RemoveScreenshots,
+}
+
+impl RowCommand {
+    fn of(action: &dyn gpui::Action) -> Option<Self> {
+        let any = action.as_any();
+        [
+            (any.is::<View>(), Self::View),
+            (any.is::<Edit>(), Self::Edit),
+            (any.is::<Search>(), Self::Search),
+            (any.is::<Delete>(), Self::Delete),
+            (any.is::<Clear>(), Self::Clear),
+            (any.is::<RemoveScreenshots>(), Self::RemoveScreenshots),
+        ]
+        .into_iter()
+        .find_map(|(is, command)| is.then_some(command))
+    }
 }
 
 /// Власні клавіші списку.
@@ -33,15 +61,13 @@ pub(crate) enum ChooserKeys {
     /// «User menu»: перша літера рядка — пункт (`listbox_check_hotkey`,
     /// точний збіг); пункт без гарячої літери починається з пробілу.
     Hotkeys,
-    /// Історія файлів: Delete — запис геть, Sht-Del — усі, з питанням
-    /// (`listbox.c:306`); F3 — переглянути, F4 — редагувати.
+    /// Історія файлів, розділ `[filehistory]`: `Delete` — запис геть, `Clear` —
+    /// усі, з питанням (`listbox.c:306`); `View` і `Edit` — відкрити.
     FileHistory,
-    /// Список екранів: Delete — обробнику списку (закрити Shell чи Runs,
-    /// SH-11.1, SL-12.5).
-    Screens,
-    /// Клавіші рядка (F4, F7, F8, F9, Delete) — обробнику списку; список
-    /// лишається, обробник сам вирішує, закривати його чи ні.
-    Rows,
+    /// Команди рядка — обробнику списку; список лишається, обробник сам
+    /// вирішує, закривати його чи ні. Ім'я — розділ keymap цього списку:
+    /// свій у кожного, щоб шпаргалка не показувала того, чого список не вміє.
+    Rows(&'static str),
     /// Доповнення Prompt (`query_callback`, `input_complete.c`): знак і
     /// Backspace ідуть у Prompt і звужують список до варіантів, що
     /// починаються з набраного слова; порожній список закривається. Інша
@@ -70,10 +96,10 @@ impl CompletionFilter {
 
 type Then = Box<dyn FnOnce(&mut McShell, ChooserEnd, &mut Window, &mut Context<McShell>)>;
 
-/// Клавіша рядка списку: клавіша, номер рядка й квиток самого списку — дія
+/// Команда рядка списку: команда, номер рядка й квиток самого списку — дія
 /// над рядком знімає свій список за квитком (`dismiss`), а не верхній, який
 /// у мить відповіді може бути вже чужим (O-2.2, R-109).
-type OnKey = Rc<dyn Fn(&mut McShell, &str, usize, crate::modals::Ticket, &mut Window, &mut Context<McShell>)>;
+type OnKey = Rc<dyn Fn(&mut McShell, RowCommand, usize, crate::modals::Ticket, &mut Window, &mut Context<McShell>)>;
 
 pub(crate) struct ChooserDialog {
     pub title: String,
@@ -137,8 +163,8 @@ impl ChooserDialog {
         self
     }
 
-    /// Клавіші рядка (`ChooserKeys::Rows`, `Screens`) — обробнику.
-    pub(crate) fn on_key(mut self, on_key: impl Fn(&mut McShell, &str, usize, crate::modals::Ticket, &mut Window, &mut Context<McShell>) + 'static) -> Self {
+    /// Команди рядка (`ChooserKeys::Rows`) — обробнику.
+    pub(crate) fn on_key(mut self, on_key: impl Fn(&mut McShell, RowCommand, usize, crate::modals::Ticket, &mut Window, &mut Context<McShell>) + 'static) -> Self {
         self.on_key = Some(Rc::new(on_key));
         self
     }
@@ -177,17 +203,48 @@ impl ChooserDialog {
         DialogKey::Done
     }
 
-    fn row_key(&mut self, name: &str, cx: &mut DialogCx) -> DialogKey {
-        let Some(on_key) = self.on_key.clone() else { return DialogKey::Pass };
-        let (key, index, ticket) = (name.to_string(), self.selected, cx.ticket);
-        cx.after(move |shell, window, cx| on_key(shell, &key, index, ticket, window, cx));
-        DialogKey::Taken
+    fn row_command(&mut self, command: RowCommand, cx: &mut DialogCx) -> DialogKey {
+        match (&self.keys, command) {
+            (ChooserKeys::Rows(_), _) => {
+                let Some(on_key) = self.on_key.clone() else { return DialogKey::Pass };
+                let (index, ticket) = (self.selected, cx.ticket);
+                cx.after(move |shell, window, cx| on_key(shell, command, index, ticket, window, cx));
+                DialogKey::Taken
+            }
+            (ChooserKeys::FileHistory, RowCommand::Clear) => {
+                // Питання — поверх списку: він лишається під ним.
+                let (ticket, items) = (cx.ticket, self.items.clone());
+                cx.after(move |shell, _, cx| shell.file_history_clear_ask(ticket, items, cx));
+                DialogKey::Taken
+            }
+            (ChooserKeys::FileHistory, _) if self.items.is_empty() => DialogKey::Taken,
+            (ChooserKeys::FileHistory, RowCommand::Delete) => {
+                let gone = self.items.remove(self.selected);
+                if self.selected < self.origin.len() {
+                    self.origin.remove(self.selected);
+                }
+                self.selected = self.selected.min(self.items.len().saturating_sub(1));
+                self.top = self.top.min(self.selected);
+                cx.after(move |shell, _, cx| shell.file_history_forget(gone, cx));
+                // Список спорожнів від руки людини — закривається.
+                if self.items.is_empty() { DialogKey::Cancelled } else { DialogKey::Taken }
+            }
+            (ChooserKeys::FileHistory, RowCommand::View | RowCommand::Edit) => {
+                self.end = ChooserEnd::Row(command, self.selected);
+                DialogKey::Done
+            }
+            _ => DialogKey::Pass,
+        }
     }
 }
 
 impl Dialog for ChooserDialog {
     fn context(&self) -> &'static str {
-        "chooser"
+        match self.keys {
+            ChooserKeys::FileHistory => "filehistory",
+            ChooserKeys::Rows(section) => section,
+            _ => "chooser",
+        }
     }
 
     fn types_into_prompt(&self) -> bool {
@@ -203,7 +260,6 @@ impl Dialog for ChooserDialog {
         let m = &key.modifiers;
         let name = key.key.as_str();
         let none = *m == gpui::Modifiers::none();
-        let plain = !m.control && !m.alt && !m.shift;
         // Up/Down — рядок по колу, як `listbox` MC.
         if none && matches!(name, "up" | "down") {
             self.step(if name == "up" { -1 } else { 1 });
@@ -271,38 +327,14 @@ impl Dialog for ChooserDialog {
                 let Some(c) = key.key_char.as_deref().and_then(|k| k.chars().next()).filter(|c| !c.is_whitespace()) else { return DialogKey::Pass };
                 self.items.iter().position(|item| item.starts_with(c)).map_or(DialogKey::Pass, |index| self.choose(index))
             }
-            // X11 ставить F-клавішам прапорець `function`: не `modified()`.
-            ChooserKeys::FileHistory if !m.control && !m.alt && matches!(name, "delete" | "d") => {
-                if m.shift {
-                    // Питання — поверх списку: він лишається під ним.
-                    let (ticket, items) = (cx.ticket, self.items.clone());
-                    cx.after(move |shell, _, cx| shell.file_history_clear_ask(ticket, items, cx));
-                    return DialogKey::Taken;
-                }
-                if self.items.is_empty() {
-                    return DialogKey::Taken;
-                }
-                let gone = self.items.remove(self.selected);
-                if self.selected < self.origin.len() {
-                    self.origin.remove(self.selected);
-                }
-                self.selected = self.selected.min(self.items.len().saturating_sub(1));
-                self.top = self.top.min(self.selected);
-                cx.after(move |shell, _, cx| shell.file_history_forget(gone, cx));
-                // Список спорожнів від руки людини — закривається.
-                if self.items.is_empty() { DialogKey::Cancelled } else { DialogKey::Taken }
-            }
-            ChooserKeys::FileHistory if plain && matches!(name, "f3" | "f4") && !self.items.is_empty() => {
-                self.end = ChooserEnd::Key(if name == "f4" { "f4" } else { "f3" }, self.selected);
-                DialogKey::Done
-            }
-            ChooserKeys::Rows if plain => self.row_key(name, cx),
-            ChooserKeys::Screens if plain && name == "delete" => self.row_key(name, cx),
             _ => DialogKey::Pass,
         }
     }
 
-    fn action(&mut self, action: &dyn gpui::Action, _: &mut DialogCx) -> DialogKey {
+    fn action(&mut self, action: &dyn gpui::Action, cx: &mut DialogCx) -> DialogKey {
+        if let Some(command) = RowCommand::of(action) {
+            return self.row_command(command, cx);
+        }
         if action.as_any().is::<DialogOk>() {
             if self.items.get(self.selected).is_none() {
                 return DialogKey::Cancelled;
@@ -395,7 +427,7 @@ impl Dialog for ChooserDialog {
         // Номер — у первісному списку, з яким діалог відкрили (R-261).
         end = match end {
             ChooserEnd::Chosen(index) => ChooserEnd::Chosen(self.origin.get(index).copied().unwrap_or(index)),
-            ChooserEnd::Key(key, index) => ChooserEnd::Key(key, self.origin.get(index).copied().unwrap_or(index)),
+            ChooserEnd::Row(command, index) => ChooserEnd::Row(command, self.origin.get(index).copied().unwrap_or(index)),
             other => other,
         };
         // Звужений список доповнення: номер рядка — у номер варіанта bash.

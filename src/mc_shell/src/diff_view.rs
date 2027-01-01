@@ -1138,7 +1138,7 @@ impl McShell {
             root = root.child(at(
                 *x,
                 0,
-                self.text(self.diff_status(state, *side, *width), self.theme.status_bar, Some(*width)),
+                self.status_row(self.diff_status(state, *side, *width), None, *width),
             ));
             let body = div()
                 .relative()

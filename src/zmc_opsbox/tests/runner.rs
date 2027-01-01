@@ -317,6 +317,71 @@ fn ввід_потоком_і_ctrl_c_у_run() {
     });
 }
 
+/// Чи прийде `Suspended` за `ms` мс.
+async fn suspended(events: &mut RunEvents, ms: u64) -> bool {
+    use futures::StreamExt as _;
+    let found = async {
+        while let Some(event) = events.next().await {
+            if matches!(event, mc_session::run::RunEvent::Suspended) {
+                return true;
+            }
+        }
+        false
+    };
+    smol::future::or(found, async {
+        smol::Timer::after(std::time::Duration::from_millis(ms)).await;
+        false
+    })
+    .await
+}
+
+/// SH-4.10: Ctl-z у Run. Програма, що віддала термінал і чекає на `fg`, як
+/// Claude Code, прокидається сама, а вікно дістає `Suspended`; програма, для
+/// якої Ctl-z — звичайна клавіша, нічого не помічає; під вкладеним bash усе
+/// лишається йому: `fg` повертає програму.
+#[test]
+fn ctrl_z_у_run_не_лишає_програму_чекати_fg() {
+    with_host("PS1='$ '\n", async |host, home| {
+        let (runner, _) = host.runner(0);
+        let suspend = mc_session::run::Signal::Suspend;
+        // `up` — програма вже тримає клавіатуру; `woke` — дістала SIGCONT.
+        let begin = "trap 'echo >> ~/woke; woke=1' CONT\nstty raw -echo\necho > ~/up\ndd bs=1 count=1 2>/dev/null | od -An -tx1 > ~/key\n";
+        std::fs::write(home.join("waits.sh"), format!("{begin}stty sane\nkill -TSTP 0\nwhile [[ -z $woke ]]; do sleep 0.05; done\nexit 7\n")).unwrap();
+        std::fs::write(home.join("undo.sh"), format!("{begin}dd bs=1 count=1 2>/dev/null >/dev/null\nstty sane\nexit 8\n")).unwrap();
+        let up = home.join("up");
+        let woke = home.join("woke");
+
+        let (run, mut events) = start(&runner, &home, "bash ~/waits.sh").await;
+        assert!(eventually(5_000, || up.exists()).await);
+        run.signal(suspend).await;
+        assert!(suspended(&mut events, 3_000).await, "вікно не дізналось");
+        assert_eq!(run_finished(&mut events, 5_000).await, Some(7), "програма чекає на fg");
+        std::fs::remove_file(&up).unwrap();
+        std::fs::remove_file(&woke).unwrap();
+
+        let (run, mut events) = start(&runner, &home, "bash ~/undo.sh").await;
+        assert!(eventually(5_000, || up.exists()).await);
+        run.signal(suspend).await;
+        assert!(!suspended(&mut events, 1_000).await, "Ctl-z — клавіша програми");
+        assert_eq!(std::fs::read_to_string(home.join("key")).unwrap().trim(), "1a");
+        run.input(b"q").await;
+        assert_eq!(run_finished(&mut events, 5_000).await, Some(8));
+        assert!(!woke.exists(), "зайвий SIGCONT");
+        std::fs::remove_file(&up).unwrap();
+
+        let (run, mut events) = start(&runner, &home, "command bash --norc -i").await;
+        run.input(b"bash ~/waits.sh\n").await;
+        assert!(eventually(5_000, || up.exists()).await);
+        run.signal(suspend).await;
+        assert!(!suspended(&mut events, 1_000).await, "над програмою є оболонка");
+        assert!(!woke.exists(), "програму розбуджено повз оболонку");
+        run.input(b"fg\n").await;
+        assert!(eventually(5_000, || woke.exists()).await, "fg не повернув програми");
+        run.input(b"exit 9\n").await;
+        assert_eq!(run_finished(&mut events, 5_000).await, Some(9));
+    });
+}
+
 /// Серія шматків вводу з номерами — рядки `0000`, `0001`, …, і Ctl-d у
 /// кінці (як `eof` Shell, байт 0x04 у pty).
 fn numbered(count: usize) -> Vec<Vec<u8>> {

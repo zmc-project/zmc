@@ -85,6 +85,9 @@ enum Step {
     Footnote(String),
     /// Копіювати виділене; екрана не чіпає.
     Copy(SelectionKind),
+    /// Перечитати документ (B-225): `sure` — відповідь уже прийшла. Текст той
+    /// самий — екран не ворухнеться; інший — стає на той самий рядок.
+    Reread { sure: bool },
 }
 
 impl Step {
@@ -312,6 +315,11 @@ impl MarkdownView {
     }
 
     /// Збіг пошуку — згори, з рядком над ним, і позначений.
+    /// Refresh (Ctl-l): текст — з файла чи буфера, яким він є зараз.
+    pub fn reread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step(Step::Reread { sure: false }, window, cx);
+    }
+
     pub fn show_found(&mut self, range: Range<u64>, window: &mut Window, cx: &mut Context<Self>) {
         self.step(Step::Found { range, sure: false }, window, cx);
     }
@@ -480,6 +488,12 @@ impl MarkdownView {
                 Some(line) => Err(missing(line)),
                 None => Ok(()),
             },
+            Step::Reread { sure: false } => Err(missing(self.top.row)),
+            Step::Reread { sure: true } if self.page_version == self.document.version() => Ok(()),
+            Step::Reread { sure: true } => {
+                let line = self.top.row.min(self.document.lines().saturating_sub(1));
+                self.show_place(Place::At(line_start(line.into())), window).map_err(missing)
+            }
             Step::Heading(slug) => Err(At::Heading(slug.clone())),
             Step::Footnote(label) => Err(At::Footnote(label.clone())),
         }
@@ -671,7 +685,7 @@ impl MarkdownView {
         if !ahead {
             match self.steps.front_mut() {
                 Some(step @ (Step::Heading(_) | Step::Footnote(_))) => *step = Step::Line(line),
-                Some(Step::Found { sure, .. }) => *sure = true,
+                Some(Step::Found { sure, .. } | Step::Reread { sure }) => *sure = true,
                 _ => {}
             }
             self.answered = Some(at);

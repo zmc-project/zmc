@@ -115,7 +115,7 @@ impl McShell {
             let original = |index: usize| if above { index } else { newest.saturating_sub(index) };
             let (end, chosen) = match end {
                 crate::chooser::ChooserEnd::Chosen(index) => (crate::chooser::ChooserEnd::Chosen(original(index)), names.get(index).cloned().unwrap_or_default()),
-                crate::chooser::ChooserEnd::Key(key, index) => (crate::chooser::ChooserEnd::Key(key, original(index)), names.get(index).cloned().unwrap_or_default()),
+                crate::chooser::ChooserEnd::Row(command, index) => (crate::chooser::ChooserEnd::Row(command, original(index)), names.get(index).cloned().unwrap_or_default()),
                 crate::chooser::ChooserEnd::Cancelled => (end, String::new()),
             };
             then(this, end, chosen, window, cx);

@@ -17,6 +17,22 @@ pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, VfsErr
     smol::unblock(work).await
 }
 
+/// Те саме для довгої роботи, якої без викликача ніхто не чекає: кинуте
+/// майбутнє (виклик скасовано) скасовує `Transfer`, і робота спиняється на
+/// найближчій перевірці. Сам `smol::unblock` початої роботи не спиняє: з
+/// `blocking` файл дочитується й після закритого екрана (FO-7.8).
+pub async fn cancellable<T: Send + 'static>(work: impl FnOnce(&mc_vfs::Transfer) -> Result<T, VfsError> + Send + 'static) -> Result<T, VfsError> {
+    struct Stop(mc_vfs::Control);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let transfer = mc_vfs::Transfer::quiet();
+    let _stop = Stop(transfer.control.clone());
+    blocking(move || work(&transfer)).await
+}
+
 /// Результат `Result(T)` у відповідь: значення пише `write`.
 pub fn put<'a, O, T>(out: result::Builder<'a, O>, value: Result<T, VfsError>, write: impl FnOnce(O::Builder<'a>, T))
 where
@@ -227,5 +243,32 @@ impl byte_sink::Server for FileWriter {
         let written = self.close(false).await?;
         mc_proto::convert::write_written(results.get().init_result(), &written);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FO-7.8: кинутий виклик спиняє роботу, що вже йде, а доведений до кінця
+    /// віддає значення.
+    #[test]
+    fn dropped_call_stops_work() {
+        let (started, starts) = std::sync::mpsc::channel();
+        let (stopped, stops) = std::sync::mpsc::channel();
+        let mut call = Box::pin(cancellable(move |transfer| {
+            started.send(()).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while transfer.control.check_blocking().is_ok() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            stopped.send(transfer.control.is_cancelled()).unwrap();
+            Ok(())
+        }));
+        assert!(futures::FutureExt::now_or_never(&mut call).is_none());
+        starts.recv().unwrap();
+        drop(call);
+        assert!(stops.recv().unwrap(), "робота побачила скасування, а не свій час");
+        assert_eq!(smol::block_on(cancellable(|_| Ok(7))).unwrap(), 7);
     }
 }

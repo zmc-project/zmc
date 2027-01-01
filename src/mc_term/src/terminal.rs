@@ -251,6 +251,16 @@ impl Terminal {
         unsafe { libc::kill(-group, signal) };
     }
 
+    /// Чи термінал у звичайному, канонічному режимі, поки передній план — сама
+    /// група процесу термінала; `None` — попереду інша група, тож над програмою
+    /// стоїть оболонка з job control (SH-4.10).
+    pub fn cooked(&self) -> Option<bool> {
+        if self.pty.foreground() != Some(self.pty.pid() as i32) {
+            return None;
+        }
+        self.pty.termios().map(|t| t.c_lflag & libc::ICANON != 0)
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         let size = (cols.max(2), rows.max(1));
         if self.size.replace(size) == size {

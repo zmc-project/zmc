@@ -20,6 +20,8 @@ there at once.
 What is different:
 
 - **F4** opens the editor of Zed, with syntax highlighting and the mcedit keys.
+- **Code navigation** in C, C++ and Rust: definitions, references, completion and renaming a
+  symbol in the whole project, with [lscode](https://github.com/zmc-project/lscode).
 - **F3** shows images as pictures and Markdown as a formatted document.
 - **The shell under the panels** is a full terminal: `htop`, `vim` and `less` work in it.
 - **A remote machine** feels like the local one, and its work goes on when the connection
@@ -58,14 +60,27 @@ Your MC stays as it is: ZMC installs next to it and neither reads nor changes it
 The files of ZMC are in `~/.config/zmc`, `~/.local/share/zmc` and
 `~/.local/state/zmc`. If you do not like it, `sudo apt remove zmc`.
 
+## Code navigation
+
+Code navigation is optional. It comes from [lscode](https://github.com/zmc-project/lscode), a
+separate language server that answers from an index on disk.
+
+1. Install lscode and the indexer for your language, as
+   [its README](https://github.com/zmc-project/lscode#install) says.
+2. Press Alt-F9, create a project for your directory with "New project", and describe its code
+   in `.lscode.json`.
+3. Press Alt-R and choose Reindex. After that ZMC updates the index by itself.
+
+In the editor, Alt-Enter goes to the definition, Alt-Sht-Enter lists the references, and
+Sht-F6 renames the symbol.
+
 ## Status
 
 **Alpha.** The author works in ZMC every day, and you are welcome to join. What to expect:
 
 - There are bugs. ZMC copies, moves and deletes real files, so keep backups, as with any
   young program.
-- Code navigation (go to definition, references) does not work yet: the language server behind
-  it, lscode, is a separate project that is not published.
+- Code navigation covers C, C++ and Rust only, and ZMC does not show compiler errors.
 - Keys and settings may change from one version to the next, and an update may reset
   settings and history.
 - Before you update, let running commands and copies finish and close the ZMC windows: the

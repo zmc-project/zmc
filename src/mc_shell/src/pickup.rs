@@ -46,6 +46,7 @@ impl McShell {
 
     fn session_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.lsp_idle_tick(cx);
+        self.lsp_pace_tick(window, cx);
         let Some(host) = self.quiet() else {
             return;
         };
@@ -386,9 +387,9 @@ impl McShell {
             _ if choice.offer && !choice.asking.get() => this.open_waiting(cx),
             _ => {}
         })
-        .keys(crate::chooser::ChooserKeys::Rows)
-        .on_key(move |this, key, index, list, _, cx| {
-            this.session_key(key, index, &keys, list, cx);
+        .keys(crate::chooser::ChooserKeys::Rows("sessions"))
+        .on_key(move |this, command, index, list, _, cx| {
+            this.session_key(command, index, &keys, list, cx);
         })
         .window(window_rows, width)
         .boxed());
@@ -504,11 +505,11 @@ impl McShell {
         catalog_match(&entries, &row.valise, &row.name).map(|name| Some(name.to_string()))
     }
 
-    /// F8 у списку сесій — закрити незайняту (S-4.1, EK-7.5); і в списку
+    /// `Delete` у списку сесій — закрити незайняту (S-4.1, EK-7.5); і в списку
     /// при запуску теж — після питання список показується знову. Незбережене,
     /// що пропаде, підтвердження називає.
-    pub(crate) fn session_key(&mut self, key: &str, index: usize, choice: &SessionChoice, list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
-        if !matches!(key, "f8" | "delete") {
+    pub(crate) fn session_key(&mut self, command: crate::chooser::RowCommand, index: usize, choice: &SessionChoice, list: crate::modals::Ticket, cx: &mut Context<Self>) -> bool {
+        if command != crate::chooser::RowCommand::Delete {
             return false;
         }
         let row = if choice.offer { index.checked_sub(1).and_then(|i| choice.rows.get(i)) } else { choice.rows.get(index) };

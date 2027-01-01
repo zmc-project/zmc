@@ -505,6 +505,8 @@ pub struct RunCore {
     /// Вікно Run відпустило, поки він працював (RH-1.5): забувається на
     /// кінці.
     released: Cell<bool>,
+    /// Після Ctl-z уже дивимось, чи віддала програма термінал (SH-4.10).
+    suspending: Cell<bool>,
     /// Кінець — Runner'у (`Runner::run_ended`).
     on_end: RefCell<Option<OnEnd>>,
 }
@@ -564,6 +566,7 @@ impl RunCore {
             leftovers: RefCell::default(),
             command_line,
             released: Cell::new(false),
+            suspending: Cell::new(false),
             on_end: RefCell::default(),
         });
         *run.me.borrow_mut() = Rc::downgrade(&run);
@@ -644,6 +647,18 @@ impl RunCore {
     pub fn input(&self, bytes: &[u8]) {
         if let Some(term) = self.term.borrow().as_ref() {
             term.write(bytes);
+        }
+    }
+
+    /// Сигнальна клавіша (PT-2.39). Ctl-z програмі, що тримає клавіатуру, —
+    /// ще й нагляд, чи не віддала вона термінал (SH-4.10).
+    pub fn control(&self, key: mc_term::Control) {
+        let Some(term) = self.term.borrow().clone() else { return };
+        let watch = key == mc_term::Control::Suspend && term.cooked() == Some(false) && !self.suspending.get();
+        term.control(key);
+        if watch {
+            self.suspending.set(true);
+            spawn_local(watch_suspend(self.me.borrow().clone()));
         }
     }
 
@@ -910,6 +925,40 @@ async fn watch_waiting(run: Weak<RunCore>) {
             *run.input.borrow_mut() = now.clone();
             send_seen(&run.sink, &now);
             seen = now;
+        }
+    }
+}
+
+/// Скільки після Ctl-z чекати, що програма віддасть термінал.
+const SUSPEND_WATCH: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Скільки термінал мусить простояти відданим. Програма, що сама вертається
+/// (`vim`), віддає його на мілісекунди: її не чіпати.
+const SUSPEND_HELD: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Програма, що на Ctl-z віддала термінал і чекає на `fg` (SH-4.10). У Run
+/// оболонки з job control нема, `fg` їй ніхто не дасть, тож вона стояла б
+/// вічно: Opsbox будить її сам і каже вікну. За станом процесу (`T`) цього не
+/// побачити: група Run осиротіла, і `SIGTSTP` ядро відкидає.
+async fn watch_suspend(run: Weak<RunCore>) {
+    let started = std::time::Instant::now();
+    let mut since = None;
+    loop {
+        smol::Timer::after(SUSPEND_HELD / 4).await;
+        let Some(run) = run.upgrade() else { return };
+        let cooked = run.term.borrow().as_ref().and_then(|term| term.cooked());
+        since = match cooked {
+            Some(true) => since.or_else(|| Some(std::time::Instant::now())),
+            _ => None,
+        };
+        let suspended = since.is_some_and(|at| at.elapsed() >= SUSPEND_HELD);
+        if suspended {
+            run.signal(libc::SIGCONT);
+            run.sink.call(|sink| sink.suspended_request().send().promise);
+        }
+        if suspended || !run.running() || started.elapsed() > SUSPEND_WATCH {
+            run.suspending.set(false);
+            return;
         }
     }
 }
@@ -1305,9 +1354,7 @@ impl run::Server for RunImpl {
     async fn signal(self: capnp::capability::Rc<Self>, params: run::SignalParams, _: run::SignalResults) -> Result<(), capnp::Error> {
         match crate::input::sent(params.get()?.get_sig()?) {
             crate::input::Sent::Key(key) => {
-                if let Some(term) = self.run.term.borrow().as_ref() {
-                    term.control(key);
-                }
+                self.run.control(key);
             }
             crate::input::Sent::Group(signal) => self.run.signal(signal),
         }

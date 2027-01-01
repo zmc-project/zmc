@@ -217,7 +217,7 @@ impl McShell {
     }
 
     /// Підкачка рядків бекенда: `Run.lines` чи `Shell.lines`, боксовано.
-    fn scroll_fetch(&self, who: Scroller) -> Option<Fetch> {
+    pub(crate) fn scroll_fetch(&self, who: Scroller) -> Option<Fetch> {
         match who {
             Scroller::Run(id) => {
                 let handle = self.session.shell.runs.get(id)?.handle().clone();
@@ -454,19 +454,27 @@ impl McShell {
         cells
     }
 
+    /// Що термінал показує: живе полотно й прокрутка назад, якщо гортають.
+    pub(crate) fn terminal_shown(&self, who: Scroller) -> Option<(&mc_termview::canvas::Canvas, Option<&RunScroll>)> {
+        match who {
+            Scroller::Run(id) => self.session.shell.runs.get(id).map(|run| (run.canvas(), run.scroll())),
+            Scroller::Shell(id) => self.session.shell.shells.get(id).map(|shell| (shell.canvas(), shell.scroll())),
+        }
+    }
+
     /// Точка документа під мишею (SH-10.7): у прокрутці — та, що намальована під
     /// нею, на живому екрані — з місць рядків кадру.
     pub(crate) fn terminal_point(&self, who: Scroller, position: gpui::Point<gpui::Pixels>) -> Option<mc_termview::canvas::DocPoint> {
-        let (canvas, scroll) = match who {
-            Scroller::Run(id) => self.session.shell.runs.get(id).map(|run| (run.canvas(), run.scroll()))?,
-            Scroller::Shell(id) => self.session.shell.shells.get(id).map(|shell| (shell.canvas(), shell.scroll()))?,
-        };
+        let (canvas, scroll) = self.terminal_shown(who)?;
         match scroll.filter(|scroll| scroll.ready) {
             Some(scroll) => {
                 let shifted = gpui::point(position.x, position.y + scroll.view(&self.metrics).1);
                 self.scroll_point(scroll, self.scroll_size(who).0, self.screen_cell(shifted))
             }
-            None => canvas.point_at(self.screen_cell(position)),
+            None => {
+                let (row, column) = self.screen_cell(position);
+                canvas.point_at((row + self.shell_lift(who), column))
+            }
         }
     }
 
@@ -500,8 +508,7 @@ impl McShell {
     /// Ліва кнопка натиснута на екрані термінала й почала виділення.
     pub(crate) fn terminal_press(&mut self, who: Scroller, at: gpui::Point<gpui::Pixels>, height: gpui::Pixels) {
         // Натискання, що пішло програмі звітом, виділення не починає.
-        let begun = self.terminal_selection(who).is_some_and(|(a, b)| a == b);
-        self.terminal_drag = begun.then_some(TerminalDrag { who, at, height, scroll: None });
+        self.terminal_drag = self.terminal_select_begun(who).then_some(TerminalDrag { who, at, height, scroll: None });
     }
 
     /// Миша тягне виділення: до точки під нею, а за краєм екран гортається, поки
@@ -541,21 +548,8 @@ impl McShell {
         let Some(TerminalDrag { who, at, height, .. }) = &self.terminal_drag else { return };
         let who = *who;
         let last = (*height - gpui::px(1.)).max(gpui::px(0.));
-        let point = self.terminal_point(who, gpui::point(at.x, at.y.clamp(gpui::px(0.), last)));
-        if let (Some((start, _)), Some(point)) = (self.terminal_selection(who), point) {
-            match who {
-                Scroller::Run(id) => self.session.shell.runs.get_mut(id).map(|run| run.set_selection(Some((start, point)))),
-                Scroller::Shell(id) => self.session.shell.shells.get_mut(id).map(|shell| shell.set_selection(Some((start, point)))),
-            };
-            cx.notify();
-        }
-    }
-
-    fn terminal_selection(&self, who: Scroller) -> Option<mc_termview::canvas::Selection> {
-        match who {
-            Scroller::Run(id) => self.session.shell.runs.get(id)?.selection(),
-            Scroller::Shell(id) => self.session.shell.shells.get(id)?.selection(),
-        }
+        let at = gpui::point(at.x, at.y.clamp(gpui::px(0.), last));
+        self.terminal_select_to(who, at, cx);
     }
 
     /// Миша протягування — на все вікно й за його край: елемент чує лише те, що
